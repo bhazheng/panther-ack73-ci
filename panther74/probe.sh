@@ -83,6 +83,12 @@ case "$1" in
         -e NTSYNC \
         -e EROFS_FS_ZIP_LZMA -e EROFS_FS_ZIP_DEFLATE -e EROFS_FS_ZIP_ZSTD \
         -d F2FS_CHECK_FS -d KUNIT -d NET_SELFTESTS \
+        -d KSU_SUSFS_ENABLE_LOG -d PAGE_OWNER -d MEM_ALLOC_PROFILING -d KFENCE \
+        -d KASAN -d KASAN_HW_TAGS -d KASAN_VMALLOC \
+        -d PM_DEBUG -d PM_ADVANCED_DEBUG -d PM_SLEEP_DEBUG -d DPM_WATCHDOG \
+        -d CIFS_DEBUG -d SCHEDSTATS \
+        -e IOMMU_DEFAULT_DMA_LAZY -d IOMMU_DEFAULT_DMA_STRICT \
+        --set-val NR_CPUS 8 \
         -e SECURITY_SELINUX_BOOTPARAM -e FS_VERITY_BUILTIN_SIGNATURES
       make O=out olddefconfig
       # Dependent sub-options that become visible once parent gates (IP_SET, IP6_NF_NAT, CIFS) are =y

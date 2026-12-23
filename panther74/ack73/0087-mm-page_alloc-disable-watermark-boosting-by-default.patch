@@ -1,0 +1,24 @@
+From 7dc5664c93fed5ec0f3805a96c4a1c3e45d835b8 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 28 Mar 2020 13:06:28 -0700
+Subject: [PATCH] mm: Disable watermark boosting by default
+
+Disable watermark boosting by default to prevent kswapd page thrashing.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+Signed-off-by: sidharthify <wednisegit@gmail.com>
+(cherry picked from commit 7dc5664c93fed5ec0f3805a96c4a1c3e45d835b8 in sidharthify/android_kernel_google_gs201)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index bb34628..ce4ff27 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -322,7 +322,7 @@ const char * const migratetype_names[MIGRATE_TYPES] = {
+ 
+ int min_free_kbytes = 1024;
+ int user_min_free_kbytes = -1;
+-static int watermark_boost_factor __read_mostly = 15000;
++static int watermark_boost_factor __read_mostly;
+ static int watermark_scale_factor = 10;
+ int defrag_mode;
+ 

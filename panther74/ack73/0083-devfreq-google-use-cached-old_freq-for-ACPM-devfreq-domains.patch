@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bhazheng <70946115+bhazheng@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:32:01 +0700
+Subject: [PATCH 83/84] devfreq: google: use cached old_freq for ACPM devfreq domains
+
+devfreq_int@17000020 uses ACPM without a DEVFREQ clock, causing
+_exynos_devfreq_get_freq() to call cal_dfs_get_rate() on an unpopulated
+vclk->list and log "failed get frequency from CAL". Return the cached
+data->old_freq for ACPM domains just like clock-backed domains.
+
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c b/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
+--- a/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
+@@ -364,7 +364,7 @@ static unsigned long _exynos_devfreq_get_freq(unsigned int devfreq_type)
+ 		return 0;
+ 	}
+ 
+-	if (data->clk)
++	if (data->clk || data->use_acpm)
+ 		freq = data->old_freq;
+ 	else
+ 		freq = cal_dfs_get_rate(data->dfs_id);

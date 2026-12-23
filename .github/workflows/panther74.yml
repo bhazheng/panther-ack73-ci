@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [panther-7.4-bringup, panther-ack73-compile]
+    branches: [panther-7.3-stable, panther-7.4-bringup, panther-ack73-compile]
 permissions:
   contents: read
 jobs:
