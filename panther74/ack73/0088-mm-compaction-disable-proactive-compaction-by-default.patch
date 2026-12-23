@@ -1,0 +1,24 @@
+From e1b0f25f07b69622d41c727d1c20235987a312f5 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 24 Oct 2020 22:17:49 -0700
+Subject: [PATCH] mm: Disable proactive compaction by default
+
+On-demand compaction works fine without continuous background compaction churn.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+Signed-off-by: sidharthify <wednisegit@gmail.com>
+(cherry picked from commit e1b0f25f07b69622d41c727d1c20235987a312f5 in sidharthify/android_kernel_google_gs201)
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+index acc34e4..21f2b80 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1940,7 +1940,7 @@ static int sysctl_compact_unevictable_allowed __read_mostly = CONFIG_COMPACT_UNE
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
+  */
+-static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++static unsigned int __read_mostly sysctl_compaction_proactiveness;
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
+ 

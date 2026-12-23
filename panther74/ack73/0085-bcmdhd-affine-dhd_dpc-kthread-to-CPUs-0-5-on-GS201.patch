@@ -1,0 +1,40 @@
+From 917c52a7c8c3377e2725533209fb1c43d2afb70b Mon Sep 17 00:00:00 2001
+From: freak07 <michalechner92@googlemail.com>
+Date: Thu, 31 Jul 2025 06:58:52 +0200
+Subject: [PATCH] bcmdhd: Affine dhd_dpc kthread to CPUs 0-5 on GS201
+
+Prevent dhd_dpc load spikes from migrating onto GS201 prime Cortex-X1
+cores (CPUs 6-7) by setting CUSTOM_DPC_CPUMASK=0x3f (CPUs 0-5).
+
+[Sultan: rewrote the code to use a hex mask rather than a string]
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(adapted from commit 917c52a7c8c3377e2725533209fb1c43d2afb70b in kerneltoast/android_kernel_google_tensynos for bcm4389/GS201)
+
+diff --git a/google-modules/wlan/bcm4389/Kbuild b/google-modules/wlan/bcm4389/Kbuild
+index 5d17a91..678080e 100644
+--- a/google-modules/wlan/bcm4389/Kbuild
++++ b/google-modules/wlan/bcm4389/Kbuild
+@@ -853,6 +853,7 @@ ifneq ($(filter y, $(CONFIG_BCM4389)),)
+ 	DHDCFLAGS += -DBCM4389_CHIP_DEF -DSUPPORT_MULTIPLE_REVISION -DSUPPORT_MULTIPLE_REVISION_MAP
+ 	DHDCFLAGS += -DSUPPORT_MIXED_MODULES -DUSE_CID_CHECK -DSUPPORT_MULTIPLE_CHIPS
+ 	DHDCFLAGS += -DCONCAT_DEF_REV_FOR_NOMATCH_VID
++	DHDCFLAGS += -DCUSTOM_DPC_CPUMASK=0x3f
+ endif
+ ifneq ($(CONFIG_BCMDHD_PCIE),)
+ 	DHDCFLAGS += -DDHD_LINUX_STD_FW_API
+diff --git a/google-modules/wlan/bcm4389/dhd_linux.c b/google-modules/wlan/bcm4389/dhd_linux.c
+index 81b12d6..9aad17e 100644
+--- a/google-modules/wlan/bcm4389/dhd_linux.c
++++ b/google-modules/wlan/bcm4389/dhd_linux.c
+@@ -4921,8 +4921,9 @@ dhd_dpc_thread(void *data)
+ 	tsk_ctl_t *tsk = (tsk_ctl_t *)data;
+ 	dhd_info_t *dhd = (dhd_info_t *)tsk->parent;
+ 
+-#ifdef CUSTOM_DPC_CPUCORE
+-	set_cpus_allowed_ptr(current, cpumask_of(CUSTOM_DPC_CPUCORE));
++#ifdef CUSTOM_DPC_CPUMASK
++	set_cpus_allowed_ptr(current,
++		to_cpumask(&(unsigned long){ CUSTOM_DPC_CPUMASK }));
+ #endif
+ #ifdef CUSTOM_SET_CPUCORE
+ 	dhd->pub.current_dpc = current;

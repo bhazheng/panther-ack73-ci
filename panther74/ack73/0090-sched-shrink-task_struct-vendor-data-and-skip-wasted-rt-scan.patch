@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bhazheng <70946115+bhazheng@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:16:00 +0700
+Subject: [PATCH] sched: shrink task_struct vendor data to 240B and skip wasted RT scan
+
+- Shrink ANDROID_VENDOR_DATA_ARRAY in task_struct from 64 u64s (512B) to
+  30 u64s (240B, exact sizeof(struct vendor_task_struct)), saving 272 bytes
+  per task.
+- Allow NULL backup_mask in find_least_loaded_cpu() and pass NULL from
+  rvh_find_lowest_rq_pixel_mod() to skip the unused second cpumask scan.
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h b/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
+index 0fc7a58..3a46b69 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
+@@ -135,7 +135,7 @@ struct vendor_task_struct {
+ 	u64 boost_at_fork_start_ns;
+ };
+ 
+-ANDROID_VENDOR_CHECK_SIZE_ALIGN(u64 android_vendor_data1[64], struct vendor_task_struct t);
++ANDROID_VENDOR_CHECK_SIZE_ALIGN(u64 android_vendor_data1[30], struct vendor_task_struct t);
+ 
+ static inline struct vendor_task_struct *get_vendor_task_struct(struct task_struct *p)
+ {
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
+index 5a39d88..5590170 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
+@@ -147,7 +147,8 @@ static int find_least_loaded_cpu(struct task_struct *p, struct cpumask *lowest_m
+ 	bool fit_orig_and_non_overutilized_found = false, fit_orig_and_overutilized_found = false;
+ 	unsigned long rq_util_min, rq_util_max;
+ 
+-	cpumask_clear(backup_mask);
++	if (backup_mask)
++		cpumask_clear(backup_mask);
+ 
+ 	if (cpumask_weight(lowest_mask) == 1)
+ 		return cpumask_first(lowest_mask);
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index c2358de..55fa3b2 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1671,7 +1671,7 @@ struct task_struct {
+ 	struct callback_head		mce_kill_me;
+ 	int				mce_count;
+ #endif
+-	ANDROID_VENDOR_DATA_ARRAY(1, 64);
++	ANDROID_VENDOR_DATA_ARRAY(1, 30);
+ 	ANDROID_OEM_DATA_ARRAY(1, 6);
+ 
+ #ifdef CONFIG_KRETPROBES

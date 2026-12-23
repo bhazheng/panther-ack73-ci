@@ -81,3 +81,9 @@
 0082-soc-google-vh-fix-pmu_poll_disable-get_ev_data-and-uclamp-filters.patch
 0083-devfreq-google-use-cached-old_freq-for-ACPM-devfreq-domains.patch
 0084-gs201-harden-edgetpu-pm-usb-offload-smfc-qbuf-and-gcip-thermal.patch
+0085-bcmdhd-affine-dhd_dpc-kthread-to-CPUs-0-5-on-GS201.patch
+0086-bcmdhd-sleep-in-TASK_IDLE-in-dhd_runtimepm_state.patch
+0087-mm-page_alloc-disable-watermark-boosting-by-default.patch
+0088-mm-compaction-disable-proactive-compaction-by-default.patch
+0089-power-reduce-freeze-timeout-to-1-second.patch
+0090-sched-shrink-task_struct-vendor-data-and-skip-wasted-rt-scan.patch

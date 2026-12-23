@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bhazheng <70946115+bhazheng@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:15:00 +0700
+Subject: [PATCH] bcmdhd: sleep in TASK_IDLE in dhd_runtimepm_state
+
+Use wait_event_idle() instead of wait_event() when dhd_rpm_state_thread
+is parked waiting for bus_wake so idle Wi-Fi does not add +1.0 to load
+average or emit periodic hung-task INFO dumps.
+
+diff --git a/google-modules/wlan/bcm4389/dhd_pcie_linux.c b/google-modules/wlan/bcm4389/dhd_pcie_linux.c
+index 9f0edf8..b31a1fa 100644
+--- a/google-modules/wlan/bcm4389/dhd_pcie_linux.c
++++ b/google-modules/wlan/bcm4389/dhd_pcie_linux.c
+@@ -3355,7 +3355,7 @@ bool dhd_runtimepm_state(dhd_pub_t *dhd)
+ 				}
+ 			}
+ #endif /* DHD_KERNEL_SCHED_DEBUG && DHD_FW_COREDUMP */
+-			wait_event(bus->rpm_queue, bus->bus_wake);
++			wait_event_idle(bus->rpm_queue, bus->bus_wake);
+ 
+ 			DHD_GENERAL_LOCK(dhd, flags);
+ 			DHD_BUS_BUSY_CLEAR_RPM_SUSPEND_DONE(dhd);
