@@ -234,7 +234,7 @@ jobs:
         run: |
           for stage in device-tree build modules image package; do
             [[ -f logs/$stage.log ]] || continue
-            awk 'tolower($0) ~ /warning:|warning \(|(^|[[:space:]])warn(ing)?[[:space:]]/' "logs/$stage.log" > "logs/$stage-warnings.txt"
+            awk 'tolower($0) ~ /warning:|warning \(|(^|[[:space:]])warn(ing)?[[:space:]:]/' "logs/$stage.log" > "logs/$stage-warnings.txt"
             sort "logs/$stage-warnings.txt" | uniq -c | sort -rn > "logs/$stage-warning-counts.txt"
             echo "$stage.log emitted $(wc -l < "logs/$stage-warnings.txt") warnings across $(wc -l < "logs/$stage-warning-counts.txt") distinct diagnostics." >> "$GITHUB_STEP_SUMMARY"
           done
