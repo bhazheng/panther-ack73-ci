@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bhazheng <70946115+bhazheng@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:32:02 +0700
+Subject: [PATCH 84/84] gs201: harden edgetpu PM, USB audio offload, smfc qbuf, and gcip thermal
+
+1. edgetpu/mobile-pm.c: use pm_runtime_resume_and_get() so positive
+   return (already active) is not treated as an error, balance
+   pm_runtime_put_sync() on acpm_set_rate() error, and check lpm_up().
+2. aoc/usb/xhci_hooks_impl_whi.c: guard NULL udev->config, initialize
+   offload_data->xhci and offload_connect_ws before registering callbacks,
+   and cancel_work_sync() before clearing offload_data->xhci.
+3. smfc/smfc-v4l2-ioctls.c: validate vq, buf->index, and multiplanar
+   buf->m.planes/buf->length in v4l2_smfc_qbuf().
+4. gcip/gcip-thermal.c: return error after unregistering cooling device
+   if creating user_vote fails.
+
+diff --git a/google-modules/aoc/usb/xhci_hooks_impl_whi.c b/google-modules/aoc/usb/xhci_hooks_impl_whi.c
+index 5f1ade6..63cb9d4 100644
+--- a/google-modules/aoc/usb/xhci_hooks_impl_whi.c
++++ b/google-modules/aoc/usb/xhci_hooks_impl_whi.c
+@@ -89,6 +89,8 @@ static bool is_compatible_with_usb_audio_offload(struct usb_device *udev)
+ 	bool is_audio = false;
+ 
+ 	config = udev->config;
++	if (!config)
++		return false;
+ 	for (i = 0; i < config->desc.bNumInterfaces; i++) {
+ 		intfc = config->intf_cache[i];
+ 		for (j = 0; j < intfc->num_altsetting; j++) {
+@@ -299,14 +301,14 @@ static int usb_audio_offload_init(struct xhci_hcd *xhci)
+ 	offload_data->offload_state = true;
+ 	offload_data->usb_audio_count = 0;
+ 
++	offload_data->xhci = xhci;
++	INIT_WORK(&offload_data->offload_connect_ws, offload_connect_work);
++
+ 	/* Notification for xhci driver probing */
+ 	usb_host_mode_state_notify(USB_CONNECTED);
+ 
+ 	aoc_alsa_usb_callback_register(setup_transfer_ring);
+ 	usb_register_notify(&xhci_udev_nb);
+-	offload_data->xhci = xhci;
+-
+-	INIT_WORK(&offload_data->offload_connect_ws, offload_connect_work);
+ 
+ 	return 0;
+ #if IS_ENABLED(CONFIG_USB_XHCI_GOOG_DMA)
+@@ -362,7 +364,6 @@ static void usb_audio_offload_cleanup(struct xhci_hcd *xhci)
+ 
+ 	offload_data->usb_audio_offload = false;
+ 	offload_data->offload_state = false;
+-	offload_data->xhci = NULL;
+ 
+ 	aoc_alsa_usb_callback_unregister();
+ 	usb_unregister_notify(&xhci_udev_nb);
+@@ -371,6 +372,7 @@ static void usb_audio_offload_cleanup(struct xhci_hcd *xhci)
+ 	usb_host_mode_state_notify(USB_DISCONNECTED);
+ 
+ 	cancel_work_sync(&offload_data->offload_connect_ws);
++	offload_data->xhci = NULL;
+ 
+ #if IS_ENABLED(CONFIG_USB_XHCI_GOOG_DMA)
+ 	xhci_goog_restore_dma_ops(dev);
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c
+index 5e88ef5..20d45fe 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c
+@@ -67,11 +67,10 @@ static int mobile_pwr_state_init(struct device *dev)
+ 	curr_state = exynos_acpm_get_rate(TPU_ACPM_DOMAIN, 0);
+ 
+ 	if (curr_state > TPU_OFF) {
+-		ret = pm_runtime_get_sync(dev);
++		ret = pm_runtime_resume_and_get(dev);
+ 		if (ret) {
+-			pm_runtime_put_noidle(dev);
+ 			pm_runtime_disable(dev);
+-			dev_err(dev, "pm_runtime_get_sync returned %d\n", ret);
++			dev_err(dev, "pm_runtime_resume_and_get returned %d\n", ret);
+ 			return ret;
+ 		}
+ 	}
+@@ -233,6 +232,7 @@ static int mobile_pwr_state_set_locked(struct edgetpu_mobile_platform_dev *etmde
+ {
+ 	int ret;
+ 	int curr_state;
++	bool got_pm = false;
+ 	struct edgetpu_dev *etdev = &etmdev->edgetpu_dev;
+ 	struct edgetpu_mobile_platform_pwr *platform_pwr = &etmdev->platform_pwr;
+ 	struct device *dev = etdev->dev;
+@@ -242,18 +242,19 @@ static int mobile_pwr_state_set_locked(struct edgetpu_mobile_platform_dev *etmde
+ 	dev_dbg(dev, "Power state %d -> %llu\n", curr_state, val);
+ 
+ 	if (curr_state == TPU_OFF && val > TPU_OFF) {
+-		ret = pm_runtime_get_sync(dev);
++		ret = pm_runtime_resume_and_get(dev);
+ 		if (ret) {
+-			pm_runtime_put_noidle(dev);
+-			dev_err(dev, "pm_runtime_get_sync returned %d\n", ret);
++			dev_err(dev, "pm_runtime_resume_and_get returned %d\n", ret);
+ 			return ret;
+ 		}
++		got_pm = true;
+ 	}
+ 
+ 	ret = platform_pwr->acpm_set_rate(TPU_ACPM_DOMAIN, (unsigned long)val);
+ 	if (ret) {
+ 		dev_err(dev, "error setting tpu state: %d\n", ret);
+-		pm_runtime_put_sync(dev);
++		if (got_pm)
++			pm_runtime_put_sync(dev);
+ 		return ret;
+ 	}
+ 
+@@ -465,8 +466,14 @@ static int mobile_power_up(struct edgetpu_pm *etpm)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (platform_pwr->lpm_up)
+-		platform_pwr->lpm_up(etdev);
++	if (platform_pwr->lpm_up) {
++		ret = platform_pwr->lpm_up(etdev);
++		if (ret) {
++			etdev_err(etdev, "LPM up failed: %d\n", ret);
++			mobile_power_down(etpm);
++			return ret;
++		}
++	}
+ 
+ 	edgetpu_chip_init(etdev);
+ 
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
+index 6a5b85d..781912e 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
+@@ -403,8 +403,10 @@ static int gcip_thermal_cooling_register(struct gcip_thermal *thermal, const cha
+ 		return PTR_ERR(thermal->cdev);
+ 
+ 	ret = device_create_file(&thermal->cdev->device, &dev_attr_user_vote);
+-	if (ret)
++	if (ret) {
+ 		thermal_cooling_device_unregister(thermal->cdev);
++		return ret;
++	}
+ 
+ 	ret = device_create_file(&thermal->cdev->device, &dev_attr_state2power_table);
+ 	if (ret)
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c b/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c
+index 002a3b4..64d6a46 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c
+@@ -922,23 +922,30 @@ static int v4l2_smfc_qbuf(struct file *file, void *priv, struct v4l2_buffer *buf
+ {
+ 	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(file->private_data);
+ 	struct vb2_queue *vq;
+-	unsigned int index;
++	struct vb2_v4l2_buffer *vbuf;
++	struct v4l2_m2m_buffer *mbuf;
++	struct vb2_smfc_buffer *sbuf;
++	unsigned int plane;
+ 
+ 	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, buf->type);
++	if (!vq)
++		return -EINVAL;
+ 
+-	if (vb2_get_num_buffers(vq) > SMFC_MAX_PLANES) {
++	if (buf->index >= vb2_get_num_buffers(vq) || !vq->bufs[buf->index])
+ 		return -EINVAL;
+-	}
+ 
+-	for (index = 0; index < vb2_get_num_buffers(vq); index++) {
+-		struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vq->bufs[index]);
+-		struct v4l2_m2m_buffer *mbuf = container_of(vbuf, typeof(*mbuf), vb);
+-		struct vb2_smfc_buffer *sbuf = container_of(mbuf, typeof(*sbuf), mb);
++	vbuf = to_vb2_v4l2_buffer(vq->bufs[buf->index]);
++	mbuf = container_of(vbuf, typeof(*mbuf), vb);
++	sbuf = container_of(mbuf, typeof(*sbuf), mb);
++
++	memset(sbuf->offset, 0, sizeof(sbuf->offset));
++
++	if (!V4L2_TYPE_IS_OUTPUT(buf->type) && V4L2_TYPE_IS_MULTIPLANAR(buf->type)) {
++		if (!buf->m.planes || buf->length > SMFC_MAX_PLANES)
++			return -EINVAL;
+ 
+-		if (!V4L2_TYPE_IS_OUTPUT(buf->type) && V4L2_TYPE_IS_MULTIPLANAR(buf->type))
+-			sbuf->offset[index] = buf->m.planes[index].data_offset;
+-		else
+-			sbuf->offset[index] = 0;
++		for (plane = 0; plane < buf->length; plane++)
++			sbuf->offset[plane] = buf->m.planes[plane].data_offset;
+ 	}
+ 
+ 	return v4l2_m2m_qbuf(file, ctx->fh.m2m_ctx, buf);

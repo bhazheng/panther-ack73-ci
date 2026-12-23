@@ -78,3 +78,6 @@
 0079-soc-google-exynos-pd-sync-genpd-state-to-power-off-unused-domains.patch
 0080-input-goodixfp-enable-irq-wake-in-irq_setup.patch
 0081-sched-core-export-__sched_proxy_exec-for-vh_sched.patch
+0082-soc-google-vh-fix-pmu_poll_disable-get_ev_data-and-uclamp-filters.patch
+0083-devfreq-google-use-cached-old_freq-for-ACPM-devfreq-domains.patch
+0084-gs201-harden-edgetpu-pm-usb-offload-smfc-qbuf-and-gcip-thermal.patch

@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bhazheng <70946115+bhazheng@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:32:00 +0700
+Subject: [PATCH 82/84] soc: google: vh: fix pmu_poll_disable, get_ev_data ABI, and uclamp filters
+
+1. cpufreq_gov.c: clear pmu_poll_in_progress = false in pmu_poll_disable()
+   after kthread_cancel_work_sync(&pmu_work) so re-enabling PMU polling
+   does not trigger WARN_ON(pmu_poll_in_progress) at line 1251.
+2. cpufreq_gov.c + arm-memlat-mon.c: align get_ev_data() declaration and
+   call site with the real 9-argument export in arm-memlat-mon.c and add
+   NULL guards for cpu_grp/mons before dereferencing.
+3. core.c: split reset_filters in task_tick_uclamp() into independent
+   reset_min and reset_max flags so un-ignoring one clamp does not
+   prematurely re-enable the other.
+
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c b/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c
+index ac62b5d..7c24dc1 100644
+--- a/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c
+@@ -125,8 +125,14 @@ int get_ev_data(int cpu, int inst_ev, int cyc_ev, int stall_ev, int cachemiss_ev
+ 				      unsigned long *stall, unsigned long *cachemiss)
+ {
+ 	struct memlat_cpu_grp *cpu_grp = per_cpu(cpu_grp_p, cpu);
+-	struct memlat_mon *mons = cpu_grp->mons;
+-	struct cpu_data *cpu_data = to_cpu_data(cpu_grp, cpu);
++	struct memlat_mon *mons;
++	struct cpu_data *cpu_data;
++
++	if (!cpu_grp || !cpu_grp->mons)
++		return -ENODEV;
++
++	mons = cpu_grp->mons;
++	cpu_data = to_cpu_data(cpu_grp, cpu);
+ 
+ 	if (cpu_grp->common_ev_ids[INST_IDX] != inst_ev ||
+ 	    cpu_grp->common_ev_ids[CYC_IDX] != cyc_ev ||
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+index ae45feb..49d840a 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+@@ -126,7 +126,8 @@ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr)
+ {
+ 	bool can_ignore;
+ 	bool is_ignored;
+-	bool reset_filters = false;
++	bool reset_min = false;
++	bool reset_max = false;
+ 
+ 	if (!uclamp_is_used())
+ 		return;
+@@ -143,26 +144,27 @@ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr)
+ 	if (is_ignored) {
+ 		can_ignore = uclamp_can_ignore_uclamp_max(rq, curr);
+ 		if (!can_ignore)
+-			reset_filters = true;
++			reset_max = true;
+ 	}
+ 
+ 	is_ignored = uclamp_is_ignore_uclamp_min(curr);
+ 	if (is_ignored) {
+ 		can_ignore = uclamp_can_ignore_uclamp_min(rq, curr);
+ 		if (!can_ignore)
+-			reset_filters = true;
++			reset_min = true;
+ 	}
+ 
+-	if (reset_filters) {
++	if (reset_min) {
+ 		uclamp_reset_ignore_uclamp_min(curr);
+-		uclamp_reset_ignore_uclamp_max(curr);
+-
+ 		if (!curr->uclamp[UCLAMP_MIN].active)
+ 			uclamp_rq_inc_id(rq, curr, UCLAMP_MIN);
++	}
++	if (reset_max) {
++		uclamp_reset_ignore_uclamp_max(curr);
+ 		if (!curr->uclamp[UCLAMP_MAX].active)
+ 			uclamp_rq_inc_id(rq, curr, UCLAMP_MAX);
+ 	}
+ 
+ 	/* Reset clamp idle holding when there is one RUNNABLE task */
+-	if (reset_filters && rq->uclamp_flags & UCLAMP_FLAG_IDLE)
++	if ((reset_min || reset_max) && rq->uclamp_flags & UCLAMP_FLAG_IDLE)
+ 		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+index 1aa11f1..b623e1d 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+@@ -141,11 +141,9 @@ unsigned int map_scaling_freq(int cpu, unsigned int freq)
+ }
+ 
+ #if !IS_ENABLED(CONFIG_TICK_DRIVEN_LATGOV)
+-extern int get_ev_data(int cpu, unsigned long *inst, unsigned long *cyc,
+-			unsigned long *stall, unsigned long *l2_cachemiss,
+-			unsigned long *l3_cachemiss, unsigned long *mem_stall,
+-			unsigned long *l2_cache_wb, unsigned long *l3_cache_access,
+-			unsigned long *mem_count, unsigned long *cpu_freq);
++extern int get_ev_data(int cpu, int inst_ev, int cyc_ev, int stall_ev, int cachemiss_ev,
++			unsigned long *inst, unsigned long *cyc,
++			unsigned long *stall, unsigned long *cachemiss);
+ #endif
+ 
+ /************************ Governor internals ***********************/
+@@ -1304,6 +1302,7 @@ void pmu_poll_disable(void)
+ 		}
+ 
+ 		spin_lock(&pmu_poll_enable_lock);
++		pmu_poll_in_progress = false;
+ 		pmu_poll_cancelling = false;
+ 	}
+ 
+@@ -1325,8 +1324,6 @@ static void pmu_limit_work(struct kthread_work *work)
+ 
+ #if IS_ENABLED(CONFIG_TICK_DRIVEN_LATGOV)
+ 	struct gs_cpu_perf_data perf_data;
+-#else
+-	unsigned long l2_cache_wb, l2_cachemiss, l3_cache_access, mem_count;
+ #endif
+ 
+ 	while (cpu < pixel_cpu_num) {
+@@ -1375,15 +1372,16 @@ static void pmu_limit_work(struct kthread_work *work)
+ 			mem_stall = perf_data.perf_ev_last_delta[PERF_STALL_BACKEND_MEM_IDX];
+ 			stall = 0;
+ #else
+-			ret = get_ev_data(ccpu, &inst, &cyc, &stall, &l2_cachemiss,
+-					  &l3_cachemiss, &mem_stall, &l2_cache_wb,
+-					  &l3_cache_access, &mem_count, &cpu_freq);
++			ret = get_ev_data(ccpu, 0x08, 0x11, 0x24, 0x2a,
++					  &inst, &cyc, &stall, &l3_cachemiss);
+ 
+ 			if (ret) {
+ 				sg_policy->tunables->pmu_limit_enable = false;
+ 				pr_err_ratelimited("pmu ev_data read fail\n");
+ 				goto update_next_max_freq;
+ 			}
++			mem_stall = stall;
++			cpu_freq = policy->cur;
+ #endif
+ 
+ 			if (inst == 0 || cyc == 0) {
