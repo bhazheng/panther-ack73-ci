@@ -7,7 +7,7 @@ Subject: [PATCH] sched: shrink task_struct vendor data to 240B and skip wasted R
   30 u64s (240B, exact sizeof(struct vendor_task_struct)), saving 272 bytes
   per task.
 - Allow NULL backup_mask in find_least_loaded_cpu() and pass NULL from
-  rvh_find_lowest_rq_pixel_mod() to skip the unused second cpumask scan.
+  rvh_find_lowest_rq_pixel_mod() when tracing is off. Skip the second CPU scan.
 
 diff --git a/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h b/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
 index 0fc7a58..3a46b69 100644
@@ -23,10 +23,10 @@ index 0fc7a58..3a46b69 100644
  static inline struct vendor_task_struct *get_vendor_task_struct(struct task_struct *p)
  {
 diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
-index 5a39d88..5590170 100644
+index 5a39d88..cf142da 100644
 --- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
 +++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
-@@ -147,7 +147,8 @@ static int find_least_loaded_cpu(struct task_struct *p, struct cpumask *lowest_m
+@@ -147,7 +147,8 @@
  	bool fit_orig_and_non_overutilized_found = false, fit_orig_and_overutilized_found = false;
  	unsigned long rq_util_min, rq_util_max;
  
@@ -36,6 +36,43 @@ index 5a39d88..5590170 100644
  
  	if (cpumask_weight(lowest_mask) == 1)
  		return cpumask_first(lowest_mask);
+@@ -272,17 +273,19 @@
+ 		best_cpu = cpu;
+ 	}
+ 
+-	/* Set cpus with importance less than or equal to 1024 as backup */
+-	for_each_cpu(cpu, lowest_mask) {
+-		if (candidates[cpu] && cpu_importance[cpu] <= DEFAULT_IMPRATANCE_THRESHOLD &&
+-		    cpu != best_cpu)
+-			cpumask_set_cpu(cpu, backup_mask);
++	if (backup_mask) {
++		/* Set cpus with importance less than or equal to 1024 as backup */
++		for_each_cpu(cpu, lowest_mask) {
++			if (candidates[cpu] && cpu_importance[cpu] <= DEFAULT_IMPRATANCE_THRESHOLD &&
++			    cpu != best_cpu)
++				cpumask_set_cpu(cpu, backup_mask);
++		}
+ 	}
+ 
+ 	rcu_read_unlock();
+ 
+ out:
+-	if (trace_sched_find_least_loaded_cpu_enabled())
++	if (backup_mask && trace_sched_find_least_loaded_cpu_enabled())
+ 		trace_sched_find_least_loaded_cpu(p, get_vendor_group(p),
+ 						  uclamp_eff_value_pixel_mod(p, UCLAMP_MIN),
+ 						  uclamp_eff_value_pixel_mod(p, UCLAMP_MAX),
+@@ -395,7 +398,9 @@
+ 	if (exec_ctx != p || task_is_blocked(p) || p->nr_cpus_allowed == 1)
+ 		return;
+ 
+-	best_cpu = find_least_loaded_cpu(p, lowest_mask, &backup_mask);
++	/* Only the tracepoint uses the backup mask here. */
++	best_cpu = find_least_loaded_cpu(p, lowest_mask,
++			trace_sched_find_least_loaded_cpu_enabled() ? &backup_mask : NULL);
+ 	if (best_cpu < 0 || best_cpu >= nr_cpu_ids)
+ 		return;
+ 
 diff --git a/include/linux/sched.h b/include/linux/sched.h
 index c2358de..55fa3b2 100644
 --- a/include/linux/sched.h
