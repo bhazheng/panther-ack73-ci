@@ -1,0 +1,195 @@
+Subject: [PATCH] bcmdhd: track registered platform drivers and balance device references
+
+Release each device after checking its presence. Avoid a second bus scan
+at teardown. Undo only successful registrations and handle allocation
+failure before accessing the adapter.
+
+diff --git a/google-modules/wlan/bcm4389/dhd_linux_platdev.c b/google-modules/wlan/bcm4389/dhd_linux_platdev.c
+--- a/google-modules/wlan/bcm4389/dhd_linux_platdev.c
++++ b/google-modules/wlan/bcm4389/dhd_linux_platdev.c
+@@ -483,20 +483,36 @@
+ 	return FALSE;
+ }
+ 
++static bool wifi_primary_registered;
++static bool wifi_legacy_registered;
++#ifdef BCMDHD_MODULAR
++static bool wifi_board_initialized;
++#endif
++
++static bool wifi_platform_present(const char *name)
++{
++	struct device *dev;
++
++	dev = bus_find_device(&platform_bus_type, NULL, name, wifi_platdev_match);
++	if (!dev)
++		return false;
++	put_device(dev);
++	return true;
++}
++
+ static int wifi_ctrlfunc_register_drv(void)
+ {
+ 	int err = 0;
+-	struct device *dev1, *dev2;
++	bool dev1 = wifi_platform_present(WIFI_PLAT_NAME);
++	bool dev2 = wifi_platform_present(WIFI_PLAT_NAME2);
+ 	wifi_adapter_info_t *adapter;
+-
+-	dev1 = bus_find_device(&platform_bus_type, NULL, WIFI_PLAT_NAME, wifi_platdev_match);
+-	dev2 = bus_find_device(&platform_bus_type, NULL, WIFI_PLAT_NAME2, wifi_platdev_match);
+ 
+ #ifdef BCMDHD_MODULAR
+ 	if ((err = dhd_wlan_init())) {
+ 		DHD_ERROR(("%s: dhd_wlan_init() failed(%d)\n", __FUNCTION__, err));
+ 		return err;
+ 	}
++	wifi_board_initialized = true;
+ #ifdef WBRC
+ 	wbrc_init();
+ #endif /* WBRC */
+@@ -504,7 +520,7 @@
+ 
+ #if !defined(CONFIG_DTS)
+ 	if (!dts_enabled) {
+-		if (dev1 == NULL && dev2 == NULL) {
++		if (!dev1 && !dev2) {
+ 			DHD_ERROR(("no wifi platform data, skip\n"));
+ 			return -ENXIO;
+ 		}
+@@ -517,7 +533,7 @@
+ 	adapter = kzalloc(sizeof(wifi_adapter_info_t), GFP_KERNEL);
+ 	if (adapter == NULL) {
+ 		DHD_ERROR(("%s:adapter alloc failed", __FUNCTION__));
+-		return ENOMEM;
++		return -ENOMEM;
+ 	}
+ 	adapter->name = "DHD generic adapter";
+ 	adapter->bus_type = -1;
+@@ -527,6 +543,10 @@
+ 	is_power_on = FALSE;
+ 	wifi_plat_dev_probe_ret = 0;
+ 	dhd_wifi_platdata = kzalloc(sizeof(bcmdhd_wifi_platdata_t), GFP_KERNEL);
++	if (!dhd_wifi_platdata) {
++		kfree(adapter);
++		return -ENOMEM;
++	}
+ 	dhd_wifi_platdata->num_adapters = 1;
+ 	dhd_wifi_platdata->adapters = adapter;
+ 
+@@ -537,6 +557,7 @@
+ 				__FUNCTION__));
+ 			return err;
+ 		}
++		wifi_primary_registered = true;
+ 	}
+ 	if (dev2) {
+ 		err = platform_driver_register(&wifi_platform_dev_driver_legacy);
+@@ -545,6 +566,7 @@
+ 				__FUNCTION__));
+ 			return err;
+ 		}
++		wifi_legacy_registered = true;
+ 	}
+ #if !defined(CONFIG_DTS)
+ 	if (dts_enabled) {
+@@ -561,7 +583,12 @@
+ #endif /* !defined(CONFIG_DTS) */
+ 
+ #ifdef CONFIG_DTS
+-	wifi_plat_dev_probe_ret = platform_driver_register(&wifi_platform_dev_driver);
++	if (!wifi_primary_registered) {
++		err = platform_driver_register(&wifi_platform_dev_driver);
++		if (err)
++			return err;
++		wifi_primary_registered = true;
++	}
+ #endif /* CONFIG_DTS */
+ 
+ 	/* return probe function's return value if registeration succeeded */
+@@ -570,30 +597,17 @@
+ 
+ void wifi_ctrlfunc_unregister_drv(void)
+ {
+-
+-#ifdef CONFIG_DTS
+-	DHD_ERROR(("unregister wifi platform drivers\n"));
+-	platform_driver_unregister(&wifi_platform_dev_driver);
+-#else
+-	struct device *dev1, *dev2;
+-	dev1 = bus_find_device(&platform_bus_type, NULL, WIFI_PLAT_NAME, wifi_platdev_match);
+-	dev2 = bus_find_device(&platform_bus_type, NULL, WIFI_PLAT_NAME2, wifi_platdev_match);
+-	if (!dts_enabled)
+-		if (dev1 == NULL && dev2 == NULL)
+-			return;
+-
+-	DHD_ERROR(("unregister wifi platform drivers\n"));
+-
+-	if (dev1)
++	if (wifi_legacy_registered) {
++		platform_driver_unregister(&wifi_platform_dev_driver_legacy);
++		wifi_legacy_registered = false;
++	}
++	if (wifi_primary_registered) {
+ 		platform_driver_unregister(&wifi_platform_dev_driver);
+-	if (dev2)
+-		platform_driver_unregister(&wifi_platform_dev_driver_legacy);
+-
+-	if (!dhd_wifi_platdata) {
+-		goto done;
+-	}
+-
+-	if (dts_enabled) {
++		wifi_primary_registered = false;
++	}
++
++#ifndef CONFIG_DTS
++	if (dts_enabled && dhd_wifi_platdata && dhd_wifi_platdata->adapters) {
+ 		wifi_adapter_info_t *adapter;
+ 		adapter = &dhd_wifi_platdata->adapters[0];
+ 		if (is_power_on) {
+@@ -601,17 +615,17 @@
+ 			wifi_platform_bus_enumerate(adapter, FALSE);
+ 		}
+ 	}
++#endif
+ #ifdef BCMDHD_MODULAR
+-	dhd_wlan_deinit();
+-	osl_static_mem_deinit(NULL, NULL);
++	if (wifi_board_initialized) {
++		dhd_wlan_deinit();
++		osl_static_mem_deinit(NULL, NULL);
+ #ifdef WBRC
+-	wbrc_exit();
+-#endif /* WBRC */
+-#endif /* BCMDHD_MODULAR */
+-
+-#endif /* !defined(CONFIG_DTS) */
+-
+-done:
++		wbrc_exit();
++#endif
++		wifi_board_initialized = false;
++	}
++#endif
+ 	if (dhd_wifi_platdata && dhd_wifi_platdata->adapters) {
+ 		kfree(dhd_wifi_platdata->adapters);
+ 		dhd_wifi_platdata->adapters = NULL;
+@@ -655,7 +669,6 @@
+ int dhd_wifi_platform_register_drv(void)
+ {
+ 	int err = 0;
+-	struct device *dev;
+ 
+ 	/* register Broadcom wifi platform data driver if multi-chip is enabled,
+ 	 * otherwise use Android style wifi platform data (aka wifi control function)
+@@ -665,8 +678,7 @@
+ 	 * be added in kernel early boot (e.g. board config file).
+ 	 */
+ 	if (cfg_multichip) {
+-		dev = bus_find_device(&platform_bus_type, NULL, WIFI_PLAT_EXT, wifi_platdev_match);
+-		if (dev == NULL) {
++		if (!wifi_platform_present(WIFI_PLAT_EXT)) {
+ 			DHD_ERROR(("bcmdhd wifi platform data device not found!!\n"));
+ 			return -ENXIO;
+ 		}

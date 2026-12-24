@@ -1,0 +1,19 @@
+Subject: [PATCH] usb: check allocation in xhci-exynos probe
+
+Stop before accessing the object when allocation fails.
+
+diff --git a/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c b/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c
+--- a/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c
++++ b/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c
+@@ -566,6 +566,11 @@
+ 
+ 	xhci = hcd_to_xhci(hcd);
+ 	xhci_exynos = devm_kzalloc(&pdev->dev, sizeof(struct xhci_hcd_exynos), GFP_KERNEL);
++	if (!xhci_exynos) {
++		ret = -ENOMEM;
++		goto put_hcd;
++	}
++
+ 	xhci_exynos->dev = &pdev->dev;
+ 
+ 	xhci_exynos->hcd = (struct usb_hcd *)platform_get_drvdata(pdev);

@@ -1,0 +1,18 @@
+Subject: [PATCH] thermal: google: check the power actor result
+
+Do not run the PI controller with an undefined power limit.
+
+diff --git a/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c b/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
+--- a/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
++++ b/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
+@@ -865,7 +865,9 @@
+ 	if (!found_actor)
+ 		return -ENODEV;
+ 
+-	cdev->ops->state2power(cdev, 0, &max_power);
++	ret = cdev->ops->state2power(cdev, 0, &max_power);
++	if (ret)
++		return ret;
+ 
+ 	if (params->prev_control_temp != control_temp)
+ 		control_temp = gs_pi_calculate_control_temp(params, control_temp);

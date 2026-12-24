@@ -1,0 +1,121 @@
+Subject: [PATCH] gpu: pixel: read the creator UID directly and synchronize context counts
+
+Use the group leader UID at synchronous context creation. Avoid the PID
+lookup and reference traffic. Use atomic counters across open, close and
+stats reads. Check allocation before writing the totals.
+
+diff --git a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs_metrics.c b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs_metrics.c
+--- a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs_metrics.c
++++ b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs_metrics.c
+@@ -7,6 +7,7 @@
+ 
+ /* Linux includes */
+ #ifdef CONFIG_OF
++#include <linux/cred.h>
+ #include <linux/of.h>
+ #endif
+ #include <linux/clk.h>
+@@ -226,6 +227,7 @@
+ 	ret->gpu_active_ns_last = 0;
+ 	ret->timestamp_ns_last = ktime_get_ns();
+ 
++	atomic_set(&ret->active_kctx_count, 0);
+ 	ret->uid = uid;
+ 
+ 	return ret;
+@@ -266,8 +268,6 @@
+ 	struct kbase_device *kbdev = kctx->kbdev;
+ 	struct pixel_context *pc = kbdev->platform_context;
+ 	struct pixel_platform_data *pd = kctx->platform_data;
+-	struct task_struct *task;
+-	struct pid *pid;
+ 	kuid_t uid;
+ 	u8 uid_hash;
+ 	unsigned long flags;
+@@ -275,12 +275,8 @@
+ 	struct gpu_dvfs_metrics_uid_stats *stats = NULL;
+ 	int ret = 0;
+ 
+-	/* Get UID from task_struct */
+-	pid = find_get_pid(kctx->kprcs->tgid);
+-	task = get_pid_task(pid, PIDTYPE_TGID);
+-	uid = task->cred->uid;
+-	put_task_struct(task);
+-	put_pid(pid);
++	/* Context creation runs in the process that owns the GPU context. */
++	uid = task_uid(current->group_leader);
+ 	uid_hash = gpu_dvfs_hash_uid_stats(__kuid_val(uid));
+ 
+ 	mutex_lock(&kbdev->kctx_list_lock);
+@@ -316,7 +312,7 @@
+ 		spin_unlock_irqrestore(&pc->dvfs.metrics.lock, flags);
+ 	}
+ 
+-	stats->active_kctx_count++;
++	atomic_inc(&stats->active_kctx_count);
+ 
+ 	/* Store a direct link in the kctx */
+ 	pd->stats = stats;
+@@ -336,15 +332,10 @@
+  */
+ void gpu_dvfs_kctx_term(struct kbase_context *kctx)
+ {
+-	struct kbase_device *kbdev = kctx->kbdev;
+ 	struct pixel_platform_data *pd = kctx->platform_data;
+ 	struct gpu_dvfs_metrics_uid_stats *stats = pd->stats;
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+-	stats->active_kctx_count--;
+-	WARN_ON(stats->active_kctx_count < 0);
+-	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
++
++	WARN_ON(atomic_dec_return(&stats->active_kctx_count) < 0);
+ }
+ 
+ int gpu_dvfs_metrics_init(struct kbase_device *kbdev)
+diff --git a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs.h b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs.h
+--- a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs.h
++++ b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_dvfs.h
+@@ -143,8 +143,7 @@
+ /**
+  * struct gpu_dvfs_metrics_uid_stats - Stores time in state data for a UID
+  *
+- * @active_kctx_count:  Count of active kernel contexts operating under this UID. Should only be
+- *                      accessed while holding the kctx_list lock.
++ * @active_kctx_count:  Number of active contexts for this UID.
+  * @uid:                The UID for this stats block.
+  * @active_work_count:  Count of currently executing units of work on the GPU from this UID. Should
+  *                      only be accessed while holding the hwaccess lock if using a job manager GPU
+@@ -163,7 +162,7 @@
+  *                      Should only be accessed while holding the kctx_list lock.
+  */
+ struct gpu_dvfs_metrics_uid_stats {
+-	int active_kctx_count;
++	atomic_t active_kctx_count;
+ 	kuid_t uid;
+ 	int active_work_count;
+ 	u64 period_start;
+diff --git a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_sysfs.c b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_sysfs.c
+--- a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_sysfs.c
++++ b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu_sysfs.c
+@@ -991,7 +991,9 @@
+ 	if (!pc)
+ 		return -ENODEV;
+ 
+-	totals = kzalloc(sizeof(u64) * pc->dvfs.table_size, GFP_KERNEL);
++	totals = kcalloc(pc->dvfs.table_size, sizeof(*totals), GFP_KERNEL);
++	if (!totals)
++		return -ENOMEM;
+ 
+ 	seq_printf(file, "            | ");
+ 	for (i=0; i < pc->dvfs.table_size; i++)
+@@ -1001,7 +1003,7 @@
+ 	/* Grab the lock before reading the entries upon debugfs read. */
+ 	spin_lock_irqsave(&pc->dvfs.metrics.lock, flags);
+ 	hash_for_each(pc->dvfs.metrics.uid_stats_table, bkt, entry, uid_list_node) {
+-		seq_printf(file, "%6d (%2d) | ", __kuid_val(entry->uid), entry->active_kctx_count);
++		seq_printf(file, "%6d (%2d) | ", __kuid_val(entry->uid), atomic_read(&entry->active_kctx_count));
+ 		for (i=0; i < pc->dvfs.table_size; i++) {
+ 			totals[i] += entry->tis_stats[i].time_total;
+ 			seq_printf(file, "%9llu  ", entry->tis_stats[i].time_total / NSEC_PER_MSEC);
