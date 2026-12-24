@@ -110,3 +110,6 @@
 0112-gps-serialize-RX-TX-enqueue-and-teardown.patch
 0113-gps-release-BBD-device-and-notifier.patch
 0114-gps-publish-ttyBCM-after-setup.patch
+0115-gpu-mali-serialize-deferred-pool-workqueue-teardown.patch
+0116-gxp-serialize-power-workqueue-teardown.patch
+0117-mfc-serialize-workqueue-and-timer-teardown.patch

@@ -1,0 +1,457 @@
+Subject: [PATCH] mfc: serialize workqueue and timer teardown
+
+Add mfc_queue_work() using RCU read lock and smp_load_acquire() so
+workqueue submission cannot race with teardown. Publish workqueues
+with smp_store_release() during probe and return -ENOMEM on allocation
+failure. Shutdown meerkat and idle timers permanently during teardown
+and wait for RCU readers before destroy_workqueue().
+
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c
+@@ -522,7 +522,7 @@
+ 	MFC_TRACE_CTX_LT("[INFO] %s %s opened (ctx:%d, total:%d)\n", ctx->is_drm ? "DRM" : "Normal",
+ 			mfc_is_decoder_node(node) ? "DEC" : "ENC", ctx->num, dev->num_inst);
+ 
+-	queue_work(dev->butler_wq, &dev->butler_work);
++	mfc_queue_work(&dev->butler_wq, &dev->butler_work);
+ 
+ 	mutex_unlock(&dev->mfc_mutex);
+ 	return ret;
+@@ -647,7 +647,7 @@
+ 
+ 	mfc_dev_info("mfc driver release finished [%d:%d]\n", dev->num_drm_inst, dev->num_inst);
+ 
+-	queue_work(dev->butler_wq, &dev->butler_work);
++	mfc_queue_work(&dev->butler_wq, &dev->butler_work);
+ 
+ end_release:
+ 	mutex_unlock(&dev->mfc_migrate_mutex);
+@@ -1023,6 +1023,7 @@
+ /* MFC probe function */
+ static int mfc_probe(struct platform_device *pdev)
+ {
++	struct workqueue_struct *wq;
+ 	struct device *device = &pdev->dev;
+ 	struct device_node *np = device->of_node;
+ 	struct mfc_dev *dev;
+@@ -1122,22 +1123,26 @@
+ 	/* end of node setting*/
+ 
+ 	/* instance migration worker */
+-	dev->migration_wq = alloc_workqueue("mfc/inst_migration", WQ_UNBOUND
++	wq = alloc_workqueue("mfc/inst_migration", WQ_UNBOUND
+ 					| WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);
+-	if (dev->migration_wq == NULL) {
++	if (wq == NULL) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for migration wq\n");
++		ret = -ENOMEM;
+ 		goto err_migration_work;
+ 	}
+ 	INIT_WORK(&dev->migration_work, mfc_rm_migration_worker);
++	smp_store_release(&dev->migration_wq, wq);
+ 
+ 	/* main butler worker */
+-	dev->butler_wq = alloc_workqueue("mfc/butler", WQ_UNBOUND
++	wq = alloc_workqueue("mfc/butler", WQ_UNBOUND
+ 					| WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);
+-	if (dev->butler_wq == NULL) {
++	if (wq == NULL) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for butler\n");
++		ret = -ENOMEM;
+ 		goto err_butler_wq;
+ 	}
+ 	INIT_WORK(&dev->butler_work, mfc_butler_worker);
++	smp_store_release(&dev->butler_wq, wq);
+ 
+ 	/* dump information call-back function */
+ 	dev->dump_ops = &mfc_dump_ops;
+@@ -1154,7 +1159,9 @@
+ 
+ /* Deinit MFC if probe had failed */
+ err_butler_wq:
+-	destroy_workqueue(dev->migration_wq);
++	wq = xchg(&dev->migration_wq, NULL);
++	synchronize_rcu();
++	destroy_workqueue(wq);
+ err_migration_work:
+ 	video_unregister_device(dev->vfd_enc_otf_drm);
+ alloc_vdev_enc_otf_drm:
+@@ -1180,14 +1187,17 @@
+ /* Remove the driver */
+ static void mfc_remove(struct platform_device *pdev)
+ {
++	struct workqueue_struct *butler_wq, *migration_wq;
+ 	struct mfc_dev *dev = platform_get_drvdata(pdev);
+ 
+ 	dev_dbg(&pdev->dev, "%s++\n", __func__);
+ 	v4l2_info(&dev->v4l2_dev, "Removing %s\n", pdev->name);
+-	flush_workqueue(dev->butler_wq);
+-	destroy_workqueue(dev->butler_wq);
+-	flush_workqueue(dev->migration_wq);
+-	destroy_workqueue(dev->migration_wq);
++	butler_wq = xchg(&dev->butler_wq, NULL);
++	migration_wq = xchg(&dev->migration_wq, NULL);
++	synchronize_rcu();
++	destroy_workqueue(butler_wq);
++	destroy_workqueue(migration_wq);
++
+ 	mfc_deinit_debugfs(dev);
+ 	video_unregister_device(dev->vfd_enc);
+ 	video_unregister_device(dev->vfd_dec);
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c
+@@ -563,8 +563,31 @@
+ #endif
+ 
+ /* MFC probe function */
++static void mfc_core_stop_queues(struct mfc_core *core)
++{
++	struct workqueue_struct *meerkat_wq, *mfc_idle_wq, *butler_wq;
++
++	meerkat_wq = xchg(&core->meerkat_wq, NULL);
++	mfc_idle_wq = xchg(&core->mfc_idle_wq, NULL);
++	butler_wq = xchg(&core->butler_wq, NULL);
++	if (meerkat_wq)
++		timer_shutdown_sync(&core->meerkat_timer);
++	if (mfc_idle_wq)
++		timer_shutdown_sync(&core->mfc_idle_timer);
++
++	/* Wait for submitters that read a queue before detachment. */
++	synchronize_rcu();
++	if (meerkat_wq)
++		destroy_workqueue(meerkat_wq);
++	if (mfc_idle_wq)
++		destroy_workqueue(mfc_idle_wq);
++	if (butler_wq)
++		destroy_workqueue(butler_wq);
++}
++
+ static int mfc_core_probe(struct platform_device *pdev)
+ {
++	struct workqueue_struct *wq;
+ 	struct iommu_domain *domain;
+ 	struct mfc_core *core;
+ 	struct mfc_dev *dev;
+@@ -628,37 +651,43 @@
+ 	mfc_create_bits(&core->work_bits);
+ 
+ 	/* MFC meerkat timer */
+-	core->meerkat_wq = create_singlethread_workqueue("mfc_core/meerkat");
+-	if (!core->meerkat_wq) {
++	wq = create_singlethread_workqueue("mfc_core/meerkat");
++	if (!wq) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for meerkat\n");
++		ret = -ENOMEM;
+ 		goto err_wq_meerkat;
+ 	}
+ 	INIT_WORK(&core->meerkat_work, mfc_core_meerkat_worker);
++	smp_store_release(&core->meerkat_wq, wq);
+ 	atomic_set(&core->meerkat_tick_running, 0);
+ 	atomic_set(&core->meerkat_tick_cnt, 0);
+ 	atomic_set(&core->meerkat_run, 0);
+ 	timer_setup(&core->meerkat_timer, mfc_core_meerkat_tick, 0);
+ 
+ 	/* MFC timer for HW idle checking */
+-	core->mfc_idle_wq = create_singlethread_workqueue("mfc_core/idle");
+-	if (!core->mfc_idle_wq) {
++	wq = create_singlethread_workqueue("mfc_core/idle");
++	if (!wq) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for MFC QoS idle\n");
++		ret = -ENOMEM;
+ 		goto err_wq_idle;
+ 	}
+ 	INIT_WORK(&core->mfc_idle_work, mfc_core_qos_idle_worker);
++	smp_store_release(&core->mfc_idle_wq, wq);
+ 	timer_setup(&core->mfc_idle_timer, mfc_core_idle_checker, 0);
+ 	mutex_init(&core->idle_qos_mutex);
+ 
+ 	INIT_LIST_HEAD(&core->qos_queue);
+ 
+ 	/* core butler worker */
+-	core->butler_wq = alloc_workqueue("mfc_core/butler", WQ_UNBOUND
++	wq = alloc_workqueue("mfc_core/butler", WQ_UNBOUND
+ 					| WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);
+-	if (core->butler_wq == NULL) {
++	if (wq == NULL) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for butler\n");
+-		goto err_butler_wq;
++		ret = -ENOMEM;
++		goto err_wq_idle;
+ 	}
+ 	INIT_WORK(&core->butler_work, mfc_core_butler_worker);
++	smp_store_release(&core->butler_wq, wq);
+ 
+ 	/* dump information call-back function */
+ 	core->dump_ops = &mfc_core_dump_ops;
+@@ -757,16 +786,13 @@
+ 	return 0;
+ 
+ err_alloc_debug:
++	mfc_core_stop_queues(core);
+ #if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
+ 	mfc_mem_special_buf_free(dev, &core->drm_fw_buf);
+ #endif
+-	destroy_workqueue(core->butler_wq);
+-err_butler_wq:
+-	timer_delete_sync(&core->mfc_idle_timer);
+-	destroy_workqueue(core->mfc_idle_wq);
++	goto err_wq_meerkat;
+ err_wq_idle:
+-	timer_delete_sync(&core->meerkat_timer);
+-	destroy_workqueue(core->meerkat_wq);
++	mfc_core_stop_queues(core);
+ err_wq_meerkat:
+ 	mfc_core_deinit_memlog(core);
+ #if IS_ENABLED(CONFIG_EXYNOS_IMGLOADER)
+@@ -801,19 +827,12 @@
+ 
+ 	dev_dbg(&pdev->dev, "%s++\n", __func__);
+ 
++	mfc_core_stop_queues(core);
+ 	if (core->dbg_info.addr)
+ 		vfree(core->dbg_info.addr);
+ #ifdef CONFIG_MFC_USE_COREDUMP
+ 	platform_device_unregister(&mfc_core_sscd_dev);
+ #endif
+-	timer_delete_sync(&core->meerkat_timer);
+-	flush_workqueue(core->meerkat_wq);
+-	destroy_workqueue(core->meerkat_wq);
+-	timer_delete_sync(&core->mfc_idle_timer);
+-	flush_workqueue(core->mfc_idle_wq);
+-	destroy_workqueue(core->mfc_idle_wq);
+-	flush_workqueue(core->butler_wq);
+-	destroy_workqueue(core->butler_wq);
+ 	mfc_core_destroy_listable_wq_core(core);
+ 	mfc_core_run_deinit_hw(core);
+ 	free_irq(core->irq, core);
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c
+@@ -483,7 +483,7 @@
+ 
+ 	/* Trigger again if other instance's work is waiting */
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ }
+ 
+ /*
+@@ -711,7 +711,7 @@
+ 			mfc_core_release_hwlock_ctx(core_ctx);
+ 
+ 			if (mfc_core_is_work_to_do(core))
+-				queue_work(core->butler_wq, &core->butler_work);
++				mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 			ret = 0;
+ 		}
+@@ -741,7 +741,7 @@
+ 				mfc_core_release_hwlock_ctx(core_ctx);
+ 
+ 				if (mfc_core_is_work_to_do(core))
+-					queue_work(core->butler_wq, &core->butler_work);
++					mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 				ret = 0;
+ 			} else {
+ 				ret = 1;
+@@ -763,7 +763,7 @@
+ 			mfc_core_release_hwlock_ctx(core_ctx);
+ 
+ 			if (mfc_core_is_work_to_do(core))
+-				queue_work(core->butler_wq, &core->butler_work);
++				mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 			ret = 0;
+ 		}
+ 		break;
+@@ -1058,7 +1058,7 @@
+ 
+ 			mfc_wake_up_core_ctx(core_ctx, reason, err);
+ 			mfc_core_release_hwlock_ctx(core_ctx);
+-			queue_work(core->butler_wq, &core->butler_work);
++			mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 		} else {
+ 			mfc_debug(2, "No preempt_ctx and no waiting module\n");
+ 			new_ctx_index = mfc_core_get_new_ctx(core);
+@@ -1072,7 +1072,7 @@
+ 
+ 				mfc_wake_up_core_ctx(core_ctx, reason, err);
+ 				mfc_core_release_hwlock_ctx(core_ctx);
+-				queue_work(core->butler_wq, &core->butler_work);
++				mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 			} else {
+ 				mfc_debug(2, "There is a ctx to run\n");
+ 				core->continue_clock_on = true;
+@@ -1089,7 +1089,7 @@
+ 					spin_unlock_irqrestore(&core->hwlock.lock, flags);
+ 
+ 					mfc_core_release_hwlock_ctx(core_ctx);
+-					queue_work(core->butler_wq, &core->butler_work);
++					mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 				} else {
+ 					mfc_debug(2, "Work to do successively (next ctx: %d)\n", new_ctx_index);
+ 					__mfc_transfer_hwlock_ctx_protected(core, new_ctx_index);
+@@ -1109,13 +1109,13 @@
+ 		core->continue_clock_on = false;
+ 		mfc_core_pm_clock_off(core);
+ 		mfc_wake_up_core_ctx(core_ctx, reason, err);
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 		spin_unlock_irqrestore(&core->hwlock.lock, flags);
+ 	}
+ 
+ 	if (need_butler)
+-		queue_work(core->dev->butler_wq, &core->dev->butler_work);
+-
+-	__mfc_print_hwlock(core);
+-}
++		mfc_queue_work(&core->dev->butler_wq, &core->dev->butler_work);
++
++	__mfc_print_hwlock(core);
++}
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c
+@@ -1868,7 +1868,7 @@
+ 	}
+ 
+ 	if (ret == 0)
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return ret;
+ }
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c
+@@ -714,7 +714,7 @@
+ 	if (ctx->otf_handle)
+ 		mfc_core_otf_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return ret;
+ 
+@@ -912,7 +912,7 @@
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return;
+ 
+@@ -1043,7 +1043,7 @@
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return;
+ 
+@@ -1115,7 +1115,7 @@
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ }
+ 
+ void mfc_core_instance_finishing(struct mfc_core *core, struct mfc_ctx *ctx)
+@@ -1188,7 +1188,7 @@
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ }
+ 
+ int mfc_core_request_work(struct mfc_core *core, enum mfc_request_work work,
+@@ -1198,7 +1198,7 @@
+ 	case MFC_WORK_BUTLER:
+ 		mfc_core_debug(3, "request_work: butler\n");
+ 		if (mfc_core_is_work_to_do(core))
+-			queue_work(core->butler_wq, &core->butler_work);
++			mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 		break;
+ 	case MFC_WORK_TRY:
+ 		mfc_core_debug(3, "request_work: try_run\n");
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c
+@@ -873,7 +873,7 @@
+ 
+ 	mfc_core_otf_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	mfc_dev_debug_leave();
+ 
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h
+@@ -33,6 +33,8 @@
+ #ifdef CONFIG_MFC_USE_BTS
+ #include <soc/google/bts.h>
+ #endif
++#include <linux/rcupdate.h>
++#include <linux/workqueue.h>
+ #include <linux/videodev2.h>
+ #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
+ #include <soc/google/exynos-itmon.h>
+@@ -1188,6 +1190,18 @@
+ 	unsigned int sfr_enable;
+ };
+ 
++/* Removal waits for readers after it clears the queue pointers. */
++static inline void mfc_queue_work(struct workqueue_struct **slot, struct work_struct *work)
++{
++	struct workqueue_struct *wq;
++
++	rcu_read_lock();
++	wq = smp_load_acquire(slot);
++	if (wq)
++		queue_work(wq, work);
++	rcu_read_unlock();
++}
++
+ /**
+  * struct mfc_dev - The struct containing driver internal parameters.
+  */
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c
+@@ -937,7 +937,7 @@
+ 	spin_unlock_irqrestore(&dev->ctx_list_lock, flags);
+ 
+ 	if (dev->move_ctx_cnt)
+-		queue_work(dev->migration_wq, &dev->migration_work);
++		mfc_queue_work(&dev->migration_wq, &dev->migration_work);
+ 
+ 	return;
+ }
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c
+@@ -709,7 +709,7 @@
+ 		 * reset the MFC. */
+ 		mfc_core_err("[%d] Time out during waiting for HW\n",
+ 				atomic_read(&core->meerkat_tick_cnt));
+-		queue_work(core->meerkat_wq, &core->meerkat_work);
++		mfc_queue_work(&core->meerkat_wq, &core->meerkat_work);
+ 	}
+ 
+ 	mod_timer(&core->meerkat_timer, jiffies + msecs_to_jiffies(MEERKAT_TICK_INTERVAL));
+@@ -785,6 +785,6 @@
+ 
+ #ifdef CONFIG_MFC_USE_BUS_DEVFREQ
+ 	mfc_core_change_idle_mode(core, MFC_IDLE_MODE_RUNNING);
+-	queue_work(core->mfc_idle_wq, &core->mfc_idle_work);
++	mfc_queue_work(&core->mfc_idle_wq, &core->mfc_idle_work);
+ #endif
+ }
