@@ -1,26 +1,100 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bhazheng <70946115+bhazheng@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 14:10:02 +0700
-Subject: [PATCH 80/80] input: goodixfp: enable IRQ wake in irq_setup to balance gf_disable_irq
-
-irq_setup() requests the Goodix fingerprint IRQ and sets
-gf_dev->irq_enabled = 1 without calling enable_irq_wake(). When the
-fingerprint HAL subsequently issues GF_IOC_DISABLE_IRQ, gf_disable_irq()
-calls disable_irq_wake() on an IRQ with wake_depth == 0, triggering
-WARNING: kernel/irq/manage.c:899 at irq_set_irq_wake and tainting the
-kernel.
-
-Call enable_irq_wake(gf_dev->irq) in irq_setup() before setting
-gf_dev->irq_enabled = 1 so enable/disable pairs stay balanced.
+Subject: [PATCH] input: goodixfp: balance IRQ wake and propagate failures
 
 diff --git a/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c b/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c
 --- a/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c
 +++ b/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c
-@@ -343,6 +343,7 @@ static int irq_setup(struct gf_dev *gf_dev)
+@@ -82,28 +82,36 @@
+ #endif
+ };
+ 
+-static void gf_enable_irq(struct gf_dev *gf_dev)
+-{
+-	if (gf_dev->irq_enabled) {
+-		pr_warn("IRQ has been enabled.\n");
+-		return;
+-	}
++static int gf_enable_irq(struct gf_dev *gf_dev)
++{
++	int ret;
++
++	if (gf_dev->irq_enabled)
++		return 0;
++
++	ret = enable_irq_wake(gf_dev->irq);
++	if (ret)
++		return ret;
+ 
+ 	enable_irq(gf_dev->irq);
+-	enable_irq_wake(gf_dev->irq);
+ 	gf_dev->irq_enabled = 1;
+-}
+-
+-static void gf_disable_irq(struct gf_dev *gf_dev)
+-{
+-	if (!gf_dev->irq_enabled) {
+-		pr_warn("IRQ has been disabled.\n");
+-		return;
+-	}
++	return 0;
++}
++
++static int gf_disable_irq(struct gf_dev *gf_dev)
++{
++	int ret;
++
++	if (!gf_dev->irq_enabled)
++		return 0;
++
++	ret = disable_irq_wake(gf_dev->irq);
++	if (ret)
++		return ret;
+ 
+ 	disable_irq(gf_dev->irq);
+-	disable_irq_wake(gf_dev->irq);
+ 	gf_dev->irq_enabled = 0;
++	return 0;
+ }
+ 
+ #ifdef AP_CONTROL_CLK
+@@ -339,14 +347,21 @@
  		pr_err("failed to request IRQ:%d\n", gf_dev->irq);
  		return status;
  	}
-+	enable_irq_wake(gf_dev->irq);
++	status = enable_irq_wake(gf_dev->irq);
++	if (status) {
++		free_irq(gf_dev->irq, gf_dev);
++		return status;
++	}
  	gf_dev->irq_enabled = 1;
  
- 	return status;
+-	return status;
++	return 0;
+ }
+ 
+ static void irq_cleanup(struct gf_dev *gf_dev)
+ {
+-	gf_disable_irq(gf_dev);
++	if (gf_disable_irq(gf_dev))
++		pr_err("Failed to disable wake for IRQ %d\n", gf_dev->irq);
++	gf_dev->irq_enabled = 0;
+ 	free_irq(gf_dev->irq, gf_dev);
+ }
+ 
+@@ -419,12 +434,12 @@
+ 
+ 	case GF_IOC_DISABLE_IRQ:
+ 		pr_debug("%s GF_IOC_DISABEL_IRQ\n", __func__);
+-		gf_disable_irq(gf_dev);
++		retval = gf_disable_irq(gf_dev);
+ 		break;
+ 
+ 	case GF_IOC_ENABLE_IRQ:
+ 		pr_debug("%s GF_IOC_ENABLE_IRQ\n", __func__);
+-		gf_enable_irq(gf_dev);
++		retval = gf_enable_irq(gf_dev);
+ 		break;
+ 
+ 	case GF_IOC_RESET:

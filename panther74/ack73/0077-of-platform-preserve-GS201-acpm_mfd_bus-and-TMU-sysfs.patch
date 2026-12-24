@@ -9,14 +9,13 @@ used by android.hardware.thermal-service.pixel) and 100a0000.{MID,LITTLE,ISP}
 / 100b0000.{TPU,AUR} (sysfs_thermal).
 
 Map acpm_mfd_bus-0/1 back to their legacy platform bus IDs and populate
-children of tmu-* simple-bus containers directly under the platform bus
+GS201 TMU children of tmu-* simple-bus containers directly under the platform bus
 so vendor SELinux labeling works cleanly while keeping dtc at 0 warnings.
 
 diff --git a/drivers/of/platform.c b/drivers/of/platform.c
-index 8b1e764..f5ef8c0 100644
 --- a/drivers/of/platform.c
 +++ b/drivers/of/platform.c
-@@ -358,6 +358,19 @@ static int of_platform_bus_create(struct device_node *bus,
+@@ -358,6 +358,19 @@
  		platform_data = auxdata->platform_data;
  	}
  
@@ -36,28 +35,20 @@ index 8b1e764..f5ef8c0 100644
  	if (of_device_is_compatible(bus, "arm,primecell")) {
  		/*
  		 * Don't return an error here to keep compatibility with older
-@@ -371,11 +384,19 @@ static int of_platform_bus_create(struct device_node *bus,
- 	if (!dev || !of_match_node(matches, bus))
+@@ -372,8 +385,15 @@
  		return 0;
  
--	for_each_child_of_node_scoped(bus, child) {
--		pr_debug("   create child: %pOF\n", child);
--		rc = of_platform_bus_create(child, matches, lookup, &dev->dev, strict);
--		if (rc)
--			break;
-+	{
+ 	for_each_child_of_node_scoped(bus, child) {
 +		struct device *child_parent = &dev->dev;
 +
-+		if (of_device_is_compatible(bus, "simple-bus") &&
++		if (of_device_is_compatible(child, "samsung,gs201-tmu-v2") &&
++		    of_device_is_compatible(bus, "simple-bus") &&
 +		    !strncmp(bus->name, "tmu-", 4))
 +			child_parent = parent;
 +
-+		for_each_child_of_node_scoped(bus, child) {
-+			pr_debug("   create child: %pOF\n", child);
-+			rc = of_platform_bus_create(child, matches, lookup, child_parent, strict);
-+			if (rc)
-+				break;
-+		}
+ 		pr_debug("   create child: %pOF\n", child);
+-		rc = of_platform_bus_create(child, matches, lookup, &dev->dev, strict);
++		rc = of_platform_bus_create(child, matches, lookup, child_parent, strict);
+ 		if (rc)
+ 			break;
  	}
- 	of_node_set_flag(bus, OF_POPULATED_BUS);
- 	return rc;

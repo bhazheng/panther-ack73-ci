@@ -23,18 +23,26 @@ index 5d17a91..678080e 100644
  ifneq ($(CONFIG_BCMDHD_PCIE),)
  	DHDCFLAGS += -DDHD_LINUX_STD_FW_API
 diff --git a/google-modules/wlan/bcm4389/dhd_linux.c b/google-modules/wlan/bcm4389/dhd_linux.c
-index 81b12d6..9aad17e 100644
 --- a/google-modules/wlan/bcm4389/dhd_linux.c
 +++ b/google-modules/wlan/bcm4389/dhd_linux.c
-@@ -4921,8 +4921,9 @@ dhd_dpc_thread(void *data)
+@@ -4917,8 +4917,19 @@
  	tsk_ctl_t *tsk = (tsk_ctl_t *)data;
  	dhd_info_t *dhd = (dhd_info_t *)tsk->parent;
  
--#ifdef CUSTOM_DPC_CPUCORE
++#ifdef CUSTOM_DPC_CPUMASK
++	const cpumask_t mask = { .bits = { CUSTOM_DPC_CPUMASK } };
++	int ret = set_cpus_allowed_ptr(current, &mask);
++
++	if (ret)
++		DHD_ERROR(("%s: DPC CPU mask failed: %d\n", __func__, ret));
++#endif
+ #ifdef CUSTOM_DPC_CPUCORE
 -	set_cpus_allowed_ptr(current, cpumask_of(CUSTOM_DPC_CPUCORE));
 +#ifdef CUSTOM_DPC_CPUMASK
-+	set_cpus_allowed_ptr(current,
-+		to_cpumask(&(unsigned long){ CUSTOM_DPC_CPUMASK }));
++	if (ret)
++#endif
++		if (set_cpus_allowed_ptr(current, cpumask_of(CUSTOM_DPC_CPUCORE)))
++			DHD_ERROR(("%s: DPC CPU fallback failed\n", __func__));
  #endif
  #ifdef CUSTOM_SET_CPUCORE
  	dhd->pub.current_dpc = current;
