@@ -1,0 +1,131 @@
+Subject: [PATCH] gps: pass the BBD instance to cleanup and release the minor range
+
+The SPI driver owns the device data. Pass its BBD pointer directly.
+Check the returned class device and unregister the PM notifier before
+freeing its owner. Release the allocated minor range as one unit.
+
+diff --git a/google-modules/gps/broadcom/bcm47765/bbd.c b/google-modules/gps/broadcom/bcm47765/bbd.c
+--- a/google-modules/gps/broadcom/bcm47765/bbd.c
++++ b/google-modules/gps/broadcom/bcm47765/bbd.c
+@@ -735,7 +735,7 @@
+ 	 * Allocate device major number for this BBD device
+ 	 * Starts minor number from 1 to ignore BBD SHMD device
+ 	 */
+-	ret = alloc_chrdev_region(&bbd->dev_num, 1, BBD_DEVICE_INDEX, "bbd");
++	ret = alloc_chrdev_region(&bbd->dev_num, 1, BBD_DEVICE_INDEX - 1, "bbd");
+ 	if (ret) {
+ 		pr_err("failed to alloc_chrdev_region(), ret=%d", ret);
+ 		goto exit;
+@@ -745,7 +745,7 @@
+ 	bbd->class = class_create("bbd");
+ 	if (IS_ERR(bbd->class)) {
+ 		pr_err("failed to create class bbd\n");
+-		goto exit;
++		goto free_region;
+ 	}
+ 
+ 	/* Create BBD char devices */
+@@ -781,17 +781,16 @@
+ 		if (ret) {
+ 			pr_err("failed to cdev_add() \"%s\", ret=%d",
+ 					 bbd_dev_name[minor], ret);
+-			unregister_chrdev_region(bbd_cdev->devno, 1);
+ 			goto free_class;
+ 		}
+ 
+ 		/* Let it show in FS */
+ 		bbd_cdev->dev = device_create(bbd->class, NULL,
+ 				bbd_cdev->devno, bbd, "%s", bbd_dev_name[minor]);
+-		if (IS_ERR_OR_NULL(dev)) {
++		if (IS_ERR(bbd_cdev->dev)) {
++			ret = PTR_ERR(bbd_cdev->dev);
+ 			pr_err("failed to device_create() \"%s\", ret = %d",
+ 					bbd_dev_name[minor], ret);
+-			unregister_chrdev_region(bbd_cdev->devno, 1);
+ 			cdev_del(&bbd_cdev->cdev);
+ 			goto free_class;
+ 		}
+@@ -810,8 +809,11 @@
+ 
+ #if IS_ENABLED(CONFIG_SENSORS_SSP)
+ 	/* Now, we can initialize SSP */
+-	if (device_register(&dummy_spi.dev))
++	if (device_register(&dummy_spi.dev)) {
++		put_device(&dummy_spi.dev);
++		unregister_pm_notifier(&bbd->notifier);
+ 		goto free_class;
++	}
+ 
+ 	struct spi_device *spi = to_spi_device(dev);
+ 	void *org_priv, *new_priv;
+@@ -838,9 +840,10 @@
+ 
+ 		device_destroy(bbd->class, devno);
+ 		cdev_del(cdev);
+-		unregister_chrdev_region(devno, 1);
+ 	}
+ 	class_destroy(bbd->class);
++free_region:
++	unregister_chrdev_region(bbd->dev_num, BBD_DEVICE_INDEX - 1);
+ exit:
+ 	kvfree(bbd);
+ 	return NULL;
+@@ -848,9 +851,8 @@
+ 
+ EXPORT_SYMBOL_GPL(bbd_init);
+ 
+-void bbd_exit(struct device *dev)
+-{
+-	struct bbd_device *bbd = dev_get_drvdata(dev);
++void bbd_exit(struct bbd_device *bbd)
++{
+ 	int minor;
+ 
+ #if IS_ENABLED(CONFIG_SENSORS_SSP)
+@@ -858,13 +860,13 @@
+ 	pssp_driver->shutdown(&dummy_spi);
+ #endif
+ 
++	unregister_pm_notifier(&bbd->notifier);
+ 	/* Remove BBD char devices */
+ 	for (minor = BBD_MINOR_SENSOR; minor < BBD_DEVICE_INDEX; minor++) {
+ 		struct bbd_cdev_priv *bbd_cdev = &bbd->priv[minor];
+ 
+ 		device_destroy(bbd->class, bbd_cdev->devno);
+ 		cdev_del(&bbd_cdev->cdev);
+-		unregister_chrdev_region(bbd_cdev->devno, 1);
+ 
+ 		pr_info("(%d,%d) unregistered /dev/%s\n",
+ 				MAJOR(bbd->dev_num), minor, bbd_dev_name[minor]);
+@@ -875,6 +877,7 @@
+ #endif
+ 	/* Remove class */
+ 	class_destroy(bbd->class);
++	unregister_chrdev_region(bbd->dev_num, BBD_DEVICE_INDEX - 1);
+ 	kvfree(bbd);
+ }
+ 
+diff --git a/google-modules/gps/broadcom/bcm47765/bbd.h b/google-modules/gps/broadcom/bcm47765/bbd.h
+--- a/google-modules/gps/broadcom/bcm47765/bbd.h
++++ b/google-modules/gps/broadcom/bcm47765/bbd.h
+@@ -197,7 +197,7 @@
+ extern void	bbd_register(void *ext_data, struct bbd_callbacks *pcallbacks);
+ extern int	bbd_mcu_reset(void);
+ extern struct bbd_device *bbd_init(struct device *dev, bool legacy_patch);
+-extern void bbd_exit(struct device *dev);
++extern void bbd_exit(struct bbd_device *bbd);
+ extern void bcm_ssi_debug(struct device *dev, int type, bool value);
+ 
+ #endif /* __BBD_H__ */
+diff --git a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+--- a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
++++ b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+@@ -1576,7 +1576,7 @@
+ 	}
+ 
+ 	/* Free everything */
+-	bbd_exit(&spi->dev);
++	bbd_exit(priv->bbd);
+ 
+ 	/* Clean ssr dump driver */
+ 	platform_device_unregister(&priv->sscd_dev);

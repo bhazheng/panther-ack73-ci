@@ -1,0 +1,186 @@
+Subject: [PATCH] gps: publish ttyBCM after setup and unwind failed probes
+
+Initialize the locks, BBD and IRQ before accepting file operations.
+Remove the misc device and sysfs entries before teardown. Expose the
+coredump endpoint only after registration and check the report callback.
+
+diff --git a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+--- a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
++++ b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+@@ -67,13 +67,13 @@
+ 	int length;
+ 	char *reason;
+ 	static time64_t last_trigger_time;
+-	struct sscd_segment seg;
++	struct sscd_segment seg = {};
+ 	time64_t trigger_time = ktime_get_seconds();
+ 	struct spi_device *spi = to_spi_device(dev);
+ 	struct bcm_spi_priv *priv = spi_get_drvdata(spi);
+ 	struct sscd_platform_data *pdata = dev_get_platdata(&priv->sscd_dev.dev);
+ 
+-	if (pdata->sscd_report)
++	if (!pdata || !pdata->sscd_report)
+ 		return -EPIPE;
+ 
+ 	/* Ignore the trigger time less than 30 seconds */
+@@ -1481,14 +1481,50 @@
+ 	priv->misc.name = "ttyBCM";
+ 	priv->misc.fops = &bcm_spi_fops;
+ 
++	/* Set driver data */
++	spi_set_drvdata(spi, priv);
++
++	/* Init - miscdev stuff */
++	init_waitqueue_head(&priv->poll_wait);
++	priv->read_buf.buf = priv->_read_buf;
++	priv->write_buf.buf = priv->_write_buf;
++	mutex_init(&priv->rlock);
++	mutex_init(&priv->wlock);
++	priv->busy = false;
++
++	/* Init - work */
++	INIT_WORK((struct work_struct *)&priv->rxtx_work, bcm_rxtx_work_func);
++
++	/* Init - irq stuff */
++	spin_lock_init(&priv->irq_lock);
++	atomic_set(&priv->irq_enabled, 0);
++	atomic_set(&priv->suspending, 0);
++
++	/* Init - gpios */
++	priv->host_req = host_req;
++	priv->mcu_req  = mcu_req;
++	priv->mcu_resp = mcu_resp;
++	priv->nstandby = nstandby;
++
++	/* Init BBD & SSP */
++	priv->bbd = bbd_init(&spi->dev, legacy_patch);
++	if (priv->bbd == NULL)
++		goto free_wq;
++
++	/* Request IRQ */
++	ret = devm_request_irq(&spi->dev, spi->irq, bcm_irq_handler,
++			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "ttyBCM", priv);
++	if (ret) {
++		dev_err(&spi->dev, "Failed to register BCM477x SPI TTY IRQ %d.\n",
++				spi->irq);
++		goto free_bbd;
++	}
++
+ 	ret = misc_register(&priv->misc);
+ 	if (ret) {
+ 		dev_err(&spi->dev, "Failed to register bcm_gps_spi's misc dev. err=%d\n", ret);
+-		goto free_wq;
+-	}
+-
+-	/* Set driver data */
+-	spi_set_drvdata(spi, priv);
++		goto free_bbd;
++	}
+ 
+ 	/* Register ssrdump platform */
+ 	priv->sscd_dev = (struct platform_device){
+@@ -1505,37 +1541,12 @@
+ 	    platform_device_add(&priv->sscd_dev)) {
+ 		put_device(&priv->sscd_dev.dev);
+ 		dev_warn(&spi->dev, "Failed to register GPS coredump device\n");
+-	}
+-
+-	if (device_create_file(&spi->dev, &dev_attr_coredump))
++	} else {
++		priv->sscd_registered = true;
++	}
++
++	if (priv->sscd_registered && device_create_file(&spi->dev, &dev_attr_coredump))
+ 		dev_err(&spi->dev, "Unable to create sysfs coredump entry");
+-
+-	/* Init - miscdev stuff */
+-	init_waitqueue_head(&priv->poll_wait);
+-	priv->read_buf.buf = priv->_read_buf;
+-	priv->write_buf.buf = priv->_write_buf;
+-	mutex_init(&priv->rlock);
+-	mutex_init(&priv->wlock);
+-	priv->busy = false;
+-
+-	/* Init - work */
+-	INIT_WORK((struct work_struct *)&priv->rxtx_work, bcm_rxtx_work_func);
+-
+-	/* Init - irq stuff */
+-	spin_lock_init(&priv->irq_lock);
+-	atomic_set(&priv->irq_enabled, 0);
+-	atomic_set(&priv->suspending, 0);
+-
+-	/* Init - gpios */
+-	priv->host_req = host_req;
+-	priv->mcu_req  = mcu_req;
+-	priv->mcu_resp = mcu_resp;
+-	priv->nstandby = nstandby;
+-
+-	/* Init BBD & SSP */
+-	priv->bbd = bbd_init(&spi->dev, legacy_patch);
+-	if (priv->bbd == NULL)
+-		goto free_wq;
+ 
+ 	if (device_create_file(&priv->spi->dev, &dev_attr_nstandby))
+ 		dev_err(&spi->dev, "Unable to create sysfs 4775 nstandby entry");
+@@ -1543,20 +1554,13 @@
+ 	if (device_create_file(&priv->spi->dev, &dev_attr_sspmcureq))
+ 		dev_err(&spi->dev, "Unable to create sysfs 4775 sspmcureq entry");
+ 
+-	/* Request IRQ */
+-	ret = devm_request_irq(&spi->dev, spi->irq, bcm_irq_handler,
+-			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "ttyBCM", priv);
+-	if (ret) {
+-		dev_err(&spi->dev, "Failed to register BCM477x SPI TTY IRQ %d.\n",
+-				spi->irq);
+-		goto free_wq;
+-	}
+-
+ 	dev_info(&spi->dev, "Probe OK. ssp-host-req=%d, irq=%d, priv=0x%pK\n",
+ 			host_req, spi->irq, priv);
+ 
+ 	return 0;
+ 
++free_bbd:
++	bbd_exit(priv->bbd);
+ free_wq:
+ 	if (priv->serial_wq)
+ 		destroy_workqueue(priv->serial_wq);
+@@ -1569,6 +1573,12 @@
+ {
+ 	struct bcm_spi_priv *priv = spi_get_drvdata(spi);
+ 
++	misc_deregister(&priv->misc);
++	device_remove_file(&spi->dev, &dev_attr_nstandby);
++	device_remove_file(&spi->dev, &dev_attr_sspmcureq);
++	if (priv->sscd_registered)
++		device_remove_file(&spi->dev, &dev_attr_coredump);
++
+ 	bcm_spi_stop_queue(priv);
+ 	if (priv->ts_pinctrl) {
+ 		if (gps_pinctrl_select(priv, false) < 0)
+@@ -1578,12 +1588,8 @@
+ 	/* Free everything */
+ 	bbd_exit(priv->bbd);
+ 
+-	/* Clean ssr dump driver */
+-	platform_device_unregister(&priv->sscd_dev);
+-
+-	device_remove_file(&priv->spi->dev, &dev_attr_nstandby);
+-	device_remove_file(&priv->spi->dev, &dev_attr_sspmcureq);
+-	device_remove_file(&priv->spi->dev, &dev_attr_coredump);
++	if (priv->sscd_registered)
++		platform_device_unregister(&priv->sscd_dev);
+ }
+ 
+ static const struct spi_device_id bcm_spi_id[] = {
+diff --git a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h
+--- a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h
++++ b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h
+@@ -222,6 +222,7 @@
+ 	struct bbd_device *bbd;
+ 	/* To register ssrdump platform */
+ 	struct platform_device sscd_dev;
++	bool sscd_registered;
+ 	/* To register ssrdump driver */
+ 	struct sscd_platform_data sscd_pdata;
+ };

@@ -103,3 +103,10 @@
 0105-soc-release-debugfs-lookup-references.patch
 0106-aoc-avoid-redundant-workqueue-flush.patch
 0107-gs201-avoid-redundant-workqueue-flush.patch
+0108-gpu-pixel-use-task-uid-for-priority-requests.patch
+0109-regulator-slg51000-order-IRQ-and-workqueue-lifetime.patch
+0110-regulator-slg51002-order-IRQ-and-workqueue-lifetime.patch
+0111-gps-bbd-avoid-redundant-stat-queue-drain.patch
+0112-gps-serialize-RX-TX-enqueue-and-teardown.patch
+0113-gps-release-BBD-device-and-notifier.patch
+0114-gps-publish-ttyBCM-after-setup.patch
