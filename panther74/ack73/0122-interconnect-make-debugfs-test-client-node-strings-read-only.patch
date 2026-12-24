@@ -1,0 +1,22 @@
+Subject: [PATCH] interconnect: make debugfs test_client node strings read-only
+
+Linux 7.3.6's debugfs_create_str() rejects writable modes with a WARN_ON
+and creates no file. The interconnect test_client debugfs helper still asks
+for 0600 on src_node and dst_node, tainting the kernel during early boot on
+ACK 7.3.6. Request 0400 instead; the files are still readable for debugging
+and the warning disappears.
+
+diff --git a/drivers/interconnect/debugfs-client.c b/drivers/interconnect/debugfs-client.c
+--- a/drivers/interconnect/debugfs-client.c
++++ b/drivers/interconnect/debugfs-client.c
+@@ -162,8 +162,8 @@
+ 
+ 	client_dir = debugfs_create_dir("test_client", icc_dir);
+ 
+-	debugfs_create_str("src_node", 0600, client_dir, &src_node);
+-	debugfs_create_str("dst_node", 0600, client_dir, &dst_node);
++	debugfs_create_str("src_node", 0400, client_dir, &src_node);
++	debugfs_create_str("dst_node", 0400, client_dir, &dst_node);
+ 	debugfs_create_file("get", 0200, client_dir, NULL, &icc_get_fops);
+ 	debugfs_create_u32("avg_bw", 0600, client_dir, &avg_bw);
+ 	debugfs_create_u32("peak_bw", 0600, client_dir, &peak_bw);

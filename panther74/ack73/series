@@ -117,3 +117,4 @@
 0119-soc-google-vh-fix-idle-PMU-counters-and-sampling.patch
 0120-i2c-exynos5-demote-NACK-wakeup-logging.patch
 0121-bms-handle-transient-suspend-power-supply-errors.patch
+0122-interconnect-make-debugfs-test-client-node-strings-read-only.patch
