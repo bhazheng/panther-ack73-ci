@@ -1,0 +1,15 @@
+Subject: [PATCH] gps: bbd: avoid a second drain of the statistics queue
+
+bbd_disable_stat stops the timer and cancels the work synchronously.
+
+diff --git a/google-modules/gps/broadcom/bcm47765/bbd.c b/google-modules/gps/broadcom/bcm47765/bbd.c
+--- a/google-modules/gps/broadcom/bcm47765/bbd.c
++++ b/google-modules/gps/broadcom/bcm47765/bbd.c
+@@ -97,7 +97,6 @@
+ 
+ 	bbd_disable_stat(bbd);
+ 	if (stat1hz->workq) {
+-		flush_workqueue(stat1hz->workq);
+ 		destroy_workqueue(stat1hz->workq);
+ 		stat1hz->workq = 0;
+ 	}

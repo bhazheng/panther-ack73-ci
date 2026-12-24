@@ -1,0 +1,118 @@
+Subject: [PATCH] gps: serialize RX and TX submission with queue teardown
+
+Detach the serial queue under the IRQ lock. Wait for the IRQ outside the
+lock. Drain the queue once during shutdown or removal. Keep the suspend
+flush because suspend retains the queue.
+
+diff --git a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+--- a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
++++ b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+@@ -463,6 +463,16 @@
+ 	return rd_size;
+ }
+ 
++static void bcm_spi_queue_rxtx(struct bcm_spi_priv *priv)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->irq_lock, flags);
++	if (!atomic_read(&priv->suspending) && priv->serial_wq)
++		queue_work(priv->serial_wq, &priv->rxtx_work);
++	spin_unlock_irqrestore(&priv->irq_lock, flags);
++}
++
+ static ssize_t bcm_spi_write(
+ 		struct file *filp, const char __user *buf,
+ 		size_t size, loff_t *ppos)
+@@ -499,9 +509,7 @@
+ 	 * kick start rxtx thread
+ 	 * we don't want to queue work in suspending and shutdown
+ 	 */
+-	if (!atomic_read(&priv->suspending))
+-		queue_work(priv->serial_wq,
+-				(struct work_struct *)&priv->rxtx_work);
++	bcm_spi_queue_rxtx(priv);
+ 
+ #ifdef DEBUG_1HZ_STAT
+ 	bbd_update_stat(priv->bbd, STAT_TX_LHD, wr_size);
+@@ -1207,9 +1215,7 @@
+ 	spin_unlock(&priv->irq_lock);
+ 
+ 	/* we don't want to queue work in suspending and shutdown */
+-	if (!atomic_read(&priv->suspending))
+-		queue_work(priv->serial_wq,
+-			(struct work_struct *)&priv->rxtx_work);
++	bcm_spi_queue_rxtx(priv);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1315,27 +1321,33 @@
+ 	return 0;
+ }
+ 
++static void bcm_spi_stop_queue(struct bcm_spi_priv *priv)
++{
++	struct workqueue_struct *wq;
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->irq_lock, flags);
++	atomic_set(&priv->suspending, 1);
++	if (atomic_xchg(&priv->irq_enabled, 0))
++		disable_irq_nosync(priv->spi->irq);
++	wq = priv->serial_wq;
++	priv->serial_wq = NULL;
++	spin_unlock_irqrestore(&priv->irq_lock, flags);
++
++	synchronize_irq(priv->spi->irq);
++	if (wq)
++		destroy_workqueue(wq);
++}
++
+ static void bcm_spi_shutdown(struct spi_device *spi)
+ {
+ 	struct bcm_spi_priv *priv = spi_get_drvdata(spi);
+-	unsigned long flags;
+ 
+ #ifdef CONFIG_TRANSFER_STAT
+ 	bcm_ssi_print_trans_stat(priv);
+ #endif
+ 
+-	atomic_set(&priv->suspending, 1);
+-
+-	/* Disable irq */
+-	spin_lock_irqsave(&priv->irq_lock, flags);
+-	if (atomic_xchg(&priv->irq_enabled, 0))
+-		disable_irq_nosync(spi->irq);
+-
+-	spin_unlock_irqrestore(&priv->irq_lock, flags);
+-
+-	flush_workqueue(priv->serial_wq);
+-	destroy_workqueue(priv->serial_wq);
+-	priv->serial_wq = NULL;
++	bcm_spi_stop_queue(priv);
+ }
+ 
+ static int bcm_spi_probe(struct spi_device *spi)
+@@ -1556,20 +1568,8 @@
+ static void bcm_spi_remove(struct spi_device *spi)
+ {
+ 	struct bcm_spi_priv *priv = spi_get_drvdata(spi);
+-	unsigned long flags;
+-
+-	atomic_set(&priv->suspending, 1);
+-
+-	/* Disable irq */
+-	spin_lock_irqsave(&priv->irq_lock, flags);
+-	if (atomic_xchg(&priv->irq_enabled, 0))
+-		disable_irq_nosync(spi->irq);
+-
+-	spin_unlock_irqrestore(&priv->irq_lock, flags);
+-
+-	/* Flush work */
+-	flush_workqueue(priv->serial_wq);
+-	destroy_workqueue(priv->serial_wq);
++
++	bcm_spi_stop_queue(priv);
+ 	if (priv->ts_pinctrl) {
+ 		if (gps_pinctrl_select(priv, false) < 0)
+ 			dev_err(&priv->spi->dev, "Cannot get idle pinctrl state\n");
