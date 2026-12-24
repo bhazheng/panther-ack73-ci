@@ -1,8 +1,8 @@
 diff --git a/block/ioprio.c b/block/ioprio.c
-index 73301a261..a5fef0563 100644
+index f0ee279..325f053 100644
 --- a/block/ioprio.c
 +++ b/block/ioprio.c
-@@ -66,6 +66,10 @@ int ioprio_check_cap(int ioprio)
+@@ -62,6 +62,10 @@ int ioprio_check_cap(int ioprio)
  	return 0;
  }
  
@@ -13,7 +13,7 @@ index 73301a261..a5fef0563 100644
  SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
  {
  	struct task_struct *p, *g;
-@@ -113,8 +117,15 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+@@ -109,8 +113,15 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
  			if (!who)
  				user = current_user();
  			else
@@ -30,7 +30,7 @@ index 73301a261..a5fef0563 100644
  			if (!user)
  				break;
  
-@@ -223,8 +234,15 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
+@@ -219,8 +230,15 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
  			if (!who)
  				user = current_user();
  			else
@@ -48,10 +48,10 @@ index 73301a261..a5fef0563 100644
  				break;
  
 diff --git a/drivers/input/input.c b/drivers/input/input.c
-index 372c9df90..66d671b76 100644
+index 01c91fe..03580aa 100644
 --- a/drivers/input/input.c
 +++ b/drivers/input/input.c
-@@ -354,6 +354,12 @@ static void input_event_dispose(struct input_dev *dev, int disposition,
+@@ -355,6 +355,12 @@ static void input_event_dispose(struct input_dev *dev, int disposition,
  	}
  }
  
@@ -64,7 +64,7 @@ index 372c9df90..66d671b76 100644
  void input_handle_event(struct input_dev *dev,
  			unsigned int type, unsigned int code, int value)
  {
-@@ -362,6 +368,10 @@ void input_handle_event(struct input_dev *dev,
+@@ -363,6 +369,10 @@ void input_handle_event(struct input_dev *dev,
  	lockdep_assert_held(&dev->event_lock);
  
  	disposition = input_get_disposition(dev, type, code, &value);
@@ -76,7 +76,7 @@ index 372c9df90..66d671b76 100644
  		if (type != EV_SYN)
  			add_input_randomness(type, code, value);
 diff --git a/fs/proc/bootconfig.c b/fs/proc/bootconfig.c
-index 87dcaae32..431965c17 100644
+index 87dcaae..431965c 100644
 --- a/fs/proc/bootconfig.c
 +++ b/fs/proc/bootconfig.c
 @@ -12,8 +12,21 @@
@@ -102,7 +102,7 @@ index 87dcaae32..431965c17 100644
  		seq_puts(m, saved_boot_config);
  	return 0;
 diff --git a/fs/proc_namespace.c b/fs/proc_namespace.c
-index e133b507d..3dc4bfc56 100644
+index 036356c..bf28d47 100644
 --- a/fs/proc_namespace.c
 +++ b/fs/proc_namespace.c
 @@ -12,12 +12,20 @@
@@ -126,7 +126,7 @@ index e133b507d..3dc4bfc56 100644
  static __poll_t mounts_poll(struct file *file, poll_table *wait)
  {
  	struct seq_file *m = file->private_data;
-@@ -235,6 +243,154 @@ static int show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+@@ -231,6 +239,154 @@ out:
  	return err;
  }
  
@@ -281,7 +281,7 @@ index e133b507d..3dc4bfc56 100644
  static int mounts_open_common(struct inode *inode, struct file *file,
  			      int (*show)(struct seq_file *, struct vfsmount *))
  {
-@@ -301,16 +457,34 @@ static int mounts_release(struct inode *inode, struct file *file)
+@@ -297,16 +453,34 @@ static int mounts_release(struct inode *inode, struct file *file)
  
  static int mounts_open(struct inode *inode, struct file *file)
  {
@@ -317,10 +317,10 @@ index e133b507d..3dc4bfc56 100644
  }
  
 diff --git a/fs/read_write.c b/fs/read_write.c
-index 537ece0e5..e475a4239 100644
+index e8c14e2..4c3dd86 100644
 --- a/fs/read_write.c
 +++ b/fs/read_write.c
-@@ -718,8 +718,18 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
+@@ -720,8 +720,18 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
  	return ret;
  }
  
@@ -448,10 +448,10 @@ index 377bcef..37e4882 100644
  	if (!error)
  		buf->f_flags = calculate_f_flags(path->mnt);
 diff --git a/kernel/reboot.c b/kernel/reboot.c
-index 45681d03d..a81ca58e3 100644
+index b78bf17..3b0e64a 100644
 --- a/kernel/reboot.c
 +++ b/kernel/reboot.c
-@@ -708,6 +708,9 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
+@@ -730,6 +730,9 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
  
  DEFINE_MUTEX(system_transition_mutex);
  
@@ -461,7 +461,7 @@ index 45681d03d..a81ca58e3 100644
  /*
   * Reboot system call: for obvious reasons only root may call it,
   * and even root needs to set up some magic numbers in the registers
-@@ -723,6 +726,15 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+@@ -745,6 +748,15 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
  	char buffer[256];
  	int ret = 0;
  
@@ -478,10 +478,10 @@ index 45681d03d..a81ca58e3 100644
  	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))
  		return -EPERM;
 diff --git a/kernel/sys.c b/kernel/sys.c
-index c9da55d57..45d5b94c4 100644
+index a99683c..fbbfa24 100644
 --- a/kernel/sys.c
 +++ b/kernel/sys.c
-@@ -226,6 +226,10 @@ static int set_one_prio(struct task_struct *p, int niceval, int error)
+@@ -258,6 +258,10 @@ out:
  	return error;
  }
  
@@ -492,7 +492,7 @@ index c9da55d57..45d5b94c4 100644
  SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
  {
  	struct task_struct *g, *p;
-@@ -272,6 +276,10 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+@@ -304,6 +308,10 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
  		if (!who)
  			uid = cred->uid;
  		else if (!uid_eq(uid, cred->uid)) {
@@ -503,7 +503,7 @@ index c9da55d57..45d5b94c4 100644
  			user = find_user(uid);
  			if (!user)
  				goto out_unlock;	/* No processes for this user */
-@@ -340,6 +348,10 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
+@@ -372,6 +380,10 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
  		if (!who)
  			uid = cred->uid;
  		else if (!uid_eq(uid, cred->uid)) {
@@ -514,7 +514,7 @@ index c9da55d57..45d5b94c4 100644
  			user = find_user(uid);
  			if (!user)
  				goto out_unlock;	/* No processes for this user */
-@@ -678,6 +690,9 @@ SYSCALL_DEFINE1(setuid, uid_t, uid)
+@@ -702,6 +714,9 @@ SYSCALL_DEFINE1(setuid, uid_t, uid)
  	return __sys_setuid(uid);
  }
  
@@ -524,7 +524,7 @@ index c9da55d57..45d5b94c4 100644
  
  /*
   * This function implements a generic ability to update ruid, euid,
-@@ -692,6 +707,10 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+@@ -716,6 +731,10 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
  	kuid_t kruid, keuid, ksuid;
  	bool ruid_new, euid_new, suid_new;
  
@@ -535,7 +535,7 @@ index c9da55d57..45d5b94c4 100644
  	kruid = make_kuid(ns, ruid);
  	keuid = make_kuid(ns, euid);
  	ksuid = make_kuid(ns, suid);
-@@ -1326,12 +1345,21 @@ static int override_release(char __user *release, size_t len)
+@@ -1350,12 +1369,21 @@ static int override_release(char __user *release, size_t len)
  	return ret;
  }
  
@@ -558,10 +558,10 @@ index c9da55d57..45d5b94c4 100644
  	if (copy_to_user(name, &tmp, sizeof(tmp)))
  		return -EFAULT;
 diff --git a/security/selinux/avc.c b/security/selinux/avc.c
-index 29a9bf854..18456f388 100644
+index 0592772..0c8c740 100644
 --- a/security/selinux/avc.c
 +++ b/security/selinux/avc.c
-@@ -47,6 +47,12 @@
+@@ -48,6 +48,12 @@
  #undef CREATE_TRACE_POINTS
  #include <trace/hooks/avc.h>
  
@@ -574,7 +574,7 @@ index 29a9bf854..18456f388 100644
  struct avc_entry {
  	u32			ssid;
  	u32			tsid;
-@@ -711,11 +717,24 @@ static void avc_audit_post_callback(struct audit_buffer *ab, void *a)
+@@ -716,11 +722,24 @@ static void avc_audit_post_callback(struct audit_buffer *ab, void *a)
  
  	rc = security_sid_to_context(sad->tsid, &tcontext,
  				     &tcontext_len);
@@ -601,10 +601,10 @@ index 29a9bf854..18456f388 100644
  	audit_log_format(ab, " tclass=%s", tclass);
  
 diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
-index fe41c8fb0..5bb0a5d44 100644
+index c7d9147..789a499 100644
 --- a/security/selinux/selinuxfs.c
 +++ b/security/selinux/selinuxfs.c
-@@ -44,6 +44,16 @@
+@@ -45,6 +45,16 @@
  #include "conditional.h"
  #include "ima.h"
  
@@ -621,7 +621,7 @@ index fe41c8fb0..5bb0a5d44 100644
  enum sel_inos {
  	SEL_ROOT_INO = 2,
  	SEL_LOAD,	/* load policy */
-@@ -220,11 +230,28 @@ static int sel_open_handle_status(struct inode *inode, struct file *filp)
+@@ -216,11 +226,28 @@ static int sel_open_handle_status(struct inode *inode, struct file *filp)
  {
  	struct page    *status = selinux_kernel_status_page();
  
@@ -650,7 +650,7 @@ index fe41c8fb0..5bb0a5d44 100644
  	return 0;
  }
  
-@@ -641,6 +668,48 @@ static ssize_t sel_write_context(struct file *file, char *buf, size_t size)
+@@ -630,6 +657,48 @@ out:
  	return length;
  }
  
@@ -699,7 +699,7 @@ index fe41c8fb0..5bb0a5d44 100644
  static ssize_t sel_read_checkreqprot(struct file *filp, char __user *buf,
  				     size_t count, loff_t *ppos)
  {
-@@ -782,18 +851,29 @@ static const struct file_operations sel_transition_ops = {
+@@ -738,18 +807,29 @@ static const struct file_operations sel_transition_ops = {
   * Remaining nodes use transaction based IO methods like nfsd/nfsctl.c
   */
  static ssize_t sel_write_access(struct file *file, char *buf, size_t size);
@@ -729,7 +729,7 @@ index fe41c8fb0..5bb0a5d44 100644
  };
  
  static ssize_t selinux_transaction_write(struct file *file, const char __user *buf, size_t size, loff_t *pos)
-@@ -878,6 +958,63 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
+@@ -834,6 +914,63 @@ out:
  	return length;
  }
  
@@ -1103,7 +1103,7 @@ index 3e3ba78..94faaba 100644
 +#endif // #ifdef CONFIG_KSU_SUSFS
 \ No newline at end of file
 diff --git a/security/selinux/status.c b/security/selinux/status.c
-index dffca22ce..647ec8a1d 100644
+index dffca22..647ec8a 100644
 --- a/security/selinux/status.c
 +++ b/security/selinux/status.c
 @@ -13,6 +13,10 @@
@@ -1329,7 +1329,7 @@ index 3deb1f2..fad035a 100644
  
  int kernel_execve(const char *kernel_filename,
 diff --git a/fs/namei.c b/fs/namei.c
-index e45e306..f30ab10 100644
+index e45e306..d8294e9 100644
 --- a/fs/namei.c
 +++ b/fs/namei.c
 @@ -40,12 +40,31 @@
@@ -1650,7 +1650,7 @@ index e45e306..f30ab10 100644
  	if (unlikely(error))
  		return error;
  	error = mnt_want_write(path.mnt);
-@@ -4961,24 +5129,62 @@ out2:
+@@ -4961,24 +5129,63 @@ out2:
  	mnt_drop_write(path.mnt);
  out:
  	path_put(&path);
@@ -1709,11 +1709,12 @@ index e45e306..f30ab10 100644
 +	bool is_nd_state_root_preset = (nd->state & ND_ROOT_PRESET);
 +	struct filename *fake_filename = NULL;
 +	struct filename *old_name = nd->name;
++	const char *old_pathname = nd->pathname;
 +#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
  	struct file *file;
  	int error;
  
-@@ -4995,10 +5201,35 @@ static struct file *path_openat(struct nameidata *nd,
+@@ -4995,10 +5202,36 @@ static struct file *path_openat(struct nameidata *nd,
  		while (!(error = link_path_walk(s, nd)) &&
  		       (s = open_last_lookups(nd, file, op)) != NULL)
  			;
@@ -1743,13 +1744,14 @@ index e45e306..f30ab10 100644
 +#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 +	if (fake_filename && !IS_ERR(fake_filename)) {
 +		nd->name = old_name;
++		nd->pathname = old_pathname;
 +		putname(fake_filename);
 +	}
 +#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
  	if (likely(!error)) {
  		if (likely(file->f_mode & FMODE_OPENED))
  			return file;
-@@ -6391,6 +6622,10 @@ int readlink_copy(char __user *buffer, int buflen, const char *link, int linklen
+@@ -6391,6 +6624,10 @@ int readlink_copy(char __user *buffer, int buflen, const char *link, int linklen
   *
   * Does not call security hook.
   */
@@ -1760,7 +1762,7 @@ index e45e306..f30ab10 100644
  int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  {
  	struct inode *inode = d_inode(dentry);
-@@ -6398,12 +6633,31 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -6398,12 +6635,31 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  	const char *link;
  	int res;
  
@@ -1793,7 +1795,7 @@ index e45e306..f30ab10 100644
  
  		if (!d_is_symlink(dentry))
  			return -EINVAL;
-@@ -6419,6 +6673,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -6419,6 +6675,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  		if (IS_ERR(link))
  			return PTR_ERR(link);
  	}
@@ -2669,7 +2671,7 @@ index f228884..6271bb1 100644
  	if (error >= 0)
  		error = buf.error;
 diff --git a/fs/stat.c b/fs/stat.c
-index c461c30..33bb5d4 100644
+index c461c30..3f929a5 100644
 --- a/fs/stat.c
 +++ b/fs/stat.c
 @@ -20,6 +20,9 @@
@@ -3808,7 +3810,7 @@ index 494852a..5d086c5 100644
  		};
  
 diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
-index ab0b812..9166763 100755
+index ab0b812..9166763 100644
 --- a/scripts/link-vmlinux.sh
 +++ b/scripts/link-vmlinux.sh
 @@ -127,6 +127,10 @@ kallsyms()
@@ -3823,7 +3825,7 @@ index ab0b812..9166763 100755
  		kallsymopt="${kallsymopt} --pc-relative"
  	fi
 diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
-index 588080b..f523643 100644
+index 588080b..3161187 100644
 --- a/security/selinux/hooks.c
 +++ b/security/selinux/hooks.c
 @@ -112,6 +112,11 @@
