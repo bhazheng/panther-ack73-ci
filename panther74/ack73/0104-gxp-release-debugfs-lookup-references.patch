@@ -1,0 +1,80 @@
+Subject: [PATCH] gxp: release debugfs lookup references
+
+Drop the temporary reference after lookup. Keep newly created directories.
+
+diff --git a/google-modules/gxp/gs201/gxp-pm.c b/google-modules/gxp/gs201/gxp-pm.c
+--- a/google-modules/gxp/gs201/gxp-pm.c
++++ b/google-modules/gxp/gs201/gxp-pm.c
+@@ -1085,8 +1085,8 @@
+ 	if (IS_GXP_TEST && !mgr)
+ 		return 0;
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_BLK_POWERSTATE, gxp->d_entry));
+-	debugfs_remove(debugfs_lookup(DEBUGFS_WAKELOCK, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_BLK_POWERSTATE, gxp->d_entry);
++	debugfs_lookup_and_remove(DEBUGFS_WAKELOCK, gxp->d_entry);
+ 
+ 	gxp_pm_chip_exit(gxp);
+ 	gcip_pm_destroy(mgr->pm);
+diff --git a/google-modules/gxp/gs201/gxp-debug-dump.c b/google-modules/gxp/gs201/gxp-debug-dump.c
+--- a/google-modules/gxp/gs201/gxp-debug-dump.c
++++ b/google-modules/gxp/gs201/gxp-debug-dump.c
+@@ -1202,7 +1202,7 @@
+ 		return;
+ 	}
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_COREDUMP, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_COREDUMP, gxp->d_entry);
+ 	mutex_destroy(&mgr->debug_dump_lock);
+ 
+ #if GXP_HAS_MCU
+diff --git a/google-modules/gxp/gs201/gxp-mailbox-manager.c b/google-modules/gxp/gs201/gxp-mailbox-manager.c
+--- a/google-modules/gxp/gs201/gxp-mailbox-manager.c
++++ b/google-modules/gxp/gs201/gxp-mailbox-manager.c
+@@ -143,7 +143,7 @@
+ void gxp_mailbox_destroy_manager(struct gxp_dev *gxp,
+ 				 struct gxp_mailbox_manager *mgr)
+ {
+-	debugfs_remove(debugfs_lookup(DEBUGFS_MAILBOX, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_MAILBOX, gxp->d_entry);
+ 	devm_kfree(gxp->dev, mgr->mailboxes);
+ 	devm_kfree(gxp->dev, mgr);
+ }
+diff --git a/google-modules/gxp/gs201/gxp-core-telemetry.c b/google-modules/gxp/gs201/gxp-core-telemetry.c
+--- a/google-modules/gxp/gs201/gxp-core-telemetry.c
++++ b/google-modules/gxp/gs201/gxp-core-telemetry.c
+@@ -522,8 +522,8 @@
+ 		return;
+ 	}
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_LOG_BUFF, gxp->d_entry));
+-	debugfs_remove(debugfs_lookup(DEBUGFS_LOG_EVENTFD, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_LOG_BUFF, gxp->d_entry);
++	debugfs_lookup_and_remove(DEBUGFS_LOG_EVENTFD, gxp->d_entry);
+ 
+ 	buff_data = mgr->buff_data;
+ 
+diff --git a/google-modules/gxp/gs201/gxp-firmware.c b/google-modules/gxp/gs201/gxp-firmware.c
+--- a/google-modules/gxp/gs201/gxp-firmware.c
++++ b/google-modules/gxp/gs201/gxp-firmware.c
+@@ -821,7 +821,7 @@
+ 	if (IS_GXP_TEST && !mgr)
+ 		return;
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_FIRMWARE_RUN, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_FIRMWARE_RUN, gxp->d_entry);
+ 	/*
+ 	 * Now that debugfs is torn down, and no other calls to
+ 	 * `debugfs_firmware_run_set()` can occur, destroy any client that may
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c
+@@ -269,7 +269,7 @@
+ /* No need to release resource lists since those memories are device managed. */
+ void gcip_resource_accessor_destroy(struct gcip_resource_accessor *accessor)
+ {
+-	debugfs_remove(debugfs_lookup(RESOURCE_ACCESSOR, accessor->dentry));
++	debugfs_lookup_and_remove(RESOURCE_ACCESSOR, accessor->dentry);
+ }
+ 
+ int gcip_register_accessible_resource(struct gcip_resource_accessor *accessor,

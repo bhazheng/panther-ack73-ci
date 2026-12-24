@@ -1,0 +1,70 @@
+Subject: [PATCH] aoc: avoid flushing workqueues twice during teardown
+
+Keep producer shutdown and synchronous cancellation. ACK drains queued
+work in destroy_workqueue before it releases the queue.
+
+diff --git a/google-modules/aoc/alsa/aoc_alsa_pcm.c b/google-modules/aoc/alsa/aoc_alsa_pcm.c
+--- a/google-modules/aoc/alsa/aoc_alsa_pcm.c
++++ b/google-modules/aoc/alsa/aoc_alsa_pcm.c
+@@ -38,7 +38,6 @@
+ 	atomic_set(&alsa_stream->cancel_work_active, 1);
+ 	audio_free_isr(alsa_stream->dev);
+ 	if (alsa_stream->pcm_period_wq) {
+-		flush_workqueue(alsa_stream->pcm_period_wq);
+ 		destroy_workqueue(alsa_stream->pcm_period_wq);
+ 		alsa_stream->pcm_period_wq = NULL;
+ 	}
+@@ -417,7 +416,6 @@
+ 	if (alsa_stream) {
+ 		cancel_work_sync(&alsa_stream->free_aoc_service_work);
+ 		if (alsa_stream->pcm_period_wq) {
+-			flush_workqueue(alsa_stream->pcm_period_wq);
+ 			destroy_workqueue(alsa_stream->pcm_period_wq);
+ 			alsa_stream->pcm_period_wq = NULL;
+ 		}
+@@ -443,7 +441,6 @@
+ 	atomic_set(&alsa_stream->cancel_work_active, 1);
+ 	audio_free_isr(alsa_stream->dev);
+ 	if (alsa_stream->pcm_period_wq) {
+-		flush_workqueue(alsa_stream->pcm_period_wq);
+ 		destroy_workqueue(alsa_stream->pcm_period_wq);
+ 		alsa_stream->pcm_period_wq = NULL;
+ 	}
+diff --git a/google-modules/aoc/alsa/aoc_alsa_incall.c b/google-modules/aoc/alsa/aoc_alsa_incall.c
+--- a/google-modules/aoc/alsa/aoc_alsa_incall.c
++++ b/google-modules/aoc/alsa/aoc_alsa_incall.c
+@@ -257,7 +257,6 @@
+ out:
+ 	if (alsa_stream) {
+ 		if (alsa_stream->incall_period_wq) {
+-			flush_workqueue(alsa_stream->incall_period_wq);
+ 			destroy_workqueue(alsa_stream->incall_period_wq);
+ 			alsa_stream->incall_period_wq = NULL;
+ 		}
+@@ -289,7 +288,6 @@
+ 	atomic_set(&alsa_stream->cancel_work_active, 1);
+ 	audio_free_isr(alsa_stream->dev);
+ 	if (alsa_stream->incall_period_wq) {
+-		flush_workqueue(alsa_stream->incall_period_wq);
+ 		destroy_workqueue(alsa_stream->incall_period_wq);
+ 		alsa_stream->incall_period_wq = NULL;
+ 	}
+diff --git a/google-modules/aoc/alsa/aoc_alsa_voip.c b/google-modules/aoc/alsa/aoc_alsa_voip.c
+--- a/google-modules/aoc/alsa/aoc_alsa_voip.c
++++ b/google-modules/aoc/alsa/aoc_alsa_voip.c
+@@ -243,7 +243,6 @@
+ out:
+ 	if (alsa_stream) {
+ 		if (alsa_stream->voip_period_wq) {
+-			flush_workqueue(alsa_stream->voip_period_wq);
+ 			destroy_workqueue(alsa_stream->voip_period_wq);
+ 			alsa_stream->voip_period_wq = NULL;
+ 		}
+@@ -275,7 +274,6 @@
+ 	atomic_set(&alsa_stream->cancel_work_active, 1);
+ 	audio_free_isr(alsa_stream->dev);
+ 	if (alsa_stream->voip_period_wq) {
+-		flush_workqueue(alsa_stream->voip_period_wq);
+ 		destroy_workqueue(alsa_stream->voip_period_wq);
+ 		alsa_stream->voip_period_wq = NULL;
+ 	}

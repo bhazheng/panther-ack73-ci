@@ -98,3 +98,8 @@
 0100-thermal-google-check-power-actor-result.patch
 0101-devfreq-google-check-QoS-parse-status.patch
 0102-bcmdhd-balance-platform-registration-and-device-references.patch
+0103-bcmdhd-use-native-FILS-length-and-negative-errors.patch
+0104-gxp-release-debugfs-lookup-references.patch
+0105-soc-release-debugfs-lookup-references.patch
+0106-aoc-avoid-redundant-workqueue-flush.patch
+0107-gs201-avoid-redundant-workqueue-flush.patch
