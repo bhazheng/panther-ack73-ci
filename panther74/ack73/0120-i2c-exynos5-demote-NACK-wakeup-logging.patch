@@ -1,0 +1,62 @@
+Subject: [PATCH] i2c: exynos5: demote expected NO ACK wakeup logging
+
+The CS40L26 haptics driver wakes from hibernation with an I2C transaction;
+the device NACKs that first transfer and the driver immediately retries
+successfully. The exynos5 HSI2C controller logged the NACK as three
+dev_err() lines on every wakeup, flooding dmesg. Match the mainline
+exynos5 driver and log NO ACK / missing-ACK completion messages at debug
+level, while keeping real transfer error interrupts as dev_err().
+
+diff --git a/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c b/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c
+--- a/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c
++++ b/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c
+@@ -719,17 +719,28 @@
+ 	 */
+ 	if (reg_val & HSI2C_INT_CHK_TRANS_STATE) {
+ 		trans_status = readl(i2c->regs + HSI2C_TRANS_STATUS);
+-		dev_err(i2c->dev, "HSI2C Error Interrupt occurred(IS:0x%08x, TR:0x%08x) for %#x\n",
+-			(unsigned int)reg_val, (unsigned int)trans_status, (i2c->msg->addr & 0x7f));
+ 
+ 		if (reg_val & HSI2C_INT_NODEV) {
+-			dev_err(i2c->dev, "HSI2C NO ACK occurred for %#x\n",
++			/*
++			 * NO ACK is a normal I2C condition (for example, the
++			 * first transaction used to wake a hibernating device).
++			 * Clients see -ENXIO and handle it; keep it out of dmesg
++			 * error logs just like the mainline driver does.
++			 */
++			dev_dbg(i2c->dev,
++				"HSI2C NO ACK occurred(IS:0x%08x, TR:0x%08x) for %#x\n",
++				(unsigned int)reg_val, (unsigned int)trans_status,
+ 				(i2c->msg->addr & 0x7f));
+ 			if (i2c->nack_restart) {
+ 				if (reg_val & HSI2C_INT_TRANSFER_DONE)
+ 					exynos5_i2c_stop(i2c);
+ 				goto out;
+ 			}
++		} else {
++			dev_err(i2c->dev,
++				"HSI2C Error Interrupt occurred(IS:0x%08x, TR:0x%08x) for %#x\n",
++				(unsigned int)reg_val, (unsigned int)trans_status,
++				(i2c->msg->addr & 0x7f));
+ 		}
+ 
+ 		i2c->trans_done = -ENXIO;
+@@ -913,7 +924,7 @@
+ 		disable_irq(i2c->irq);
+ 
+ 		if (i2c->trans_done < 0) {
+-			dev_err(i2c->dev, "ack was not received at read\n");
++			dev_dbg(i2c->dev, "ack was not received at read\n");
+ 			ret = i2c->trans_done;
+ 			exynos5_i2c_reset(i2c);
+ 		}
+@@ -974,7 +985,7 @@
+ 
+ 		timeout = jiffies + timeout;
+ 		if (i2c->trans_done < 0) {
+-			dev_err(i2c->dev, "ack was not received at write\n");
++			dev_dbg(i2c->dev, "ack was not received at write\n");
+ 			ret = i2c->trans_done;
+ 			exynos5_i2c_reset(i2c);
+ 			return ret;

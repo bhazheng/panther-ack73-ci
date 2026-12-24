@@ -1,0 +1,26 @@
+Subject: [PATCH] wifi: bcmdhd: keep PCI state saved across system suspend
+
+dhdpcie_suspend_dev() saves the PCI configuration space and moves the
+wireless endpoint to D3hot, then clears dev->state_saved.  Newer PCI core
+warns in pci_pm_suspend() when a driver leaves the device out of D0
+without state_saved set ("PCI PM: State of device not saved by
+dhdpcie_pm_suspend"), which taints the kernel during every system
+suspend.  Keep the PCI core's saved-state flag set; the driver still
+restores its own pch->state copy in dhdpcie_resume_dev().
+
+diff --git a/google-modules/wlan/bcm4389/dhd_pcie_linux.c b/google-modules/wlan/bcm4389/dhd_pcie_linux.c
+--- a/google-modules/wlan/bcm4389/dhd_pcie_linux.c
++++ b/google-modules/wlan/bcm4389/dhd_pcie_linux.c
+@@ -1195,7 +1195,11 @@
+ 		DHD_ERROR(("%s: pci_set_power_state error %d\n",
+ 			__FUNCTION__, ret));
+ 	}
+-	dev->state_saved = FALSE;
++	/*
++	 * Keep PCI core's state_saved flag set while the device is in D3hot so
++	 * pci_pm_suspend() does not warn about an unsaved PCI state. The
++	 * driver's own pch->state copy is still restored by dhdpcie_resume_dev().
++	 */
+ 	dhdpcie_suspend_dump_cfgregs(bus, "AFTER_EP_SUSPEND");
+ 	return ret;
+ }

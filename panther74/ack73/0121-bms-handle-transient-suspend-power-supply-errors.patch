@@ -1,0 +1,143 @@
+Subject: [PATCH] power: bms: handle transient suspend power-supply errors quietly
+
+During system suspend the GCPM/battery/usb power supplies return -EAGAIN
+while suspended. gbms_get_property()/gbms_set_property() forwarded that
+transient error to the generic power_supply_get_property() path anyway
+(producing -EINVAL and duplicate log lines), and google_psy.h logged
+every -EAGAIN as a hard pr_err. Continue forwarding only when a backend
+explicitly returns -ENODATA, propagate other errors including -EAGAIN,
+and demote transient -EAGAIN diagnostics to debug so suspend resume
+works without dmesg error spam.
+
+diff --git a/google-modules/bms/google_bms.c b/google-modules/bms/google_bms.c
+--- a/google-modules/bms/google_bms.c
++++ b/google-modules/bms/google_bms.c
+@@ -908,6 +908,9 @@
+ 	chg_type = GPSY_GET_PROP(chg_psy, POWER_SUPPLY_PROP_CHARGE_TYPE);
+ 	chg_status = GPSY_GET_INT_PROP(chg_psy, POWER_SUPPLY_PROP_STATUS,
+ 						&ioerr);
++	if (vchrg == -EAGAIN || chg_type == -EAGAIN || ioerr == -EAGAIN)
++		return -EAGAIN;
++
+ 	if (vchrg < 0 || chg_type < 0 || ioerr < 0) {
+ 		pr_err("MSC_CHG error vchrg=%d chg_type=%d chg_status=%d\n",
+ 			vchrg, chg_type, chg_status);
+@@ -1022,6 +1025,9 @@
+ 			ret = dsc->set_property(psy, psp, val);
+ 			if (ret == 0)
+ 				return 0;
++			/* Only forward properties the backend does not implement. */
++			if (ret != -ENODATA)
++				return ret;
+ 		} else {
+ 			pr_debug("psp=%d for '%s' is not writeable\n",
+ 				 psp, psy->desc->name);
+@@ -1035,7 +1041,7 @@
+ 		 val->prop.intval);
+ 
+ 	ret = power_supply_set_property(psy, psp, &val->prop);
+-	if (ret < 0) {
++	if (ret < 0 && ret != -EAGAIN) {
+ 		pr_err("failed to psp=%d for '%s', ret=%d\n",
+ 		       psp, psy->desc->name, ret);
+ 	}
+@@ -1058,13 +1064,16 @@
+ 		ret = dsc->get_property(psy, psp, val);
+ 		if (ret == 0)
+ 			return 0;
++		/* Only forward properties the backend does not implement. */
++		if (ret != -ENODATA)
++			return ret;
+ 	}
+ 
+ 	if (!dsc->forward)
+ 		return -ENODEV;
+ 
+ 	ret = power_supply_get_property(psy, psp, &val->prop);
+-	if (ret < 0)
++	if (ret < 0 && ret != -EAGAIN)
+ 		pr_err("failed to get psp=%d from '%s', ret=%d\n",
+ 		       psp, psy->desc->name, ret);
+ 	return ret;
+diff --git a/google-modules/bms/google_psy.h b/google-modules/bms/google_psy.h
+--- a/google-modules/bms/google_psy.h
++++ b/google-modules/bms/google_psy.h
+@@ -35,7 +35,7 @@
+ 
+ 	pval.prop.intval = val.intval;
+ 	ret = gbms_set_property(psy, (enum gbms_property)psp, &pval);
+-	if (ret < 0)
++	if (ret < 0 && ret != -EAGAIN)
+ 		pr_err("failed to set %s for '%s', ret=%d\n",
+ 		       prop_name, psy->desc->name, ret);
+ 
+@@ -58,8 +58,9 @@
+ 	if (err)
+ 		*err = ret;
+ 	if (ret < 0) {
+-		pr_err("failed to get %s from '%s', ret=%d\n",
+-		       prop_name, psy->desc->name, ret);
++		if (ret != -EAGAIN)
++			pr_err("failed to get %s from '%s', ret=%d\n",
++			       prop_name, psy->desc->name, ret);
+ 		return ret;
+ 	}
+ 
+@@ -89,7 +90,7 @@
+ 		 psy->desc->name, (long long)val.int64val);
+ 
+ 	ret = gbms_set_property(psy, psp, &val);
+-	if (ret < 0)
++	if (ret < 0 && ret != -EAGAIN)
+ 		pr_err("failed to set %s for '%s', ret=%d\n",
+ 		       prop_name, psy->desc->name, ret);
+ 
+@@ -115,8 +116,9 @@
+ 	*err = gbms_get_property(psy, psp, &val);
+ 
+ 	if (*err < 0) {
+-		pr_err("failed to get %s from '%s', ret=%d\n",
+-		       prop_name, psy->desc->name, *err);
++		if (*err != -EAGAIN)
++			pr_err("failed to get %s from '%s', ret=%d\n",
++			       prop_name, psy->desc->name, *err);
+ 		return *err;
+ 	}
+ 
+@@ -145,7 +147,7 @@
+ 		 val.intval);
+ 
+ 	ret = power_supply_set_property(psy, psp, &val);
+-	if (ret < 0)
++	if (ret < 0 && ret != -EAGAIN)
+ 		pr_err("failed to set %s for '%s', ret=%d\n",
+ 		       prop_name, psy->desc->name, ret);
+ 
+@@ -168,8 +170,9 @@
+ 	if (err)
+ 		*err = ret;
+ 	if (ret < 0) {
+-		pr_err("failed to get %s from '%s', ret=%d\n",
+-		       prop_name, psy->desc->name, ret);
++		if (ret != -EAGAIN)
++			pr_err("failed to get %s from '%s', ret=%d\n",
++			       prop_name, psy->desc->name, ret);
+ 		return ret;
+ 	}
+ 
+diff --git a/google-modules/bms/google_charger.c b/google-modules/bms/google_charger.c
+--- a/google-modules/bms/google_charger.c
++++ b/google-modules/bms/google_charger.c
+@@ -2536,6 +2536,12 @@
+ 		online_changed = true;
+ 	}
+ 
++	if (usb_online == -EAGAIN || wlc_online == -EAGAIN || ext_online == -EAGAIN) {
++		/* Power supply is in a transient state (for example suspend). */
++		rc = -EAGAIN;
++		goto rerun_error;
++	}
++
+ 	if (usb_online  < 0 || wlc_online < 0 || ext_online < 0) {
+ 		pr_err("MSC_CHG error reading usb=%d wlc=%d ext=%d\n",
+ 		       usb_online, wlc_online, ext_online);
