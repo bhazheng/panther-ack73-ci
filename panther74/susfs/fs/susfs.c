@@ -1649,25 +1649,25 @@ struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode) {
 				case UID_NON_APP_PROC:
 					if (current_uid().val % 100000 < 10000)
 						break;
-					goto out_srcu_read_unlock;
+					continue;
 				case UID_ROOT_PROC_EXCEPT_SU_PROC:
 					if (current_uid().val == 0 && !susfs_is_current_ksu_domain())
 						break;
-					goto out_srcu_read_unlock;
+					continue;
 				case UID_NON_SU_PROC:
 					if (!susfs_is_current_ksu_domain())
 						break;
-					goto out_srcu_read_unlock;
+					continue;
 				case UID_UMOUNTED_APP_PROC:
 					if (susfs_is_current_proc_umounted_app())
 						break;
-					goto out_srcu_read_unlock;
+					continue;
 				case UID_UMOUNTED_PROC:
 					if (susfs_is_current_proc_umounted())
 						break;
-					goto out_srcu_read_unlock;
+					continue;
 				default:
-					goto out_srcu_read_unlock;
+					continue;
 			}
 			SUSFS_LOGI("redirect path '%s' to '%s', uid_scheme: %d\n",
 					entry->info.target_pathname, entry->info.redirected_pathname, entry->info.uid_scheme);
