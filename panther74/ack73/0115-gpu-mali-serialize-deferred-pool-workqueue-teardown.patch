@@ -1,0 +1,60 @@
+Subject: [PATCH] gpu: mali: serialize deferred pool workqueue teardown
+
+Detach mem_pools_op_workq under the scheduler interrupt lock and check
+for NULL in kbase_csf_scheduler_complete_protm_event(). Remove the
+redundant synchronous work_op call and flush_workqueue() before
+destroy_workqueue().
+
+diff --git a/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.c b/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.c
+--- a/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.c
++++ b/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.c
+@@ -7706,6 +7706,8 @@
+ {
+ 	struct kbase_csf_protm_mem_pages_defer_ctrl *pages_defer_ctrl =
+ 		&kbdev->csf.scheduler.pages_defer_ctrl;
++	struct workqueue_struct *wq;
++	unsigned long irq_flags;
+ 
+ 	WARN_ONCE(atomic_read(&pages_defer_ctrl->protm_event_id) & CSF_SCHED_PROTM_EVENT_FLAGS_MASK,
+ 		  "Protm_event_id has pending active flags!, event_id: 0x%x",
+@@ -7725,15 +7727,16 @@
+ 			/* Closing down, mock completion to release pools */
+ 			kbase_csf_scheduler_complete_protm_event(kbdev);
+ 			kbase_csf_scheduler_spin_unlock(kbdev, flags);
+-			kbase_csf_scheduler_protm_pages_defer_work_op(kbdev);
+-		}
+-	}
+-
+-	if (pages_defer_ctrl->mem_pools_op_workq) {
+-		flush_workqueue(pages_defer_ctrl->mem_pools_op_workq);
+-		destroy_workqueue(pages_defer_ctrl->mem_pools_op_workq);
+-		pages_defer_ctrl->mem_pools_op_workq = NULL;
+-	}
++		}
++	}
++
++	/* The completion path queues work under the scheduler interrupt lock. */
++	kbase_csf_scheduler_spin_lock(kbdev, &irq_flags);
++	wq = pages_defer_ctrl->mem_pools_op_workq;
++	pages_defer_ctrl->mem_pools_op_workq = NULL;
++	kbase_csf_scheduler_spin_unlock(kbdev, irq_flags);
++	if (wq)
++		destroy_workqueue(wq);
+ }
+ 
+ static int kbase_csf_scheduler_pages_defer_ctrl_init(struct kbase_device *kbdev)
+diff --git a/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.h b/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.h
+--- a/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.h
++++ b/google-modules/gpu/mali_kbase/csf/mali_kbase_csf_scheduler.h
+@@ -653,8 +653,9 @@
+ 	atomic_set(&pages_defer_ctrl->protm_event_id, cur_seq_nr << CSF_SCHED_PROTM_EVENT_NR_FLAGS);
+ 	if (pages_defer_ctrl->do_defer) {
+ 		wake_up_all(&pages_defer_ctrl->pools_term_wq);
+-		queue_work(pages_defer_ctrl->mem_pools_op_workq,
+-			   &pages_defer_ctrl->mem_pools_op_work);
++		if (pages_defer_ctrl->mem_pools_op_workq)
++			queue_work(pages_defer_ctrl->mem_pools_op_workq,
++				   &pages_defer_ctrl->mem_pools_op_work);
+ 	}
+ }
+ 
