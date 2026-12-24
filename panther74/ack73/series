@@ -113,3 +113,7 @@
 0115-gpu-mali-serialize-deferred-pool-workqueue-teardown.patch
 0116-gxp-serialize-power-workqueue-teardown.patch
 0117-mfc-serialize-workqueue-and-timer-teardown.patch
+0118-wifi-bcmdhd-keep-PCI-state-saved-across-suspend.patch
+0119-soc-google-vh-fix-idle-PMU-counters-and-sampling.patch
+0120-i2c-exynos5-demote-NACK-wakeup-logging.patch
+0121-bms-handle-transient-suspend-power-supply-errors.patch
