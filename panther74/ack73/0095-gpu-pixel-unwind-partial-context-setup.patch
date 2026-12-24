@@ -1,0 +1,35 @@
+Subject: [PATCH] gpu: pixel: unwind partial context setup
+
+The Mali cleanup loop only terminates completed stages. Release platform
+data on initialization errors. Drop the DVFS count if SLC setup fails.
+
+diff --git a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu.c b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu.c
+--- a/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu.c
++++ b/google-modules/gpu/mali_kbase/platform/pixel/pixel_gpu.c
+@@ -68,15 +68,22 @@
+ 	err = gpu_dvfs_kctx_init(kctx);
+ 	if (err) {
+ 		dev_err(kbdev->dev, "pixel: DVFS kctx init failed\n");
+-		goto done;
++		goto free_data;
+ 	}
+ 
+ 	err = gpu_slc_kctx_init(kctx);
+ 	if (err) {
+ 		dev_err(kbdev->dev, "pixel: SLC kctx init failed\n");
+-		goto done;
+-	}
+-
++		goto term_dvfs;
++	}
++
++	return 0;
++
++term_dvfs:
++	gpu_dvfs_kctx_term(kctx);
++free_data:
++	kfree(kctx->platform_data);
++	kctx->platform_data = NULL;
+ done:
+ 	return err;
+ }

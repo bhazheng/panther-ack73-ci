@@ -1,0 +1,17 @@
+Subject: [PATCH] cpif: check allocation in s51xx_pcie probe
+
+Stop before accessing the object when allocation fails.
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
+@@ -386,6 +386,9 @@
+ 			driver->name, __func__, mc->pcie_ch_num);
+ 
+ 	s51xx_pcie = devm_kzalloc(dev, sizeof(*s51xx_pcie), GFP_KERNEL);
++	if (!s51xx_pcie)
++		return -ENOMEM;
++
+ 	s51xx_pcie->s51xx_pdev = pdev;
+ 	s51xx_pcie->irq_num_base = pdev->irq;
+ 	s51xx_pcie->link_status = 1;

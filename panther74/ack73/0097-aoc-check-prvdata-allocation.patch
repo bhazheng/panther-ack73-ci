@@ -1,0 +1,17 @@
+Subject: [PATCH] aoc: check allocation in aoc_control_dev probe
+
+Stop before accessing the object when allocation fails.
+
+diff --git a/google-modules/aoc/aoc_control_dev.c b/google-modules/aoc/aoc_control_dev.c
+--- a/google-modules/aoc/aoc_control_dev.c
++++ b/google-modules/aoc/aoc_control_dev.c
+@@ -683,6 +683,9 @@
+ 	pr_debug("probe service with name %s\n", dev_name(dev));
+ 
+ 	prvdata = devm_kzalloc(dev, sizeof(*prvdata), GFP_KERNEL);
++	if (!prvdata)
++		return -ENOMEM;
++
+ 	prvdata->service = sd;
+ 	prvdata->service_timeout = msecs_to_jiffies(STAT_READ_TIMEOUT);
+ 	mutex_init(&prvdata->lock);

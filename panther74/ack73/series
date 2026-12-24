@@ -89,3 +89,12 @@
 0091-soc-google-build-RT-backup-mask-during-selection.patch
 0092-devfreq-google-release-lock-on-time-in-state-errors.patch
 0093-devfreq-google-reuse-validated-OPP-index.patch
+0094-gpu-pixel-avoid-PID-lookup-and-balance-context-counts.patch
+0095-gpu-pixel-unwind-partial-context-setup.patch
+0096-devfreq-google-protect-memlat-votes-and-skip-unused-lookups.patch
+0097-aoc-check-prvdata-allocation.patch
+0098-usb-check-xhci-exynos-allocation.patch
+0099-cpif-check-s51xx-pcie-allocation.patch
+0100-thermal-google-check-power-actor-result.patch
+0101-devfreq-google-check-QoS-parse-status.patch
+0102-bcmdhd-balance-platform-registration-and-device-references.patch

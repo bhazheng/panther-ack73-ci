@@ -1,0 +1,229 @@
+Subject: [PATCH] devfreq: google: protect idle votes and skip unused MIF lookups
+
+Publish the request after the device. Wait for sleeping voters on removal.
+Validate CPU indices and idle modes. Release the frequency table and OPPs.
+Read the MIF boundary once on demand. Skip inactive core samples.
+
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c b/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c
+--- a/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c
+@@ -13,6 +13,7 @@
+ 
+ #include <linux/mod_devicetable.h>
+ #include <linux/of.h>
++#include <linux/srcu.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <soc/google/cal-if.h>
+@@ -29,7 +30,7 @@
+ static struct device  *memlat_dev_array[CONFIG_VH_SCHED_MAX_CPU_NR];
+ static struct exynos_pm_qos_request *memlat_cpu_qos_array[CONFIG_VH_SCHED_MAX_CPU_NR];
+ static int memlat_cpuidle_state_aware[CONFIG_VH_SCHED_MAX_CPU_NR];
+-static spinlock_t memlat_cpu_lock;
++DEFINE_STATIC_SRCU(memlat_srcu);
+ 
+ struct device **get_memlat_dev_array(void)
+ {
+@@ -48,6 +49,25 @@
+ 	return memlat_cpuidle_state_aware;
+ }
+ EXPORT_SYMBOL_GPL(get_memlat_cpuidle_state_aware);
++
++/* A vote can sleep. Keep the request alive until the update completes. */
++void memlat_vote_idle(unsigned int cpu, unsigned int freq)
++{
++	struct exynos_pm_qos_request *req;
++	int idx;
++
++	if (cpu >= ARRAY_SIZE(memlat_cpu_qos_array))
++		return;
++
++	idx = srcu_read_lock(&memlat_srcu);
++	req = smp_load_acquire(&memlat_cpu_qos_array[cpu]);
++	if (req) {
++		exynos_pm_qos_update_request(req, freq);
++		trace_clock_set_rate(dev_name(memlat_dev_array[cpu]), freq, cpu);
++	}
++	srcu_read_unlock(&memlat_srcu, idx);
++}
++EXPORT_SYMBOL_GPL(memlat_vote_idle);
+ 
+ static int gs_memlat_devfreq_target(struct device *parent,
+ 				    unsigned long *target_freq, u32 flags)
+@@ -139,7 +159,7 @@
+ 			container_of(parent, struct platform_device, dev);
+ 	struct exynos_devfreq_data *data = platform_get_drvdata(pdev);
+ 
+-	count += sysfs_emit_at(buf, count, "%d\n", memlat_cpuidle_state_aware[data->cpu]);
++	count += sysfs_emit_at(buf, count, "%d\n", READ_ONCE(memlat_cpuidle_state_aware[data->cpu]));
+ 
+ 	return count;
+ }
+@@ -154,9 +174,14 @@
+ 			container_of(parent, struct platform_device, dev);
+ 	struct exynos_devfreq_data *data = platform_get_drvdata(pdev);
+ 
+-	ret = kstrtoint(buf, 10, &memlat_cpuidle_state_aware[data->cpu]);
++	int mode;
++
++	ret = kstrtoint(buf, 10, &mode);
+ 	if (ret)
+ 		return ret;
++	if (mode < NO_MEMLAT_CPUIDLE_STATE_AWARE || mode > DEEP_MEMLAT_CPUIDLE_STATE_AWARE)
++		return -EINVAL;
++	WRITE_ONCE(memlat_cpuidle_state_aware[data->cpu], mode);
+ 
+ 	return count;
+ }
+@@ -185,6 +210,8 @@
+ 		return -ENODEV;
+ 	if (of_property_read_u32(np, "cpu", &data->cpu))
+ 		return -ENODEV;
++	if (data->cpu >= ARRAY_SIZE(memlat_cpu_qos_array) || data->cpu >= nr_cpu_ids)
++		return -EINVAL;
+ 
+ #if IS_ENABLED(CONFIG_ECT)
+ 	if (of_property_read_string(np, "devfreq_domain_name",
+@@ -270,7 +297,6 @@
+ 	data->dev = &pdev->dev;
+ 
+ 	mutex_init(&data->lock);
+-	spin_lock_init(&memlat_cpu_lock);
+ 
+ 	/* parsing devfreq dts data for exynos */
+ 	ret = exynos_devfreq_parse_dt(data->dev->of_node, data);
+@@ -313,8 +339,8 @@
+ 	exynos_pm_qos_add_request(&data->sys_pm_qos_min,
+ 				  (int)data->pm_qos_class,
+ 				  data->min_freq);
+-	memlat_cpu_qos_array[data->cpu] = &data->sys_pm_qos_min;
+ 	memlat_dev_array[data->cpu] = data->dev;
++	smp_store_release(&memlat_cpu_qos_array[data->cpu], &data->sys_pm_qos_min);
+ 
+ 	ret = sysfs_create_file(&data->devfreq->dev.kobj,
+ 				&dev_attr_scaling_devfreq_min.attr);
+@@ -334,8 +360,8 @@
+ 
+ err_devfreq:
+ 	platform_set_drvdata(pdev, NULL);
++err_init_table:
+ 	dev_pm_opp_remove_all_dynamic(data->dev);
+-err_init_table:
+ 	kfree(data->devfreq_profile.freq_table);
+ err_freqtable:
+ err_parse_dt:
+@@ -352,9 +378,17 @@
+ 	sysfs_remove_file(&data->devfreq->dev.kobj,
+ 			  &dev_attr_scaling_devfreq_min.attr);
+ 
++	sysfs_remove_file(&data->devfreq->dev.kobj,
++			  &dev_attr_memlat_cpuidle_state_aware.attr);
++	WRITE_ONCE(memlat_cpuidle_state_aware[data->cpu], 0);
++	WRITE_ONCE(memlat_cpu_qos_array[data->cpu], NULL);
++	synchronize_srcu(&memlat_srcu);
++	memlat_dev_array[data->cpu] = NULL;
++
++	devfreq_remove_device(data->devfreq);
+ 	exynos_pm_qos_remove_request(&data->sys_pm_qos_min);
+-
+-	devfreq_remove_device(data->devfreq);
++	dev_pm_opp_remove_all_dynamic(data->dev);
++	kfree(data->devfreq_profile.freq_table);
+ 	platform_set_drvdata(pdev, NULL);
+ 	mutex_destroy(&data->lock);
+ 	kfree(data);
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h
+--- a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h
++++ b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h
+@@ -141,6 +141,7 @@
+ int update_memlat(struct memlat_hwmon *hw);
+ int exynos_devfreq_get_boundary(unsigned int devfreq_type,
+ 				unsigned int *max_freq, unsigned int *min_freq);
++void memlat_vote_idle(unsigned int cpu, unsigned int freq);
+ struct device **get_memlat_dev_array(void);
+ struct exynos_pm_qos_request **get_memlat_cpu_qos_array(void);
+ int *get_memlat_cpuidle_state_aware(void);
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c
+--- a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c
+@@ -245,40 +245,35 @@
+ 	hw->df = NULL;
+ }
+ 
+-static int devfreq_memlat_set_idle_cpu_freq(struct devfreq *df)
+-{
+-	int *memlat_cpuidle_state_aware = get_memlat_cpuidle_state_aware();
+-	struct device  **memlat_dev_array = get_memlat_dev_array();
+-	struct exynos_pm_qos_request **memlat_cpu_qos_array =
+-					get_memlat_cpu_qos_array();
++static void devfreq_memlat_set_idle_cpu_freq(struct devfreq *df)
++{
++	int *modes = get_memlat_cpuidle_state_aware();
+ 	struct memlat_node *node = df->data;
+ 	struct memlat_hwmon *hw = node->hw;
+ 	struct memlat_mon *mon = to_mon(hw);
+-	unsigned int active_cpu, cpu;
+-	unsigned int min_freq, max_freq;
+-
+-	active_cpu = cpumask_first(&mon->cpus);
+-
+-	/* get minimal frequency for MIF */
+-	exynos_devfreq_get_boundary(DEVFREQ_MIF, &max_freq, &min_freq);
++	unsigned int active_cpu = cpumask_first(&mon->cpus);
++	unsigned int cpu, min_freq, max_freq;
++	bool have_boundary = false;
+ 
+ 	for_each_online_cpu(cpu) {
+-		if (active_cpu!= cpu) {
+-			if ((memlat_cpuidle_state_aware[cpu] ==
+-				DEEP_MEMLAT_CPUIDLE_STATE_AWARE
+-				&& hw->get_cpu_idle_state(cpu) > 0)
+-				|| (memlat_cpuidle_state_aware[cpu] ==
+-				ALL_MEMLAT_CPUIDLE_STATE_AWARE
+-				&& hw->get_cpu_idle_state(cpu) != -1)) {
+-				exynos_pm_qos_update_request(
+-					memlat_cpu_qos_array[cpu], min_freq);
+-				trace_clock_set_rate(dev_name(memlat_dev_array[cpu]),
+-					min_freq, cpu);
+-			}
++		int mode, state;
++
++		if (cpu == active_cpu || cpu >= CONFIG_VH_SCHED_MAX_CPU_NR)
++			continue;
++		mode = READ_ONCE(modes[cpu]);
++		if (mode == NO_MEMLAT_CPUIDLE_STATE_AWARE)
++			continue;
++		state = hw->get_cpu_idle_state(cpu);
++		if (state < 0 || (mode == DEEP_MEMLAT_CPUIDLE_STATE_AWARE && !state))
++			continue;
++
++		if (!have_boundary) {
++			if (exynos_devfreq_get_boundary(DEVFREQ_MIF, &max_freq, &min_freq))
++				return;
++			have_boundary = true;
+ 		}
+-	}
+-
+-	return 0;
++		memlat_vote_idle(cpu, min_freq);
++	}
+ }
+ 
+ static int devfreq_memlat_get_freq(struct devfreq *df,
+@@ -305,13 +300,13 @@
+ 	hw->get_cnt(hw);
+ 
+ 	for (i = 0; i < hw->num_cores; i++) {
++		if (!hw->core_stats[i].freq)
++			continue;
++
+ 		ratio = hw->core_stats[i].inst_count;
+ 
+ 		if (hw->core_stats[i].mem_count)
+ 			ratio /= hw->core_stats[i].mem_count;
+-
+-		if (!hw->core_stats[i].freq)
+-			continue;
+ 
+ 		trace_memlat_dev_meas(dev_name(df->dev.parent),
+ 					hw->core_stats[i].id,
