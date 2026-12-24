@@ -118,3 +118,5 @@
 0120-i2c-exynos5-demote-NACK-wakeup-logging.patch
 0121-bms-handle-transient-suspend-power-supply-errors.patch
 0123-power-bms-balance-borrowed-OF-node-references.patch
+0124-edgetpu-apply-thermal-user-vote-updates.patch
+0125-mailbox-raise-TX-queue-and-quiet-AoC-probe-logs.patch

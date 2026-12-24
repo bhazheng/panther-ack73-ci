@@ -336,20 +336,31 @@ static void susfs_run_sus_path_loop(void) {
 				continue;
 			}
 			if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+				bool was_flagged;
+
 				fi = get_fuse_inode(inode);
 				if (!fi || !fi->inode.i_mapping) {
 					SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
 					path_put(&path);
 					continue;
 				}
+				was_flagged = test_bit(AS_FLAGS_SUS_PATH,
+							&fi->inode.i_mapping->flags) &&
+					      test_bit(AS_FLAGS_SUS_PATH,
+							&inode->i_mapping->flags);
 				set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);
 				set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
-				SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', fi->inode.i_ino: '%llu', fi->inode.i_mapping->flags: 0x%lx\n",
-						cursor->target_pathname, fi->inode.i_ino, fi->inode.i_mapping->flags);
+				if (!was_flagged)
+					SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', fi->inode.i_ino: '%llu', fi->inode.i_mapping->flags: 0x%lx\n",
+							cursor->target_pathname, fi->inode.i_ino, fi->inode.i_mapping->flags);
 			} else {
+				bool was_flagged = test_bit(AS_FLAGS_SUS_PATH,
+							    &inode->i_mapping->flags);
+
 				set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
-				SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', inode->i_ino: '%llu', inode->i_mapping->flags: 0x%lx\n",
-						cursor->target_pathname, inode->i_ino, inode->i_mapping->flags);
+				if (!was_flagged)
+					SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', inode->i_ino: '%llu', inode->i_mapping->flags: 0x%lx\n",
+							cursor->target_pathname, inode->i_ino, inode->i_mapping->flags);
 			}
 			path_put(&path);
 		}
