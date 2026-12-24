@@ -1,0 +1,44 @@
+Subject: [PATCH] soc: google: build the RT backup mask during CPU selection
+
+Use the private mask from the caller. Keep the same importance threshold
+and exclude the selected CPU. Avoid a third scan and the candidate array.
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
+@@ -134,7 +134,6 @@
+ 	bool task_fits[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+ 	bool task_fits_original[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+ 	bool overutilize[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+-	bool candidates[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+ 	int cpu, best_cpu = -1;
+ 	unsigned long min_cpu_util;
+ 	unsigned long min_cpu_capacity;
+@@ -233,7 +232,9 @@
+ 		else if (fit_orig_and_overutilized_found && (!task_fits_original[cpu]))
+ 			continue;
+ 
+-		candidates[cpu] = 1;
++		/* The caller owns this mask. Remove the winner after selection. */
++		if (backup_mask && cpu_importance[cpu] <= DEFAULT_IMPRATANCE_THRESHOLD)
++			__cpumask_set_cpu(cpu, backup_mask);
+ 
+ 		/* Always prefer cpu with the least importance. */
+ 		if (cpu_importance[cpu] > least_importance)
+@@ -273,14 +274,8 @@
+ 		best_cpu = cpu;
+ 	}
+ 
+-	if (backup_mask) {
+-		/* Set cpus with importance less than or equal to 1024 as backup */
+-		for_each_cpu(cpu, lowest_mask) {
+-			if (candidates[cpu] && cpu_importance[cpu] <= DEFAULT_IMPRATANCE_THRESHOLD &&
+-			    cpu != best_cpu)
+-				cpumask_set_cpu(cpu, backup_mask);
+-		}
+-	}
++	if (backup_mask && best_cpu >= 0)
++		__cpumask_clear_cpu(best_cpu, backup_mask);
+ 
+ 	rcu_read_unlock();
+ 

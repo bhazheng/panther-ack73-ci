@@ -1,0 +1,40 @@
+Subject: [PATCH] devfreq: google: reuse the previous OPP index for accounting
+
+Account for the previous frequency before updating the cached index.
+Check the bounds and the frequency. Keep the lookup for stale indices.
+
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c b/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
+--- a/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
+@@ -198,7 +198,11 @@
+ 	if (!devdata->previous_freq)
+ 		goto out;
+ 
+-	prev_lev = exynos_devfreq_get_freq_level(devfreq, devdata->previous_freq);
++	/* The OPP list and the frequency table use the same order. */
++	prev_lev = devdata->old_idx;
++	if ((unsigned int)prev_lev >= devfreq->profile->max_state ||
++	    devfreq->profile->freq_table[prev_lev] != devdata->previous_freq)
++		prev_lev = exynos_devfreq_get_freq_level(devfreq, devdata->previous_freq);
+ 	if (prev_lev < 0) {
+ 		ret = prev_lev;
+ 		goto out;
+@@ -1904,15 +1908,14 @@
+ 			  DSS_FLAG_OUT);
+ #endif
+ 
+-	data->old_freq = data->new_freq;
+-	data->old_idx = data->new_idx;
+-	data->old_volt = data->new_volt;
+-
+ 	if (data->devfreq->profile->freq_table)
+ 		if (exynos_devfreq_update_status(data))
+ 			dev_err(dev,
+ 				"Couldn't update frequency transition information.\n");
+ 
++	data->old_freq = data->new_freq;
++	data->old_idx = data->new_idx;
++	data->old_volt = data->new_volt;
+ 	data->previous_freq = data->new_freq;
+ out:
+ 	mutex_unlock(&data->lock);

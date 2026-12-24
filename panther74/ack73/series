@@ -86,3 +86,6 @@
 0087-mm-page_alloc-disable-watermark-boosting-by-default.patch
 0088-mm-compaction-disable-proactive-compaction-by-default.patch
 0090-sched-skip-unused-RT-backup-scan.patch
+0091-soc-google-build-RT-backup-mask-during-selection.patch
+0092-devfreq-google-release-lock-on-time-in-state-errors.patch
+0093-devfreq-google-reuse-validated-OPP-index.patch
