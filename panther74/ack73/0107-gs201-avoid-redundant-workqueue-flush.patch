@@ -1,0 +1,35 @@
+Subject: [PATCH] gs201: avoid flushing workqueues twice during teardown
+
+Keep producer shutdown and synchronous cancellation. ACK drains queued
+work in destroy_workqueue before it releases the queue.
+
+diff --git a/google-modules/touch/synaptics/syna_c10/syna_tcm2.c b/google-modules/touch/synaptics/syna_c10/syna_tcm2.c
+--- a/google-modules/touch/synaptics/syna_c10/syna_tcm2.c
++++ b/google-modules/touch/synaptics/syna_c10/syna_tcm2.c
+@@ -3306,7 +3306,6 @@
+ 	syna_tcm_remove_device(tcm->tcm_dev);
+ #ifdef STARTUP_REFLASH
+ 	cancel_delayed_work_sync(&tcm->reflash_work);
+-	flush_workqueue(tcm->reflash_workqueue);
+ 	destroy_workqueue(tcm->reflash_workqueue);
+ #endif
+ 	/* free interrupt line */
+@@ -3398,7 +3397,6 @@
+ 
+ #ifdef STARTUP_REFLASH
+ 	cancel_delayed_work_sync(&tcm->reflash_work);
+-	flush_workqueue(tcm->reflash_workqueue);
+ 	destroy_workqueue(tcm->reflash_workqueue);
+ #endif
+ 
+diff --git a/google-modules/soc/gs/drivers/iio/power/odpm.c b/google-modules/soc/gs/drivers/iio/power/odpm.c
+--- a/google-modules/soc/gs/drivers/iio/power/odpm.c
++++ b/google-modules/soc/gs/drivers/iio/power/odpm.c
+@@ -1790,7 +1790,6 @@
+ 	}
+ 	if (info->work_queue) {
+ 		cancel_work_sync(&info->work_refresh);
+-		flush_workqueue(info->work_queue);
+ 		destroy_workqueue(info->work_queue);
+ 	}
+ 
