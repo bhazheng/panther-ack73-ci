@@ -85,5 +85,4 @@
 0086-bcmdhd-sleep-in-TASK_IDLE-in-dhd_runtimepm_state.patch
 0087-mm-page_alloc-disable-watermark-boosting-by-default.patch
 0088-mm-compaction-disable-proactive-compaction-by-default.patch
-0089-power-reduce-freeze-timeout-to-1-second.patch
-0090-sched-shrink-task_struct-vendor-data-and-skip-wasted-rt-scan.patch
+0090-sched-skip-unused-RT-backup-scan.patch
