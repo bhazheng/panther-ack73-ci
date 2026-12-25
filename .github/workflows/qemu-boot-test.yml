@@ -29,7 +29,7 @@ jobs:
           echo "Downloading $VER"
           curl -fsSL "http://ports.ubuntu.com/ubuntu-ports/pool/universe/b/busybox/$VER" -o bb.deb
           dpkg-deb -x bb.deb /tmp/bb/root
-          file /tmp/bb/root/bin/busybox
+          BB=$(find /tmp/bb/root -name busybox -type f | head -n 1); echo "BB=$BB"; file "$BB"
 
       - name: Download 7.3.6 and 7.4 kernel artifacts and build test initramfs
         env:
@@ -48,7 +48,7 @@ jobs:
             local out="$2"
             rm -rf "$dir/rootfs"
             mkdir -p "$dir/rootfs"/{bin,dev,proc,sys,etc}
-            cp /tmp/bb/root/bin/busybox "$dir/rootfs/bin/busybox"
+            BB=$(find /tmp/bb/root -name busybox -type f | head -n 1); cp "$BB" "$dir/rootfs/bin/busybox"
             chmod +x "$dir/rootfs/bin/busybox"
             for cmd in sh insmod lsmod dmesg cat echo mount poweroff sleep grep wc head tail; do
               ln -sf busybox "$dir/rootfs/bin/$cmd"
@@ -120,3 +120,4 @@ jobs:
         with:
           name: qemu-boot-logs
           path: /tmp/k7*-mods.log
+
