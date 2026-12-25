@@ -18,12 +18,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Install QEMU and lz4
+      - name: Install QEMU, lz4, cpio, and arm64 busybox-static
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-arm lz4 file
+          sudo apt-get install -y -qq qemu-system-arm lz4 cpio curl
+          # Fetch arm64 busybox-static deb from ubuntu ports
+          mkdir -p /tmp/bb
+          cd /tmp/bb
+          VER=$(curl -fsSL http://ports.ubuntu.com/ubuntu-ports/pool/universe/b/busybox/ | grep -oE 'busybox-static_[^"]+_arm64\.deb' | sort -V | tail -n 1)
+          echo "Downloading $VER"
+          curl -fsSL "http://ports.ubuntu.com/ubuntu-ports/pool/universe/b/busybox/$VER" -o bb.deb
+          dpkg-deb -x bb.deb /tmp/bb/root
+          file /tmp/bb/root/bin/busybox
 
-      - name: Download 7.3.6 and 7.4 kernel artifacts
+      - name: Download 7.3.6 and 7.4 kernel artifacts and build test initramfs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -34,58 +42,81 @@ jobs:
           gh run download "$RUN74" -R "${{ github.repository }}" -n panther-yaap-pack -D /tmp/k74
           lz4 -d -f /tmp/k73/Image.lz4 /tmp/k73/Image
           lz4 -d -f /tmp/k74/Image.lz4 /tmp/k74/Image
-          ls -lh /tmp/k73/Image /tmp/k74/Image
-          file /tmp/k73/Image /tmp/k74/Image
 
-      - name: Boot 7.3.6 control kernel in QEMU
+          build_initrd() {
+            local dir="$1"
+            local out="$2"
+            rm -rf "$dir/rootfs"
+            mkdir -p "$dir/rootfs"/{bin,dev,proc,sys,etc}
+            cp /tmp/bb/root/bin/busybox "$dir/rootfs/bin/busybox"
+            chmod +x "$dir/rootfs/bin/busybox"
+            for cmd in sh insmod lsmod dmesg cat echo mount poweroff sleep grep wc head tail; do
+              ln -sf busybox "$dir/rootfs/bin/$cmd"
+            done
+            (cd "$dir/rootfs" && lz4 -d -c "$dir/vendor_kernel_boot.ramdisk.lz4" | cpio -idmu --quiet)
+            cat << 'EOF' > "$dir/rootfs/init"
+          #!/bin/sh
+          export PATH=/bin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          echo "=== INIT STARTED: $(cat /proc/version) ==="
+          OK=0
+          FAIL=0
+          while read -r mod; do
+            [ -z "$mod" ] && continue
+            echo ">>> INSMOD $mod"
+            if insmod "/lib/modules/$mod"; then
+              OK=$((OK+1))
+            else
+              RC=$?
+              echo "!!! FAIL $mod rc=$RC"
+              FAIL=$((FAIL+1))
+            fi
+          done < /lib/modules/modules.load
+          echo "=== DONE: OK=$OK FAIL=$FAIL TAINT=$(cat /proc/sys/kernel/tainted) ==="
+          poweroff -f
+          EOF
+            chmod +x "$dir/rootfs/init"
+            (cd "$dir/rootfs" && find . | cpio -o -H newc --quiet | gzip -1 > "$out")
+            ls -lh "$out"
+          }
+
+          build_initrd /tmp/k73 /tmp/k73/initrd.cpio.gz
+          build_initrd /tmp/k74 /tmp/k74/initrd.cpio.gz
+
+      - name: Boot 7.3.6 control + modules in QEMU
         run: |
-          echo "=== Booting 7.3.6 LTS control ==="
-          timeout 20s qemu-system-aarch64 \
+          echo "=== Booting 7.3.6 + 187 vendor_kernel_boot modules ==="
+          timeout 45s qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu max -smp 2 -m 2048 \
             -nographic -no-reboot \
             -kernel /tmp/k73/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel" \
-            > /tmp/k73.log 2>&1 || true
-          echo "7.3.6 log lines: $(wc -l < /tmp/k73.log)"
-          head -n 60 /tmp/k73.log
+            -initrd /tmp/k73/initrd.cpio.gz \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=7 rdinit=/init" \
+            > /tmp/k73-mods.log 2>&1 || true
+          echo "7.3.6 lines: $(wc -l < /tmp/k73-mods.log)"
+          grep -E "INIT STARTED|FAIL |DONE:|WARNING|BUG:|Oops|Unable to handle|Unknown symbol|disagrees" /tmp/k73-mods.log | head -n 60 || true
           echo "--- tail 7.3.6 ---"
-          tail -n 40 /tmp/k73.log
+          tail -n 25 /tmp/k73-mods.log
 
-      - name: Boot 7.4 kernel in QEMU
+      - name: Boot 7.4 + modules in QEMU
         run: |
-          echo "=== Booting 7.4 kernel (max cpu, initcall_debug) ==="
-          timeout 25s qemu-system-aarch64 \
+          echo "=== Booting 7.4 + 187 vendor_kernel_boot modules ==="
+          timeout 45s qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu max -smp 2 -m 2048 \
             -nographic -no-reboot \
             -kernel /tmp/k74/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel initcall_debug" \
-            > /tmp/k74.log 2>&1 || true
-          echo "7.4 log lines: $(wc -l < /tmp/k74.log)"
-          cat /tmp/k74.log | head -n 120
+            -initrd /tmp/k74/initrd.cpio.gz \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=7 rdinit=/init" \
+            > /tmp/k74-mods.log 2>&1 || true
+          echo "7.4 lines: $(wc -l < /tmp/k74-mods.log)"
+          grep -E "INIT STARTED|FAIL |DONE:|WARNING|BUG:|Oops|Unable to handle|Unknown symbol|disagrees" /tmp/k74-mods.log | head -n 60 || true
           echo "--- tail 7.4 ---"
-          tail -n 120 /tmp/k74.log
-
-      - name: If 7.4 had no serial output, trace exceptions in QEMU
-        run: |
-          if [ "$(wc -l < /tmp/k74.log)" -lt 5 ]; then
-            echo "=== 7.4 had <5 lines of serial output; running with -cpu cortex-a57 and exception trace ==="
-            timeout 10s qemu-system-aarch64 \
-              -M virt,gic-version=3 -cpu cortex-a57 -smp 1 -m 2048 \
-              -nographic -no-reboot \
-              -d int,cpu_reset,guest_errors -D /tmp/k74-trace.log \
-              -kernel /tmp/k74/Image \
-              -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel" \
-              > /tmp/k74-a57.log 2>&1 || true
-            echo "a57 serial lines: $(wc -l < /tmp/k74-a57.log)"
-            head -n 80 /tmp/k74-a57.log
-            echo "=== first 100 lines of exception trace ==="
-            head -n 100 /tmp/k74-trace.log
-            echo "=== last 60 lines of exception trace ==="
-            tail -n 60 /tmp/k74-trace.log
-          fi
+          tail -n 35 /tmp/k74-mods.log
 
       - name: Upload QEMU logs
         uses: actions/upload-artifact@v4
         with:
           name: qemu-boot-logs
-          path: /tmp/k7*.log
+          path: /tmp/k7*-mods.log
