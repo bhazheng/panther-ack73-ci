@@ -18,12 +18,159 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Install QEMU and lz4
+      - name: Install QEMU, lz4, cpio, and arm64 cross gcc
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-arm lz4
+          sudo apt-get install -y -qq qemu-system-arm lz4 cpio gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
-      - name: Download 7.3.6 and 7.4 kernel artifacts
+      - name: Build static arm64 /init for full subsystem + all-DLKM test
+        run: |
+          cat << 'EOF' > /tmp/init.c
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <linux/android/binder.h>
+          #include <linux/android/binderfs.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <sys/mount.h>
+          #include <sys/reboot.h>
+          #include <sys/stat.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+
+          static int finit_module(int fd, const char *params, int flags) {
+              return syscall(SYS_finit_module, fd, params, flags);
+          }
+
+          static void load_list(const char *tag, const char *dir, const char *listfile, int skip_vh_sched) {
+              FILE *f = fopen(listfile, "r");
+              if (!f) {
+                  printf("!!! [%s] Cannot open %s: %s\n", tag, listfile, strerror(errno));
+                  fflush(stdout);
+                  return;
+              }
+              char line[256];
+              int ok = 0, fail = 0, skipped = 0;
+              while (fgets(line, sizeof(line), f)) {
+                  size_t len = strlen(line);
+                  while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = 0;
+                  if (len == 0) continue;
+                  const char *base = strrchr(line, '/');
+                  base = base ? base + 1 : line;
+                  if (skip_vh_sched && strcmp(base, "vh_sched.ko") == 0) {
+                      printf(">>> [%s] SKIP %s (requires GS201 DT CPU clusters)\n", tag, base);
+                      fflush(stdout);
+                      skipped++;
+                      continue;
+                  }
+                  char path[512];
+                  snprintf(path, sizeof(path), "%s/%s", dir, base);
+                  int fd = open(path, O_RDONLY);
+                  if (fd < 0) {
+                      snprintf(path, sizeof(path), "%s/%s", dir, line);
+                      fd = open(path, O_RDONLY);
+                  }
+                  if (fd < 0) {
+                      printf("!!! [%s] OPEN_FAIL %s: %s\n", tag, line, strerror(errno));
+                      fflush(stdout);
+                      fail++;
+                      continue;
+                  }
+                  if (finit_module(fd, "", 0) == 0) {
+                      ok++;
+                  } else {
+                      printf("!!! [%s] INSMOD_FAIL %s: errno=%d (%s)\n", tag, base, errno, strerror(errno));
+                      fflush(stdout);
+                      fail++;
+                  }
+                  close(fd);
+              }
+              fclose(f);
+              printf("=== [%s] SUMMARY: OK=%d FAIL=%d SKIP=%d ===\n", tag, ok, fail, skipped);
+              fflush(stdout);
+          }
+
+          static int mount_dlkm(const char *dev, const char *mnt) {
+              mkdir(mnt, 0755);
+              if (mount(dev, mnt, "erofs", MS_RDONLY, NULL) == 0) {
+                  printf("=== MOUNT %s -> %s (erofs) OK ===\n", dev, mnt);
+                  return 0;
+              }
+              int e1 = errno;
+              if (mount(dev, mnt, "ext4", MS_RDONLY, NULL) == 0) {
+                  printf("=== MOUNT %s -> %s (ext4) OK ===\n", dev, mnt);
+                  return 0;
+              }
+              printf("!!! MOUNT_FAIL %s -> %s: erofs=%d ext4=%d\n", dev, mnt, e1, errno);
+              return -1;
+          }
+
+          int main(void) {
+              mount("proc", "/proc", "proc", 0, NULL);
+              mount("sysfs", "/sys", "sysfs", 0, NULL);
+              mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+              FILE *v = fopen("/proc/version", "r");
+              char buf[256] = {0};
+              if (v) { fgets(buf, sizeof(buf), v); fclose(v); }
+              printf("=== INIT STARTED: %s", buf);
+              fflush(stdout);
+
+              /* 1. Test C Binder / binderfs */
+              mkdir("/dev/binderfs", 0755);
+              if (mount("binder", "/dev/binderfs", "binder", 0, NULL) == 0) {
+                  int ctl = open("/dev/binderfs/binder-control", O_RDONLY);
+                  if (ctl >= 0) {
+                      struct binderfs_device dev = {0};
+                      strcpy(dev.name, "test-binder");
+                      if (ioctl(ctl, BINDER_CTL_ADD, &dev) == 0) {
+                          int bfd = open("/dev/binderfs/test-binder", O_RDWR);
+                          struct binder_version bv = {0};
+                          if (bfd >= 0 && ioctl(bfd, BINDER_VERSION, &bv) == 0) {
+                              printf("=== BINDERFS OK: protocol_version=%ld ===\n", (long)bv.protocol_version);
+                          } else {
+                              printf("!!! BINDER_VERSION FAIL: errno=%d (%s)\n", errno, strerror(errno));
+                          }
+                          if (bfd >= 0) close(bfd);
+                      } else {
+                          printf("!!! BINDER_CTL_ADD FAIL: errno=%d (%s)\n", errno, strerror(errno));
+                      }
+                      close(ctl);
+                  } else {
+                      printf("!!! BINDER_CONTROL OPEN FAIL: errno=%d (%s)\n", errno, strerror(errno));
+                  }
+              } else {
+                  printf("!!! BINDERFS MOUNT FAIL: errno=%d (%s)\n", errno, strerror(errno));
+              }
+              fflush(stdout);
+
+              /* 2. Load vendor_kernel_boot modules (skipping vh_sched) */
+              load_list("VKB", "/lib/modules", "/lib/modules/modules.load", 1);
+
+              /* 3. Mount system_dlkm (/dev/vda) and vendor_dlkm (/dev/vdb) */
+              if (mount_dlkm("/dev/vda", "/mnt_sys") == 0) {
+                  load_list("SYS_DLKM", "/mnt_sys/lib/modules", "/mnt_sys/lib/modules/modules.load", 0);
+              }
+              if (mount_dlkm("/dev/vdb", "/mnt_ven") == 0) {
+                  load_list("VEN_DLKM", "/mnt_ven/lib/modules", "/mnt_ven/lib/modules/modules.load", 0);
+              }
+
+              FILE *t = fopen("/proc/sys/kernel/tainted", "r");
+              char tbuf[64] = {0};
+              if (t) { fgets(tbuf, sizeof(tbuf), t); fclose(t); }
+              printf("=== ALL DONE TAINT=%s", tbuf);
+              fflush(stdout);
+              sync();
+              reboot(RB_POWER_OFF);
+              return 0;
+          }
+          EOF
+          aarch64-linux-gnu-gcc -O2 -static -o /tmp/init /tmp/init.c
+          file /tmp/init
+
+      - name: Download 7.3.6 and 7.4 artifacts and build initramfs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -35,44 +182,50 @@ jobs:
           lz4 -d -f /tmp/k73/Image.lz4 /tmp/k73/Image
           lz4 -d -f /tmp/k74/Image.lz4 /tmp/k74/Image
 
-      - name: Boot 7.3.6 in QEMU EL2 (virtualization=on, smp=8, protected)
+          build_initrd() {
+            local dir="$1"
+            local out="$2"
+            rm -rf "$dir/rootfs"
+            mkdir -p "$dir/rootfs"/{dev,proc,sys}
+            (cd "$dir/rootfs" && lz4 -d -c "$dir/vendor_kernel_boot.ramdisk.lz4" | cpio -idmu --quiet)
+            cp /tmp/init "$dir/rootfs/init"
+            chmod +x "$dir/rootfs/init"
+            (cd "$dir/rootfs" && find . | cpio -o -H newc --quiet | gzip -1 > "$out")
+          }
+
+          build_initrd /tmp/k73 /tmp/k73/initrd.cpio.gz
+          build_initrd /tmp/k74 /tmp/k74/initrd.cpio.gz
+
+      - name: Boot 7.3.6 EL2 + binderfs + erofs + all 340 modules
         run: |
-          echo "=== 7.3.6 EL2 ==="
-          timeout 25s qemu-system-aarch64 \
+          timeout 60s qemu-system-aarch64 \
             -M virt,gic-version=3,virtualization=on -cpu max -smp 8 -m 2048 \
             -nographic -no-reboot \
             -kernel /tmp/k73/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel kvm-arm.mode=protected" \
-            > /tmp/k73-el2.log 2>&1 || true
-          echo "7.3.6 EL2 lines: $(wc -l < /tmp/k73-el2.log)"
-          grep -iE "EL2|hyp|kvm|pkvm|panic|Oops|BUG:|WARNING|Unable to handle" /tmp/k73-el2.log | head -n 40 || true
-          tail -n 20 /tmp/k73-el2.log
+            -initrd /tmp/k73/initrd.cpio.gz \
+            -drive file=/tmp/k73/system_dlkm.raw.img,if=virtio,format=raw,readonly=on \
+            -drive file=/tmp/k73/vendor_dlkm.raw.img,if=virtio,format=raw,readonly=on \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=6 rdinit=/init" \
+            > /tmp/k73-full.log 2>&1 || true
+          echo "7.3.6 lines: $(wc -l < /tmp/k73-full.log)"
+          grep -E "===|!!!|WARNING|BUG:|Oops|Unable to handle|Kernel panic" /tmp/k73-full.log | head -n 80 || true
 
-      - name: Boot 7.4 in QEMU EL2 (virtualization=on, smp=8, protected)
+      - name: Boot 7.4 EL2 + binderfs + erofs + all 340 modules
         run: |
-          echo "=== 7.4 EL2 (cpu=max) ==="
-          timeout 25s qemu-system-aarch64 \
+          timeout 60s qemu-system-aarch64 \
             -M virt,gic-version=3,virtualization=on -cpu max -smp 8 -m 2048 \
             -nographic -no-reboot \
             -kernel /tmp/k74/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel kvm-arm.mode=protected" \
-            > /tmp/k74-el2.log 2>&1 || true
-          echo "7.4 EL2 lines: $(wc -l < /tmp/k74-el2.log)"
-          grep -iE "EL2|hyp|kvm|pkvm|panic|Oops|BUG:|WARNING|Unable to handle" /tmp/k74-el2.log | head -n 40 || true
-          tail -n 25 /tmp/k74-el2.log
+            -initrd /tmp/k74/initrd.cpio.gz \
+            -drive file=/tmp/k74/system_dlkm.raw.img,if=virtio,format=raw,readonly=on \
+            -drive file=/tmp/k74/vendor_dlkm.raw.img,if=virtio,format=raw,readonly=on \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=6 rdinit=/init" \
+            > /tmp/k74-full.log 2>&1 || true
+          echo "7.4 lines: $(wc -l < /tmp/k74-full.log)"
+          grep -E "===|!!!|WARNING|BUG:|Oops|Unable to handle|Kernel panic" /tmp/k74-full.log | head -n 80 || true
 
-          echo "=== 7.4 EL2 (cpu=cortex-a76) ==="
-          timeout 25s qemu-system-aarch64 \
-            -M virt,gic-version=3,virtualization=on -cpu cortex-a76 -smp 4 -m 2048 \
-            -nographic -no-reboot \
-            -kernel /tmp/k74/Image \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel kvm-arm.mode=protected" \
-            > /tmp/k74-el2-a76.log 2>&1 || true
-          echo "7.4 EL2 a76 lines: $(wc -l < /tmp/k74-el2-a76.log)"
-          tail -n 20 /tmp/k74-el2-a76.log
-
-      - name: Upload QEMU EL2 logs
+      - name: Upload QEMU full logs
         uses: actions/upload-artifact@v4
         with:
           name: qemu-boot-logs
-          path: /tmp/k7*-el2*.log
+          path: /tmp/k7*-full.log
