@@ -1,0 +1,91 @@
+﻿name: QEMU Boot Test
+on:
+  push:
+    branches: [qemu-boot-test]
+  workflow_dispatch:
+    inputs:
+      run_id_74:
+        description: "CI run ID for 7.4 kernel artifact"
+        default: "51701436509"
+      run_id_73:
+        description: "CI run ID for 7.3.6 control artifact"
+        default: "51530305579"
+permissions:
+  actions: read
+  contents: read
+jobs:
+  qemu-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install QEMU and lz4
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-arm lz4 file
+
+      - name: Download 7.3.6 and 7.4 kernel artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN74="${{ inputs.run_id_74 || '51701436509' }}"
+          RUN73="${{ inputs.run_id_73 || '51530305579' }}"
+          mkdir -p /tmp/k73 /tmp/k74
+          gh run download "$RUN73" -R "${{ github.repository }}" -n panther-yaap-pack -D /tmp/k73
+          gh run download "$RUN74" -R "${{ github.repository }}" -n panther-yaap-pack -D /tmp/k74
+          lz4 -d -f /tmp/k73/Image.lz4 /tmp/k73/Image
+          lz4 -d -f /tmp/k74/Image.lz4 /tmp/k74/Image
+          ls -lh /tmp/k73/Image /tmp/k74/Image
+          file /tmp/k73/Image /tmp/k74/Image
+
+      - name: Boot 7.3.6 control kernel in QEMU
+        run: |
+          echo "=== Booting 7.3.6 LTS control ==="
+          timeout 20s qemu-system-aarch64 \
+            -M virt,gic-version=3 -cpu max -smp 2 -m 2048 \
+            -nographic -no-reboot \
+            -kernel /tmp/k73/Image \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel" \
+            > /tmp/k73.log 2>&1 || true
+          echo "7.3.6 log lines: $(wc -l < /tmp/k73.log)"
+          head -n 60 /tmp/k73.log
+          echo "--- tail 7.3.6 ---"
+          tail -n 40 /tmp/k73.log
+
+      - name: Boot 7.4 kernel in QEMU
+        run: |
+          echo "=== Booting 7.4 kernel (max cpu, initcall_debug) ==="
+          timeout 25s qemu-system-aarch64 \
+            -M virt,gic-version=3 -cpu max -smp 2 -m 2048 \
+            -nographic -no-reboot \
+            -kernel /tmp/k74/Image \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel initcall_debug" \
+            > /tmp/k74.log 2>&1 || true
+          echo "7.4 log lines: $(wc -l < /tmp/k74.log)"
+          cat /tmp/k74.log | head -n 120
+          echo "--- tail 7.4 ---"
+          tail -n 120 /tmp/k74.log
+
+      - name: If 7.4 had no serial output, trace exceptions in QEMU
+        run: |
+          if [ "$(wc -l < /tmp/k74.log)" -lt 5 ]; then
+            echo "=== 7.4 had <5 lines of serial output; running with -cpu cortex-a57 and exception trace ==="
+            timeout 10s qemu-system-aarch64 \
+              -M virt,gic-version=3 -cpu cortex-a57 -smp 1 -m 2048 \
+              -nographic -no-reboot \
+              -d int,cpu_reset,guest_errors -D /tmp/k74-trace.log \
+              -kernel /tmp/k74/Image \
+              -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel" \
+              > /tmp/k74-a57.log 2>&1 || true
+            echo "a57 serial lines: $(wc -l < /tmp/k74-a57.log)"
+            head -n 80 /tmp/k74-a57.log
+            echo "=== first 100 lines of exception trace ==="
+            head -n 100 /tmp/k74-trace.log
+            echo "=== last 60 lines of exception trace ==="
+            tail -n 60 /tmp/k74-trace.log
+          fi
+
+      - name: Upload QEMU logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-boot-logs
+          path: /tmp/k7*.log
