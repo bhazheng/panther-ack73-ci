@@ -18,86 +18,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Install QEMU, lz4, cpio, and arm64 cross gcc
+      - name: Install QEMU and lz4
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-arm lz4 cpio gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y -qq qemu-system-arm lz4
 
-      - name: Build tiny static arm64 /init module loader
-        run: |
-          cat << 'EOF' > /tmp/init.c
-          #define _GNU_SOURCE
-          #include <errno.h>
-          #include <fcntl.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <sys/mount.h>
-          #include <sys/reboot.h>
-          #include <sys/syscall.h>
-          #include <unistd.h>
-
-          static int finit_module(int fd, const char *params, int flags) {
-              return syscall(SYS_finit_module, fd, params, flags);
-          }
-
-          int main(void) {
-              mount("proc", "/proc", "proc", 0, NULL);
-              mount("sysfs", "/sys", "sysfs", 0, NULL);
-              FILE *v = fopen("/proc/version", "r");
-              char buf[256] = {0};
-              if (v) { fgets(buf, sizeof(buf), v); fclose(v); }
-              printf("=== INIT STARTED: %s", buf);
-              fflush(stdout);
-
-              FILE *f = fopen("/lib/modules/modules.load", "r");
-              if (!f) {
-                  printf("!!! Cannot open /lib/modules/modules.load: %s\n", strerror(errno));
-                  fflush(stdout);
-                  reboot(RB_POWER_OFF);
-                  return 1;
-              }
-              char line[256];
-              int ok = 0, fail = 0;
-              while (fgets(line, sizeof(line), f)) {
-                  size_t len = strlen(line);
-                  while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = 0;
-                  if (len == 0) continue;
-                  char path[512];
-                  snprintf(path, sizeof(path), "/lib/modules/%s", line);
-                  printf(">>> INSMOD %s\n", line);
-                  fflush(stdout);
-                  int fd = open(path, O_RDONLY);
-                  if (fd < 0) {
-                      printf("!!! OPEN_FAIL %s: %s\n", line, strerror(errno));
-                      fflush(stdout);
-                      fail++;
-                      continue;
-                  }
-                  if (finit_module(fd, "", 0) == 0) {
-                      ok++;
-                  } else {
-                      printf("!!! INSMOD_FAIL %s: errno=%d (%s)\n", line, errno, strerror(errno));
-                      fflush(stdout);
-                      fail++;
-                  }
-                  close(fd);
-              }
-              fclose(f);
-              FILE *t = fopen("/proc/sys/kernel/tainted", "r");
-              char tbuf[64] = {0};
-              if (t) { fgets(tbuf, sizeof(tbuf), t); fclose(t); }
-              printf("=== DONE: OK=%d FAIL=%d TAINT=%s", ok, fail, tbuf);
-              fflush(stdout);
-              sync();
-              reboot(RB_POWER_OFF);
-              return 0;
-          }
-          EOF
-          aarch64-linux-gnu-gcc -O2 -static -o /tmp/init /tmp/init.c
-          file /tmp/init
-
-      - name: Download 7.3.6 and 7.4 kernel artifacts and build test initramfs
+      - name: Download 7.3.6 and 7.4 kernel artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -109,53 +35,44 @@ jobs:
           lz4 -d -f /tmp/k73/Image.lz4 /tmp/k73/Image
           lz4 -d -f /tmp/k74/Image.lz4 /tmp/k74/Image
 
-          build_initrd() {
-            local dir="$1"
-            local out="$2"
-            rm -rf "$dir/rootfs"
-            mkdir -p "$dir/rootfs"/{dev,proc,sys}
-            (cd "$dir/rootfs" && lz4 -d -c "$dir/vendor_kernel_boot.ramdisk.lz4" | cpio -idmu --quiet)
-            cp /tmp/init "$dir/rootfs/init"
-            chmod +x "$dir/rootfs/init"
-            (cd "$dir/rootfs" && find . | cpio -o -H newc --quiet | gzip -1 > "$out")
-            ls -lh "$out"
-          }
-
-          build_initrd /tmp/k73 /tmp/k73/initrd.cpio.gz
-          build_initrd /tmp/k74 /tmp/k74/initrd.cpio.gz
-
-      - name: Boot 7.3.6 control + modules in QEMU
+      - name: Boot 7.3.6 in QEMU EL2 (virtualization=on, smp=8, protected)
         run: |
-          echo "=== Booting 7.3.6 + 187 vendor_kernel_boot modules ==="
-          timeout 45s qemu-system-aarch64 \
-            -M virt,gic-version=3 -cpu max -smp 2 -m 2048 \
+          echo "=== 7.3.6 EL2 ==="
+          timeout 25s qemu-system-aarch64 \
+            -M virt,gic-version=3,virtualization=on -cpu max -smp 8 -m 2048 \
             -nographic -no-reboot \
             -kernel /tmp/k73/Image \
-            -initrd /tmp/k73/initrd.cpio.gz \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=7 rdinit=/init" \
-            > /tmp/k73-mods.log 2>&1 || true
-          echo "7.3.6 lines: $(wc -l < /tmp/k73-mods.log)"
-          grep -E "INIT STARTED|FAIL |DONE:|WARNING|BUG:|Oops|Unable to handle|Unknown symbol|disagrees" /tmp/k73-mods.log | head -n 60 || true
-          echo "--- tail 7.3.6 ---"
-          tail -n 25 /tmp/k73-mods.log
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel kvm-arm.mode=protected" \
+            > /tmp/k73-el2.log 2>&1 || true
+          echo "7.3.6 EL2 lines: $(wc -l < /tmp/k73-el2.log)"
+          grep -iE "EL2|hyp|kvm|pkvm|panic|Oops|BUG:|WARNING|Unable to handle" /tmp/k73-el2.log | head -n 40 || true
+          tail -n 20 /tmp/k73-el2.log
 
-      - name: Boot 7.4 + modules in QEMU
+      - name: Boot 7.4 in QEMU EL2 (virtualization=on, smp=8, protected)
         run: |
-          echo "=== Booting 7.4 + 187 vendor_kernel_boot modules ==="
-          timeout 45s qemu-system-aarch64 \
-            -M virt,gic-version=3 -cpu max -smp 2 -m 2048 \
+          echo "=== 7.4 EL2 (cpu=max) ==="
+          timeout 25s qemu-system-aarch64 \
+            -M virt,gic-version=3,virtualization=on -cpu max -smp 8 -m 2048 \
             -nographic -no-reboot \
             -kernel /tmp/k74/Image \
-            -initrd /tmp/k74/initrd.cpio.gz \
-            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=7 rdinit=/init" \
-            > /tmp/k74-mods.log 2>&1 || true
-          echo "7.4 lines: $(wc -l < /tmp/k74-mods.log)"
-          grep -E "INIT STARTED|FAIL |DONE:|WARNING|BUG:|Oops|Unable to handle|Unknown symbol|disagrees" /tmp/k74-mods.log | head -n 60 || true
-          echo "--- tail 7.4 ---"
-          tail -n 35 /tmp/k74-mods.log
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel kvm-arm.mode=protected" \
+            > /tmp/k74-el2.log 2>&1 || true
+          echo "7.4 EL2 lines: $(wc -l < /tmp/k74-el2.log)"
+          grep -iE "EL2|hyp|kvm|pkvm|panic|Oops|BUG:|WARNING|Unable to handle" /tmp/k74-el2.log | head -n 40 || true
+          tail -n 25 /tmp/k74-el2.log
 
-      - name: Upload QEMU logs
+          echo "=== 7.4 EL2 (cpu=cortex-a76) ==="
+          timeout 25s qemu-system-aarch64 \
+            -M virt,gic-version=3,virtualization=on -cpu cortex-a76 -smp 4 -m 2048 \
+            -nographic -no-reboot \
+            -kernel /tmp/k74/Image \
+            -append "console=ttyAMA0 earlycon=pl011,0x09000000 loglevel=8 ignore_loglevel kvm-arm.mode=protected" \
+            > /tmp/k74-el2-a76.log 2>&1 || true
+          echo "7.4 EL2 a76 lines: $(wc -l < /tmp/k74-el2-a76.log)"
+          tail -n 20 /tmp/k74-el2-a76.log
+
+      - name: Upload QEMU EL2 logs
         uses: actions/upload-artifact@v4
         with:
           name: qemu-boot-logs
-          path: /tmp/k7*-mods.log
+          path: /tmp/k7*-el2*.log
