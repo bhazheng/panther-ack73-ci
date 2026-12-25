@@ -18,18 +18,84 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Install QEMU, lz4, cpio, and arm64 busybox-static
+      - name: Install QEMU, lz4, cpio, and arm64 cross gcc
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-arm lz4 cpio curl
-          # Fetch arm64 busybox-static deb from ubuntu ports
-          mkdir -p /tmp/bb
-          cd /tmp/bb
-          VER=$(curl -fsSL http://ports.ubuntu.com/ubuntu-ports/pool/universe/b/busybox/ | grep -oE 'busybox-static_[^"]+_arm64\.deb' | sort -V | tail -n 1)
-          echo "Downloading $VER"
-          curl -fsSL "http://ports.ubuntu.com/ubuntu-ports/pool/universe/b/busybox/$VER" -o bb.deb
-          dpkg-deb -x bb.deb /tmp/bb/root
-          BB=$(find /tmp/bb/root -name busybox -type f | head -n 1); echo "BB=$BB"; file "$BB"
+          sudo apt-get install -y -qq qemu-system-arm lz4 cpio gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build tiny static arm64 /init module loader
+        run: |
+          cat << 'EOF' > /tmp/init.c
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mount.h>
+          #include <sys/reboot.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+
+          static int finit_module(int fd, const char *params, int flags) {
+              return syscall(SYS_finit_module, fd, params, flags);
+          }
+
+          int main(void) {
+              mount("proc", "/proc", "proc", 0, NULL);
+              mount("sysfs", "/sys", "sysfs", 0, NULL);
+              FILE *v = fopen("/proc/version", "r");
+              char buf[256] = {0};
+              if (v) { fgets(buf, sizeof(buf), v); fclose(v); }
+              printf("=== INIT STARTED: %s", buf);
+              fflush(stdout);
+
+              FILE *f = fopen("/lib/modules/modules.load", "r");
+              if (!f) {
+                  printf("!!! Cannot open /lib/modules/modules.load: %s\n", strerror(errno));
+                  fflush(stdout);
+                  reboot(RB_POWER_OFF);
+                  return 1;
+              }
+              char line[256];
+              int ok = 0, fail = 0;
+              while (fgets(line, sizeof(line), f)) {
+                  size_t len = strlen(line);
+                  while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) line[--len] = 0;
+                  if (len == 0) continue;
+                  char path[512];
+                  snprintf(path, sizeof(path), "/lib/modules/%s", line);
+                  printf(">>> INSMOD %s\n", line);
+                  fflush(stdout);
+                  int fd = open(path, O_RDONLY);
+                  if (fd < 0) {
+                      printf("!!! OPEN_FAIL %s: %s\n", line, strerror(errno));
+                      fflush(stdout);
+                      fail++;
+                      continue;
+                  }
+                  if (finit_module(fd, "", 0) == 0) {
+                      ok++;
+                  } else {
+                      printf("!!! INSMOD_FAIL %s: errno=%d (%s)\n", line, errno, strerror(errno));
+                      fflush(stdout);
+                      fail++;
+                  }
+                  close(fd);
+              }
+              fclose(f);
+              FILE *t = fopen("/proc/sys/kernel/tainted", "r");
+              char tbuf[64] = {0};
+              if (t) { fgets(tbuf, sizeof(tbuf), t); fclose(t); }
+              printf("=== DONE: OK=%d FAIL=%d TAINT=%s", ok, fail, tbuf);
+              fflush(stdout);
+              sync();
+              reboot(RB_POWER_OFF);
+              return 0;
+          }
+          EOF
+          aarch64-linux-gnu-gcc -O2 -static -o /tmp/init /tmp/init.c
+          file /tmp/init
 
       - name: Download 7.3.6 and 7.4 kernel artifacts and build test initramfs
         env:
@@ -47,36 +113,9 @@ jobs:
             local dir="$1"
             local out="$2"
             rm -rf "$dir/rootfs"
-            mkdir -p "$dir/rootfs"/{bin,dev,proc,sys,etc}
-            BB=$(find /tmp/bb/root -name busybox -type f | head -n 1); cp "$BB" "$dir/rootfs/bin/busybox"
-            chmod +x "$dir/rootfs/bin/busybox"
-            for cmd in sh insmod lsmod dmesg cat echo mount poweroff sleep grep wc head tail; do
-              ln -sf busybox "$dir/rootfs/bin/$cmd"
-            done
+            mkdir -p "$dir/rootfs"/{dev,proc,sys}
             (cd "$dir/rootfs" && lz4 -d -c "$dir/vendor_kernel_boot.ramdisk.lz4" | cpio -idmu --quiet)
-            cat << 'EOF' > "$dir/rootfs/init"
-          #!/bin/sh
-          export PATH=/bin
-          mount -t proc proc /proc
-          mount -t sysfs sysfs /sys
-          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-          echo "=== INIT STARTED: $(cat /proc/version) ==="
-          OK=0
-          FAIL=0
-          while read -r mod; do
-            [ -z "$mod" ] && continue
-            echo ">>> INSMOD $mod"
-            if insmod "/lib/modules/$mod"; then
-              OK=$((OK+1))
-            else
-              RC=$?
-              echo "!!! FAIL $mod rc=$RC"
-              FAIL=$((FAIL+1))
-            fi
-          done < /lib/modules/modules.load
-          echo "=== DONE: OK=$OK FAIL=$FAIL TAINT=$(cat /proc/sys/kernel/tainted) ==="
-          poweroff -f
-          EOF
+            cp /tmp/init "$dir/rootfs/init"
             chmod +x "$dir/rootfs/init"
             (cd "$dir/rootfs" && find . | cpio -o -H newc --quiet | gzip -1 > "$out")
             ls -lh "$out"
@@ -120,4 +159,3 @@ jobs:
         with:
           name: qemu-boot-logs
           path: /tmp/k7*-mods.log
-
