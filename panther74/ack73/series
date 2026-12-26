@@ -227,3 +227,4 @@
 0204-soc-google-initialize-secure-logging-only-when-EL3-s.patch
 0205-gpu-exynos-use-system_percpu_wq-for-G2D-QoS-release.patch
 0206-fuse-allow-passthrough-backing-open-without-CAP_SYS_.patch
+0207-pmdomain-core-queue-genpd-power-off-after-RPM_SUSPEN.patch
