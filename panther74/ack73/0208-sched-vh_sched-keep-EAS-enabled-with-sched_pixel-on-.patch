@@ -1,0 +1,165 @@
+From c1bbebd5abb05fcd18ba0108dbf6f7c7a55a5ac6 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sat, 26 Dec 2026 19:30:26 +0700
+Subject: [PATCH] sched: vh_sched: keep EAS enabled with sched_pixel on Linux
+ 7.4
+
+In Linux 6.13+, schedutil's sugov_exit() calls em_rebuild_sched_domains().
+When Android switches cpufreq policies from schedutil to Google's
+sched_pixel governor, build_perf_domains() calls sched_is_eas_possible(),
+which rejects any governor other than schedutil_gov. Because vh_sched
+never registered android_rvh_build_perf_domains, build_perf_domains()
+clears rd->pd to NULL and disables sched_energy_present. As a result,
+vh_sched's find_energy_efficient_cpu() returns -1 on every wakeup and
+falls back to non-EAS task placement.
+
+Check android_rvh_build_perf_domains inside sched_is_eas_possible()
+before cpufreq_ready_for_eas() so both build_perf_domains() and the
+sched_energy_aware sysctl honor vendor schedutil-equivalent governors
+while keeping asymmetric capacity, non-SMT, and frequency-invariance
+checks intact. Export em_rebuild_sched_domains(), register
+rvh_build_perf_domains_pixel_mod() in vh_sched to allow EAS when all
+active CPUs use sched_pixel or schedutil, and trigger domain rebuilds
+in sched_pixel's sugov_init() and sugov_exit().
+---
+ .../soc/google/vh/kernel/sched/cpufreq_gov.c  | 26 +++++++++++++++++++
+ .../drivers/soc/google/vh/kernel/sched/init.c |  5 ++++
+ .../google/vh/kernel/sched/sched_callbacks.h  |  1 +
+ kernel/power/energy_model.c                   |  1 +
+ kernel/sched/topology.c                       |  8 +++---
+ 5 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+index 857291e1ee56..49874f0ba457 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+@@ -12,6 +12,7 @@
+ #include <kernel/sched/sched.h>
+ 
+ #include <linux/sched/cpufreq.h>
++#include <linux/energy_model.h>
+ #include <trace/events/power.h>
+ #include <linux/perf_event.h>
+ #include <linux/jiffies.h>
+@@ -1998,6 +1999,7 @@ static int sugov_init(struct cpufreq_policy *policy)
+ 		goto fail;
+ 
+ out:
++	em_rebuild_sched_domains();
+ 	mutex_unlock(&global_tunables_lock);
+ 	return 0;
+ 
+@@ -2042,6 +2044,7 @@ static void sugov_exit(struct cpufreq_policy *policy)
+ 	sugov_kthread_stop(sg_policy);
+ 	sugov_policy_free(sg_policy);
+ 	cpufreq_disable_fast_switch(policy);
++	em_rebuild_sched_domains();
+ }
+ 
+ static int sugov_start(struct cpufreq_policy *policy)
+@@ -2147,3 +2150,26 @@ struct cpufreq_governor sched_pixel_gov = {
+ 	.stop			= sugov_stop,
+ 	.limits			= sugov_limits,
+ };
++
++void rvh_build_perf_domains_pixel_mod(void *data, bool *eas_check)
++{
++	int cpu;
++
++	for_each_cpu(cpu, cpu_active_mask) {
++		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
++		struct cpufreq_governor *gov;
++		bool ok;
++
++		if (!policy)
++			return;
++
++		gov = READ_ONCE(policy->governor);
++		ok = gov && (gov == &sched_pixel_gov ||
++			     !strcmp(gov->name, "schedutil"));
++		cpufreq_cpu_put(policy);
++		if (!ok)
++			return;
++	}
++
++	*eas_check = true;
++}
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
+index 3776be468881..63c54a292c4a 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
+@@ -439,6 +439,11 @@ static int vh_sched_init(void)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = register_trace_android_rvh_build_perf_domains(
++		rvh_build_perf_domains_pixel_mod, NULL);
++	if (ret)
++		return ret;
++
+ 	ret = cpufreq_register_governor(&sched_pixel_gov);
+ 	if (ret)
+ 		return ret;
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h
+index 6bc14d1ddb42..dda4370fd179 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h
+@@ -95,6 +95,7 @@ void rvh_set_task_cpu_pixel_mod(void *data, struct task_struct *p, unsigned int
+ 
+ /* cpufreq_gov.c */
+ unsigned int map_scaling_freq(int cpu, unsigned int freq);
++void rvh_build_perf_domains_pixel_mod(void *data, bool *eas_check);
+ int pmu_poll_enable(void);
+ void pmu_poll_disable(void);
+ int pmu_poll_init(void);
+diff --git a/kernel/power/energy_model.c b/kernel/power/energy_model.c
+index 23bc3e798a93..fcbd1c303f12 100644
+--- a/kernel/power/energy_model.c
++++ b/kernel/power/energy_model.c
+@@ -1011,6 +1011,7 @@ void em_rebuild_sched_domains(void)
+ 	 */
+ 	schedule_work(&rebuild_sd_work);
+ }
++EXPORT_SYMBOL_GPL(em_rebuild_sched_domains);
+ 
+ #if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_NET)
+ int for_each_em_perf_domain(int (*cb)(struct em_perf_domain*, void *),
+diff --git a/kernel/sched/topology.c b/kernel/sched/topology.c
+index e3e6f44e4f6c..28625193b923 100644
+--- a/kernel/sched/topology.c
++++ b/kernel/sched/topology.c
+@@ -236,6 +236,7 @@ static bool sched_energy_update;
+ static bool sched_is_eas_possible(const struct cpumask *cpu_mask)
+ {
+ 	bool any_asym_capacity = false;
++	bool eas_check = false;
+ 	int i;
+ 
+ 	/* EAS is enabled for asymmetric CPU capacity topologies. */
+@@ -270,7 +271,8 @@ static bool sched_is_eas_possible(const struct cpumask *cpu_mask)
+ 		return false;
+ 	}
+ 
+-	if (!cpufreq_ready_for_eas(cpu_mask)) {
++	trace_android_rvh_build_perf_domains(&eas_check);
++	if (!eas_check && !cpufreq_ready_for_eas(cpu_mask)) {
+ 		if (sched_debug()) {
+ 			pr_info("rd %*pbl: Checking EAS: cpufreq is not ready\n",
+ 				cpumask_pr_args(cpu_mask));
+@@ -433,12 +435,10 @@ static bool build_perf_domains(const struct cpumask *cpu_map)
+ 	struct perf_domain *pd = NULL, *tmp;
+ 	int cpu = cpumask_first(cpu_map);
+ 	struct root_domain *rd = cpu_rq(cpu)->rd;
+-	bool eas_check = false;
+ 
+ 	if (!sysctl_sched_energy_aware)
+ 		goto free;
+-	trace_android_rvh_build_perf_domains(&eas_check);
+-	if (!sched_is_eas_possible(cpu_map) && !eas_check)
++	if (!sched_is_eas_possible(cpu_map))
+ 		goto free;
+ 
+ 	for_each_cpu(i, cpu_map) {
+-- 
+2.56.1.windows.2
+

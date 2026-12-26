@@ -228,3 +228,4 @@
 0205-gpu-exynos-use-system_percpu_wq-for-G2D-QoS-release.patch
 0206-fuse-allow-passthrough-backing-open-without-CAP_SYS_.patch
 0207-pmdomain-core-queue-genpd-power-off-after-RPM_SUSPEN.patch
+0208-sched-vh_sched-keep-EAS-enabled-with-sched_pixel-on-.patch
