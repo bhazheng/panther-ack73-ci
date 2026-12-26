@@ -1,0 +1,31 @@
+From bd69b01647ceac04c5b7ed53282c27dc06115a03 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sat, 26 Dec 2026 18:07:43 +0700
+Subject: [PATCH] fuse: allow passthrough backing open without CAP_SYS_ADMIN
+
+Restore ACK commit 6fb1128f2700 in fuse_backing_open_file(). During the Linux 7.4 merge (ea3dfd32bb0c), upstream moved the regular-file CAP_SYS_ADMIN check from fuse_backing_open() into fuse_backing_open_file(), which silently dropped the Android override while keeping it in fuse_backing_close(). Because MediaProvider FuseDaemon runs with zero Linux capabilities (CapEff=0), every FUSE_DEV_IOC_BACKING_OPEN ioctl returned -EPERM and failed /sdcard file creation and opening (including video recording and photos) with -EFAULT. Keep the !fc->passthrough check and omit !capable(CAP_SYS_ADMIN) for regular backing files.
+---
+ fs/fuse/backing.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/fs/fuse/backing.c b/fs/fuse/backing.c
+index b4acb12096ae..de2f09289e71 100644
+--- a/fs/fuse/backing.c
++++ b/fs/fuse/backing.c
+@@ -140,8 +140,11 @@ static int fuse_backing_open_file(struct fuse_conn *fc, struct fuse_backing *fb,
+ 
+ 	switch (inode->i_mode & S_IFMT) {
+ 	case S_IFREG:
+-		/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
+-		if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
++		/*
++		 * Android already restricts backing file ioctls to MediaProvider
++		 * via SELinux and does not grant CAP_SYS_ADMIN to the daemon.
++		 */
++		if (!fc->passthrough)
+ 			return -EPERM;
+ 
+ 		if (inode->i_sb->s_stack_depth >= fc->max_stack_depth)
+-- 
+2.56.1.windows.2
+

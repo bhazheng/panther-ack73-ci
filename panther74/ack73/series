@@ -226,3 +226,4 @@
 0203-spi-match-GPS-and-touch-aliases-and-use-the-default-.patch
 0204-soc-google-initialize-secure-logging-only-when-EL3-s.patch
 0205-gpu-exynos-use-system_percpu_wq-for-G2D-QoS-release.patch
+0206-fuse-allow-passthrough-backing-open-without-CAP_SYS_.patch
