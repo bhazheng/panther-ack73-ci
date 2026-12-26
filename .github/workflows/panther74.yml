@@ -151,47 +151,20 @@ jobs:
           path: toolchain/pahole-v1.29
           key: pahole-${{ hashFiles('panther74/pahole.sh') }}
       - uses: actions/cache/restore@v6
-        id: rust-toolchain
+        id: llvm
         with:
-          path: toolchain/rust
-          key: rust-stable-bindgen-latest-v1
-      - name: Install latest stable Rust + latest bindgen-cli
+          path: toolchain/neutron-clang-06092026
+          key: neutron-clang-${{ hashFiles('panther74/neutron-clang.sh') }}
+      - name: Select Neutron Clang 06092026
         shell: bash
         run: |
-          mkdir -p "$RUSTUP_HOME" "$CARGO_HOME"
-          if [[ ! -x "$CARGO_HOME/bin/rustup" ]]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-              sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable -c rust-src -c rustfmt
-          else
-            "$CARGO_HOME/bin/rustup" update stable --no-self-update
-            "$CARGO_HOME/bin/rustup" default stable
-            "$CARGO_HOME/bin/rustup" component add rust-src rustfmt
-          fi
-          if [[ ! -x "$CARGO_HOME/bin/bindgen" ]]; then
-            "$CARGO_HOME/bin/cargo" install --locked bindgen-cli
-          fi
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-          "$CARGO_HOME/bin/rustc" -vV | tee -a logs/toolchain.txt
-          "$CARGO_HOME/bin/bindgen" --version | tee -a logs/toolchain.txt
-          llvm_major=$("$CARGO_HOME/bin/rustc" -vV | awk '/LLVM version:/ {split($3, a, "."); print a[1]}')
-          test -n "$llvm_major"
-          echo "LLVM_MAJOR=$llvm_major" >> "$GITHUB_ENV"
-          echo "LIBCLANG_PATH=/usr/lib/llvm-${llvm_major}/lib" >> "$GITHUB_ENV"
+          bash panther74/neutron-clang.sh toolchain | tee -a logs/toolchain.txt
+          echo "$PWD/toolchain/neutron-clang-06092026/bin" >> "$GITHUB_PATH"
       - uses: actions/cache/save@v6
-        if: steps.rust-toolchain.outputs.cache-hit != 'true'
+        if: steps.llvm.outputs.cache-hit != 'true'
         with:
-          path: toolchain/rust
-          key: rust-stable-bindgen-latest-v1
-      - name: Install matched LLVM + libclang for latest stable Rust
-        shell: bash
-        run: |
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_MAJOR} main" | sudo tee /etc/apt/sources.list.d/llvm-matched.list
-          sudo apt-get update
-          sudo apt-get install -y "clang-${LLVM_MAJOR}" "lld-${LLVM_MAJOR}" "llvm-${LLVM_MAJOR}" "libclang-${LLVM_MAJOR}-dev"
-          echo "/usr/lib/llvm-${LLVM_MAJOR}/bin" >> "$GITHUB_PATH"
-          "/usr/lib/llvm-${LLVM_MAJOR}/bin/clang" --version | tee -a logs/toolchain.txt
-          "/usr/lib/llvm-${LLVM_MAJOR}/bin/ld.lld" --version | tee -a logs/toolchain.txt
+          path: toolchain/neutron-clang-06092026
+          key: neutron-clang-${{ hashFiles('panther74/neutron-clang.sh') }}
       - name: Check production Panther overlay
         id: dt
         continue-on-error: true
@@ -201,22 +174,23 @@ jobs:
         id: compiler-cache
         with:
           path: .ccache
-          key: rust-llvm${{ env.LLVM_MAJOR }}-${{ env.ACK }}-${{ github.sha }}
+          key: neutron-06092026-${{ env.ACK }}-${{ github.sha }}
           restore-keys: |
-            rust-llvm${{ env.LLVM_MAJOR }}-${{ env.ACK }}-
-            rust-llvm${{ env.LLVM_MAJOR }}-
+            neutron-06092026-${{ env.ACK }}-
+            neutron-06092026-
       - name: Compile GS201 drivers and ACK changes
         id: compile
         shell: bash
         run: |
           echo /usr/lib/ccache >> "$GITHUB_PATH"
           PATH="/usr/lib/ccache:$PATH" bash panther74/probe.sh soc 2>&1 | tee logs/build.log
+          grep -Fx 'CONFIG_CLANG_VERSION=240000' logs/resolved.config
+          grep -Fx 'CONFIG_LLD_VERSION=240000' logs/resolved.config
           grep -Fx 'CONFIG_PAHOLE_VERSION=129' logs/resolved.config
-          grep -Fx 'CONFIG_RUST=y' logs/resolved.config
-          grep -Fx 'CONFIG_RUSTC_CLANG_LLVM_COMPATIBLE=y' logs/resolved.config
+          grep -Eq '^CONFIG_CC_VERSION_TEXT=.*Neutron clang' logs/resolved.config
           grep -Fx 'CONFIG_CMDLINE_EXTEND=y' logs/resolved.config
-          grep -Fx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' logs/resolved.config
-          grep -Fx 'CONFIG_ANDROID_WRAPFD=y' logs/resolved.config
+          grep -Fx 'CONFIG_LTO_CLANG_THIN=y' logs/resolved.config
+          grep -Fx 'CONFIG_KVM=y' logs/resolved.config
       - name: Compile all Google modules
         id: modules
         shell: bash
@@ -406,7 +380,7 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome != 'skipped' && steps.compiler-cache.outputs.cache-hit != 'true' }}
         with:
           path: .ccache
-          key: rust-llvm${{ env.LLVM_MAJOR }}-${{ env.ACK }}-${{ github.sha }}
+          key: neutron-06092026-${{ env.ACK }}-${{ github.sha }}
       - name: Require overlay checks
         if: always() && steps.dt.outcome == 'failure'
         run: exit 1
