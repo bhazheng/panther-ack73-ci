@@ -1,0 +1,219 @@
+From 59a1118e65f9c8bc5bd4aef800f328695c180ed4 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sat, 26 Dec 2026 22:04:48 +0700
+Subject: [PATCH] sched: fair: vh_sched: handle Linux 7.4 delayed dequeue and
+ util_est snapshots
+
+Invoke android_rvh_dequeue_task_fair when entering set_delayed() and android_rvh_enqueue_task_fair on ENQUEUE_DELAYED wakeup so sleeping EEVDF delayed tasks do not inflate vendor_cfs_util.util_est or block ADPF migration, and so uclamp filters re-apply on delayed wakeups. Snapshot util_est_enqueued per task to prevent UPDATE_UTIL_EST drift on sleep, and reset util_est on !h_nr_runnable.
+---
+ .../gs/drivers/soc/google/vh/include/sched.h  |  4 ++
+ .../drivers/soc/google/vh/kernel/sched/fair.c | 39 ++++++++++++++-----
+ .../drivers/soc/google/vh/kernel/sched/init.c |  5 +++
+ .../soc/google/vh/kernel/sched/sched_priv.h   |  5 ++-
+ kernel/sched/fair.c                           |  2 +
+ 5 files changed, 44 insertions(+), 11 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h b/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
+index 3a46b6905e42..2898f9e2e8a6 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
+@@ -124,6 +124,10 @@ struct vendor_task_struct {
+ 
+ 	// ADPF scheduler hint value.
+ 	int adpf_adj;
++#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
++	/* Snapshot of util_est added to vendor_cfs_util on enqueue */
++	u32 util_est_enqueued;
++#endif
+ 	// Definition of real_cap: the current cpu_cap that a task was actually running on.
+ 	u64 real_cap_avg;
+ 	// The total durtion for real_cap calculation.
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+index 31b91df81294..fc39a1c73645 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+@@ -540,7 +540,8 @@ void init_vendor_group_data(void)
+ 
+ 			vendor_cfs_util[group][j].avg.util_avg += READ_ONCE(p->se.avg.util_avg);
+ 			vendor_cfs_util[group][j].avg.util_sum += READ_ONCE(p->se.avg.util_sum);
+-			vendor_cfs_util[group][j].util_est += _task_util_est(p);
++			if (!p->se.sched_delayed)
++				vendor_cfs_util[group][j].util_est += _task_util_est(p);
+ 		}
+ 		rq_unlock_irqrestore(rq, &rf);
+ 	}
+@@ -559,11 +560,13 @@ void init_pixel_em(void)
+ /* This function is called when tasks migrate among vendor groups */
+ void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned int new)
+ {
++	struct vendor_task_struct *vp = get_vendor_task_struct(p);
+ 	int cpu = task_cpu(p);
+ 	unsigned long irqflags;
+ 	unsigned long util_avg, util_sum;
+ 	unsigned long util_est = 0;
+ 	int old_mapping, new_mapping;
++	bool runnable_on_rq;
+ 
+ 	old_mapping = get_utilization_group(p, old);
+ 	new_mapping = get_utilization_group(p, new);
+@@ -571,6 +574,8 @@ void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned
+ 	if (old_mapping == new_mapping)
+ 		return;
+ 
++	runnable_on_rq = READ_ONCE(p->on_rq) && !READ_ONCE(p->se.sched_delayed);
++
+ 	//remove util from old group
+ 	raw_spin_lock_irqsave(&vendor_cfs_util[old_mapping][cpu].lock, irqflags);
+ 	if (old_mapping == UG_BG) {
+@@ -583,9 +588,12 @@ void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned
+ 		util_sum = p->se.avg.util_sum;
+ 	}
+ 	if (likely(sched_feat(UTIL_EST))) {
+-		util_est = min(vendor_cfs_util[old_mapping][cpu].util_est, _task_util_est(p));
+-		if (p->on_rq)
++		if (runnable_on_rq) {
++			util_est = min_t(unsigned long,
++					 vendor_cfs_util[old_mapping][cpu].util_est,
++					 READ_ONCE(vp->util_est_enqueued));
+ 			vendor_cfs_util[old_mapping][cpu].util_est -= util_est;
++		}
+ 	}
+ 	raw_spin_unlock_irqrestore(&vendor_cfs_util[old_mapping][cpu].lock, irqflags);
+ 
+@@ -596,8 +604,10 @@ void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned
+ 		vendor_cfs_util[new_mapping][cpu].avg.util_sum += util_sum;
+ 	}
+ 	if (likely(sched_feat(UTIL_EST))) {
+-		if (p->on_rq)
++		if (runnable_on_rq) {
+ 			vendor_cfs_util[new_mapping][cpu].util_est += util_est;
++			WRITE_ONCE(vp->util_est_enqueued, util_est);
++		}
+ 	}
+ 	raw_spin_unlock_irqrestore(&vendor_cfs_util[new_mapping][cpu].lock, irqflags);
+ }
+@@ -880,8 +890,9 @@ static inline unsigned long get_group_util(int cpu, struct task_struct *p, unsig
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		unsigned long util_est = vendor_cfs_util[group][cpu].util_est;
+ 
+-		if (subtract && unlikely(task_on_rq_queued(p) || current == p))
+-		lsub_positive(&util_est, _task_util_est(p));
++		if (subtract &&
++		    unlikely((task_on_rq_queued(p) && !p->se.sched_delayed) || current == p))
++			lsub_positive(&util_est, _task_util_est(p));
+ 
+ 		util = max(util, util_est);
+ 	}
+@@ -919,7 +930,7 @@ static unsigned long cpu_util_without(int cpu, struct task_struct *p, unsigned l
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		unsigned long estimated;
+ 
+-		if (unlikely(task_on_rq_queued(p) || current == p)) {
++		if (unlikely((task_on_rq_queued(p) && !p->se.sched_delayed) || current == p)) {
+ 			estimated = cpu_vendor_group_util_est(cpu, false, p);
+ 		} else {
+ 			estimated = cpu_vendor_group_util_est(cpu, false, NULL);
+@@ -2953,9 +2964,11 @@ void rvh_enqueue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ #if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		int group = get_utilization_group(p, get_vendor_group(p));
++		u32 util_est = _task_util_est(p);
+ 
+ 		raw_spin_lock_irqsave(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+-		vendor_cfs_util[group][rq->cpu].util_est += _task_util_est(p);
++		vendor_cfs_util[group][rq->cpu].util_est += util_est;
++		WRITE_ONCE(vp->util_est_enqueued, util_est);
+ 		raw_spin_unlock_irqrestore(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+ 	}
+ #endif
+@@ -2981,6 +2994,10 @@ void rvh_dequeue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	/* Delayed tasks were already accounted when entering set_delayed(). */
++	if (flags & DEQUEUE_DELAYED)
++		return;
++
+ 	if (!task_on_rq_migrating(p)) {
+ 		vp->prev_sum_exec_runtime = p->se.sum_exec_runtime;
+ 		vp->prev_util_dequeued = vp->util_dequeued;
+@@ -2994,13 +3011,15 @@ void rvh_dequeue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ #if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		int group = get_utilization_group(p, get_vendor_group(p));
++		u32 util_est = READ_ONCE(vp->util_est_enqueued);
+ 
+ 		raw_spin_lock_irqsave(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+-		if (!rq->cfs.h_nr_queued)
++		if (!rq->cfs.h_nr_runnable)
+ 			vendor_cfs_util[group][rq->cpu].util_est = 0;
+ 		else
+ 			lsub_positive(&vendor_cfs_util[group][rq->cpu].util_est,
+-				      _task_util_est(p));
++				      util_est);
++		WRITE_ONCE(vp->util_est_enqueued, 0);
+ 		raw_spin_unlock_irqrestore(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+ 	}
+ #endif
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
+index 63c54a292c4a..39eba49d6037 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
+@@ -128,6 +128,11 @@ static int init_vendor_task_data(void *data)
+ 		v_tsk->orig_prio = t->static_prio;
+ 		v_tsk->orig_policy = t->policy;
+ 		v_tsk->prev_sum_exec_runtime = t->se.prev_sum_exec_runtime;
++#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
++		if (task_on_rq_queued(t) && !t->se.sched_delayed &&
++		    !rt_task(t) && !dl_task(t))
++			v_tsk->util_est_enqueued = _task_util_est(t);
++#endif
+ 		put_task_struct(t);
+ 	}
+ 	rcu_read_unlock();
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
+index 353a7b19a743..c44662dedd51 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
+@@ -918,6 +918,9 @@ static inline void init_vendor_task_struct(struct vendor_task_struct *v_tsk)
+ 	v_tsk->prev_sched_qos_user_defined_flag = 0;
+ 	init_vendor_inheritance_struct(&v_tsk->vi);
+ 	v_tsk->adpf_adj = 0;
++#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
++	v_tsk->util_est_enqueued = 0;
++#endif
+ 	v_tsk->real_cap_avg = 0;
+ 	v_tsk->real_cap_update_ns = 0;
+ 	v_tsk->real_cap_total_ns = 0;
+@@ -1237,7 +1240,7 @@ static inline void update_adpf_counter(struct task_struct *p, bool old_adpf)
+ {
+ 	lockdep_assert_rq_held(task_rq(p));
+ 
+-	if (task_on_rq_queued(p)) {
++	if (task_on_rq_queued(p) && !p->se.sched_delayed) {
+ 		if (old_adpf && !get_adpf(p, true))
+ 			dec_adpf_counter(p, task_rq(p));
+ 		else if (!old_adpf && get_adpf(p, true))
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index faf1f0dac421..33ec203275d4 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -8261,6 +8261,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	if (flags & ENQUEUE_DELAYED) {
+ 		requeue_delayed_task(cfs_rq, se);
++		trace_android_rvh_enqueue_task_fair(rq, p, flags);
+ 		return;
+ 	}
+ 
+@@ -8402,6 +8403,7 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ 		    !entity_eligible(cfs_rq, se)) {
+ 			update_load_avg(cfs_rq_of(se), se, UPDATE_UTIL_EST);
+ 			set_delayed(se);
++			trace_android_rvh_dequeue_task_fair(rq, p, flags);
+ 			return false;
+ 		}
+ 	}
+-- 
+2.56.1.windows.2
+

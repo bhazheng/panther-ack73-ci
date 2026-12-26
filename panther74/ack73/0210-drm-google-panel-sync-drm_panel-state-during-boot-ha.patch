@@ -1,0 +1,81 @@
+From d0bd7acecdc72c35f53e41d2af8104925cc7cf36 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sat, 26 Dec 2026 22:03:39 +0700
+Subject: [PATCH] drm: google: panel: sync drm_panel state during boot handoff
+
+Linux 7.4 guards drm_panel_disable() and drm_panel_unprepare() with panel->enabled and panel->prepared checks. exynos_panel_handoff() and gs_panel_handoff() enable the panel regulators at boot without marking the drm_panel as prepared and enabled, causing the first screen-off to skip disable and unprepare and leaving panel regulators enabled permanently.
+---
+ google-modules/display/common/gs_panel/drm_bridge_funcs.c | 4 ++++
+ google-modules/display/common/gs_panel/gs_panel.c         | 3 +++
+ google-modules/display/samsung/panel/panel-samsung-drv.c  | 7 +++++++
+ 3 files changed, 14 insertions(+)
+
+diff --git a/google-modules/display/common/gs_panel/drm_bridge_funcs.c b/google-modules/display/common/gs_panel/drm_bridge_funcs.c
+index 16892d198b73..e62e924a6491 100644
+--- a/google-modules/display/common/gs_panel/drm_bridge_funcs.c
++++ b/google-modules/display/common/gs_panel/drm_bridge_funcs.c
+@@ -194,12 +194,16 @@ static void gs_panel_bridge_enable(struct drm_bridge *bridge,
+ 	mutex_lock(&ctx->mode_lock); /*TODO(b/267170999): MODE*/
+ 	if (ctx->panel_state == GPANEL_STATE_HANDOFF) {
+ 		is_active = !gs_panel_first_enable_helper(ctx);
++		if (!is_active)
++			ctx->base.enabled = false;
+ 	} else if (ctx->panel_state == GPANEL_STATE_HANDOFF_MODESET) {
+ 		if (!gs_panel_first_enable_helper(ctx)) {
+ 			ctx->panel_state = GPANEL_STATE_MODESET;
+ 			mutex_unlock(&ctx->mode_lock); /*TODO(b/267170999): MODE*/
+ 			drm_panel_disable(&ctx->base);
+ 			mutex_lock(&ctx->mode_lock); /*TODO(b/267170999): MODE*/
++		} else {
++			ctx->base.enabled = false;
+ 		}
+ 		is_active = false;
+ 	} else {
+diff --git a/google-modules/display/common/gs_panel/gs_panel.c b/google-modules/display/common/gs_panel/gs_panel.c
+index 25fe2129c42b..a21b5b5c8d78 100644
+--- a/google-modules/display/common/gs_panel/gs_panel.c
++++ b/google-modules/display/common/gs_panel/gs_panel.c
+@@ -1683,6 +1683,9 @@ static void gs_panel_handoff(struct gs_panel *ctx)
+ 		ctx->panel_state = GPANEL_STATE_HANDOFF;
+ 		gs_panel_set_power_helper(ctx, true);
+ 		gs_panel_post_power_on(ctx);
++		/* Match drm_panel state so first screen-off runs disable and unprepare */
++		ctx->base.prepared = true;
++		ctx->base.enabled = true;
+ 	} else {
+ 		ctx->panel_state = GPANEL_STATE_UNINITIALIZED;
+ 		if (!IS_ERR_OR_NULL(ctx->gpio.reset_gpio))
+diff --git a/google-modules/display/samsung/panel/panel-samsung-drv.c b/google-modules/display/samsung/panel/panel-samsung-drv.c
+index 60077dcae3a6..d77ea6c8308c 100644
+--- a/google-modules/display/samsung/panel/panel-samsung-drv.c
++++ b/google-modules/display/samsung/panel/panel-samsung-drv.c
+@@ -838,6 +838,9 @@ static void exynos_panel_handoff(struct exynos_panel *ctx)
+ 		exynos_panel_set_power(ctx, true);
+ 		/* We don't do panel reset while booting, so call post power here */
+ 		exynos_panel_post_power_on(ctx);
++		/* Match drm_panel state so first screen-off runs disable and unprepare */
++		ctx->panel.prepared = true;
++		ctx->panel.enabled = true;
+ 	} else {
+ 		ctx->panel_state = PANEL_STATE_UNINITIALIZED;
+ 		gpiod_direction_output(ctx->reset_gpio, 0);
+@@ -4213,12 +4216,16 @@ static void exynos_panel_bridge_enable(struct drm_bridge *bridge,
+ 	mutex_lock(&ctx->mode_lock);
+ 	if (ctx->panel_state == PANEL_STATE_HANDOFF) {
+ 		is_active = !exynos_panel_init(ctx);
++		if (!is_active)
++			ctx->panel.enabled = false;
+ 	} else if (ctx->panel_state == PANEL_STATE_HANDOFF_MODESET) {
+ 		if (!exynos_panel_init(ctx)) {
+ 			ctx->panel_state = PANEL_STATE_MODESET;
+ 			mutex_unlock(&ctx->mode_lock);
+ 			drm_panel_disable(&ctx->panel);
+ 			mutex_lock(&ctx->mode_lock);
++		} else {
++			ctx->panel.enabled = false;
+ 		}
+ 		is_active = false;
+ 	} else {
+-- 
+2.56.1.windows.2
+

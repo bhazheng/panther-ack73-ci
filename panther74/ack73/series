@@ -230,3 +230,7 @@
 0207-pmdomain-core-queue-genpd-power-off-after-RPM_SUSPEN.patch
 0208-sched-vh_sched-keep-EAS-enabled-with-sched_pixel-on-.patch
 0209-soc-google-eh-keep-Emerald-Hill-powered-off-until-a-.patch
+0210-drm-google-panel-sync-drm_panel-state-during-boot-ha.patch
+0211-sched-fair-vh_sched-handle-Linux-7.4-delayed-dequeue.patch
+0212-power-supply-google-queue-periodic-BMS-works-on-syst.patch
+0213-arm64-dts-google-gs201-gpu-lower-firmware-idle-hyste.patch
