@@ -1,6 +1,7 @@
 #include <linux/version.h>
 #include <linux/cred.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/seq_file.h>
@@ -35,6 +36,43 @@ extern void setup_selinux(const char *domain, struct cred *cred);
 extern struct cred *ksu_cred;
 extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);
 extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);
+
+/*
+ * Linux 7.3+ isolates kthreads on an empty nullfs root (init_fs).
+ * Use userspace_init_fs via scoped_with_init_fs() when resolving paths
+ * from a kthread or workqueue context.
+ */
+static __always_inline struct file *susfs_filp_open_init_fs(const char *path,
+							     int flags,
+							     umode_t mode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	if ((current->flags & PF_KTHREAD) && userspace_init_fs) {
+		struct file *fp = ERR_PTR(-ENOENT);
+
+		scoped_with_init_fs()
+			fp = filp_open(path, flags, mode);
+		return fp;
+	}
+#endif
+	return filp_open(path, flags, mode);
+}
+
+static __always_inline int susfs_kern_path_init_fs(const char *name,
+						   unsigned int flags,
+						   struct path *path)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+	if ((current->flags & PF_KTHREAD) && userspace_init_fs) {
+		int ret = -ENOENT;
+
+		scoped_with_init_fs()
+			ret = kern_path(name, flags, path);
+		return ret;
+	}
+#endif
+	return kern_path(name, flags, path);
+}
 
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
@@ -223,6 +261,150 @@ static void susfs_restore_creds(struct cred *orig_cred) {
 	commit_creds(orig_cred);
 }
 
+#if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER)
+/*
+ * Reads /data/system/packages.list once into a NUL-terminated vmalloc buffer.
+ * Retries briefly if PackageManagerService is atomically replacing the file.
+ * Caller must free *out_buf with vfree() on success.
+ */
+static int susfs_read_packages_list(char **out_buf) {
+	struct file *fp = NULL;
+	char *buf = NULL;
+	loff_t pos;
+	loff_t size;
+	ssize_t nread;
+	int attempt;
+	int ret = -ENOENT;
+
+	if (!out_buf)
+		return -EINVAL;
+	*out_buf = NULL;
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		fp = susfs_filp_open_init_fs("/data/system/packages.list",
+					     O_RDONLY | O_NOATIME, 0);
+		if (IS_ERR(fp)) {
+			ret = PTR_ERR(fp);
+			fp = NULL;
+			if (ret == -ENOENT && attempt < 4) {
+				msleep(20);
+				continue;
+			}
+			SUSFS_LOGE("failed to open /data/system/packages.list: %d\n", ret);
+			return ret;
+		}
+
+		size = i_size_read(file_inode(fp));
+		if (size == 0 && attempt < 4) {
+			filp_close(fp, NULL);
+			fp = NULL;
+			msleep(20);
+			continue;
+		}
+		if (size <= 0 || size > (4 * 1024 * 1024)) {
+			filp_close(fp, NULL);
+			SUSFS_LOGE("invalid /data/system/packages.list size: %lld\n", size);
+			return -EFBIG;
+		}
+
+		buf = vmalloc((size_t)size + 1);
+		if (!buf) {
+			filp_close(fp, NULL);
+			return -ENOMEM;
+		}
+
+		pos = 0;
+		nread = kernel_read(fp, buf, (size_t)size, &pos);
+		filp_close(fp, NULL);
+		fp = NULL;
+
+		if (nread != size) {
+			vfree(buf);
+			buf = NULL;
+			ret = nread < 0 ? (int)nread : -EIO;
+			if (attempt < 4) {
+				msleep(20);
+				continue;
+			}
+			SUSFS_LOGE("failed to read /data/system/packages.list: %d\n", ret);
+			return ret;
+		}
+
+		buf[nread] = '\0';
+		*out_buf = buf;
+		return 0;
+	}
+
+	return ret;
+}
+
+/*
+ * Looks up app_name in a pre-read /data/system/packages.list buffer without
+ * mutating the buffer. Returns 0 on match, -ENOENT if absent, or -EINVAL.
+ */
+static int susfs_lookup_uid_in_packages_buf(const char *buf,
+					    const char *app_name,
+					    uid_t *uid) {
+	const char *line = buf;
+	size_t app_len;
+
+	if (!buf || !app_name || !*app_name || !uid)
+		return -EINVAL;
+
+	app_len = strlen(app_name);
+
+	while (line && *line) {
+		const char *nl = strchr(line, '\n');
+		const char *next = nl ? nl + 1 : NULL;
+		const char *p = line;
+		const char *pkg_start, *uid_start;
+		size_t pkg_len, uid_len;
+		char uid_tmp[32];
+		unsigned long val;
+
+		if (*p == '\0' || *p == '\r' || *p == '\n') {
+			line = next;
+			continue;
+		}
+
+		/* packages.list format: <package> <uid> <gid> ... */
+		while (*p == ' ' || *p == '\t')
+			p++;
+		pkg_start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+			p++;
+		pkg_len = p - pkg_start;
+
+		if (pkg_len == app_len && !memcmp(pkg_start, app_name, app_len)) {
+			while (*p == ' ' || *p == '\t')
+				p++;
+			uid_start = p;
+			while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+				p++;
+			uid_len = p - uid_start;
+			if (uid_len == 0 || uid_len >= sizeof(uid_tmp))
+				return -EINVAL;
+
+			memcpy(uid_tmp, uid_start, uid_len);
+			uid_tmp[uid_len] = '\0';
+			if (kstrtoul(uid_tmp, 10, &val))
+				return -EINVAL;
+
+			*uid = (uid_t)(val % 100000);
+			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
+			    *uid > SUSFS_UID_FILTER_MAX_UID)
+				return -EINVAL;
+
+			return 0;
+		}
+
+		line = next;
+	}
+
+	return -ENOENT;
+}
+#endif // #if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER)
+
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
@@ -328,7 +510,7 @@ static void susfs_run_sus_path_loop(void) {
 	int srcu_idx = srcu_read_lock(&susfs_srcu_sus_path_loop);
 
 	list_for_each_entry_rcu(cursor, &LH_SUS_PATH_LOOP, list) {
-		if (!kern_path(cursor->target_pathname, 0, &path))
+		if (!susfs_kern_path_init_fs(cursor->target_pathname, 0, &path))
 		{
 			inode = d_backing_inode(path.dentry);
 			if (!inode || !inode->i_mapping) {
@@ -465,120 +647,28 @@ static bool susfs_is_valid_sus_path_app_name(const char *app_name) {
 }
 
 /*
- * Resolves the uid of the given app package name from /data/system/packages.list.
- * Returns 0 on success, a negative errno on failure.
- */
-static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
-	struct file *fp;
-	char *buf = NULL;
-	char *line, *tmp, *p;
-	char *pkg_name, *uid_str;
-	loff_t pos = 0;
-	size_t size;
-	unsigned long val;
-	int ret = -ENOENT;
-
-	if (!app_name || !*app_name || !uid)
-		return -EINVAL;
-
-	if (!susfs_is_valid_sus_path_app_name(app_name))
-		return -EINVAL;
-
-	fp = filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0);
-	if (IS_ERR(fp)) {
-		ret = PTR_ERR(fp);
-		SUSFS_LOGE("failed to open /data/system/packages.list: %d\n", ret);
-		return ret;
-	}
-
-	size = i_size_read(file_inode(fp));
-	if (size <= 0 || size > (4 * 1024 * 1024)) {
-		filp_close(fp, NULL);
-		return -EFBIG;
-	}
-
-	buf = vmalloc(size + 1);
-	if (!buf) {
-		filp_close(fp, NULL);
-		return -ENOMEM;
-	}
-	buf[size] = '\0';
-
-	ret = kernel_read(fp, buf, size, &pos);
-	filp_close(fp, NULL);
-	if (ret != (int)size) {
-		vfree(buf);
-		return -EIO;
-	}
-
-	line = buf;
-	while (line && *line) {
-		p = strchr(line, '\n');
-		if (p) {
-			*p = '\0';
-			tmp = p + 1;
-		} else {
-			tmp = NULL;
-		}
-
-		/* skip empty lines */
-		if (*line == '\0' || *line == '\r') {
-			line = tmp;
-			continue;
-		}
-
-		/* packages.list format: <package> <uid> <gid> ... */
-		pkg_name = strsep(&line, " \t");
-		if (!pkg_name || *pkg_name == '\0') {
-			line = tmp;
-			continue;
-		}
-
-		uid_str = strsep(&line, " \t");
-		if (!uid_str || *uid_str == '\0') {
-			line = tmp;
-			continue;
-		}
-
-		if (!strcmp(pkg_name, app_name)) {
-			if (kstrtoul(uid_str, 10, &val)) {
-				vfree(buf);
-				return -EINVAL;
-			}
-
-			*uid = (uid_t)val % 100000;
-
-			vfree(buf);
-
-			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
-				*uid > SUSFS_UID_FILTER_MAX_UID)
-				return -EINVAL;
-
-			return 0;
-		}
-
-		line = tmp;
-	}
-
-	vfree(buf);
-	return -ENOENT;
-}
-
-/*
  * Parses the comma separated list of the app package names, resolves the uid
- * of every app and maps the uids into the given bitmap.
+ * of every app from a single snapshot of /data/system/packages.list, and maps
+ * the uids into the given bitmap.
  *
  * The spaces before and after the commas are ignored.
  * The given string is modified while it is being parsed.
- * If 'skip_failed' is true, the apps whose data path cannot be found are
- * skipped (they are uninstalled already), otherwise an error is returned.
+ * If reading /data/system/packages.list fails, an error is always returned so
+ * callers preserve the existing bitmap instead of replacing it with zeros.
+ * If 'skip_failed' is true, apps absent from packages.list are skipped
+ * (uninstalled already), otherwise an error is returned.
  * Returns 0 on success, a negative errno on failure.
  */
 static int susfs_parse_sus_path_app_names(char *app_str, unsigned long *bits, bool skip_failed) {
+	char *pkg_buf = NULL;
 	char *token = NULL;
 	char *saveptr = app_str;
 	uid_t uid = 0;
 	int ret;
+
+	ret = susfs_read_packages_list(&pkg_buf);
+	if (ret)
+		return ret;
 
 	while ((token = strsep(&saveptr, ",")) != NULL) {
 		token = strim(token);
@@ -589,13 +679,15 @@ static int susfs_parse_sus_path_app_names(char *app_str, unsigned long *bits, bo
 
 		if (!susfs_is_valid_sus_path_app_name(token)) {
 			SUSFS_LOGE("invalid app name '%s'\n", token);
+			vfree(pkg_buf);
 			return -EINVAL;
 		}
 
-		ret = susfs_resolve_sus_path_app_uid(token, &uid);
+		ret = susfs_lookup_uid_in_packages_buf(pkg_buf, token, &uid);
 		if (ret) {
 			if (skip_failed)
 				continue;
+			vfree(pkg_buf);
 			return ret;
 		}
 
@@ -603,8 +695,10 @@ static int susfs_parse_sus_path_app_names(char *app_str, unsigned long *bits, bo
 			SUSFS_LOGE("the uid %u of the app '%s' is out of the allowed range [%d, %d]\n",
 						uid, token, SUSFS_UID_FILTER_MIN_UID,
 						SUSFS_UID_FILTER_MAX_UID);
-			if (!skip_failed)
+			if (!skip_failed) {
+				vfree(pkg_buf);
 				return -EINVAL;
+			}
 			continue;
 		}
 
@@ -612,6 +706,7 @@ static int susfs_parse_sus_path_app_names(char *app_str, unsigned long *bits, bo
 		SUSFS_LOGI("app_name '%s', uid '%u' is now added to sus_path_uid_filter_bitmap\n", token, uid);
 	}
 
+	vfree(pkg_buf);
 	return 0;
 }
 
@@ -1872,120 +1967,28 @@ static bool susfs_is_valid_app_name(const char *app_name) {
 }
 
 /*
- * Resolves the uid of the given app package name from /data/system/packages.list.
- * Returns 0 on success, a negative errno on failure.
- */
-static int susfs_resolve_priority_app_uid(const char *app_name, uid_t *uid) {
-	struct file *fp;
-	char *buf = NULL;
-	char *line, *tmp, *p;
-	char *pkg_name, *uid_str;
-	loff_t pos = 0;
-	size_t size;
-	unsigned long val;
-	int ret = -ENOENT;
-
-	if (!app_name || !*app_name || !uid)
-		return -EINVAL;
-
-	if (!susfs_is_valid_app_name(app_name))
-		return -EINVAL;
-
-	fp = filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0);
-	if (IS_ERR(fp)) {
-		ret = PTR_ERR(fp);
-		SUSFS_LOGE("failed to open /data/system/packages.list: %d\n", ret);
-		return ret;
-	}
-
-	size = i_size_read(file_inode(fp));
-	if (size <= 0 || size > (4 * 1024 * 1024)) {
-		filp_close(fp, NULL);
-		return -EFBIG;
-	}
-
-	buf = vmalloc(size + 1);
-	if (!buf) {
-		filp_close(fp, NULL);
-		return -ENOMEM;
-	}
-	buf[size] = '\0';
-
-	ret = kernel_read(fp, buf, size, &pos);
-	filp_close(fp, NULL);
-	if (ret != (int)size) {
-		vfree(buf);
-		return -EIO;
-	}
-
-	line = buf;
-	while (line && *line) {
-		p = strchr(line, '\n');
-		if (p) {
-			*p = '\0';
-			tmp = p + 1;
-		} else {
-			tmp = NULL;
-		}
-
-		/* skip empty lines */
-		if (*line == '\0' || *line == '\r') {
-			line = tmp;
-			continue;
-		}
-
-		/* packages.list format: <package> <uid> <gid> ... */
-		pkg_name = strsep(&line, " \t");
-		if (!pkg_name || *pkg_name == '\0') {
-			line = tmp;
-			continue;
-		}
-
-		uid_str = strsep(&line, " \t");
-		if (!uid_str || *uid_str == '\0') {
-			line = tmp;
-			continue;
-		}
-
-		if (!strcmp(pkg_name, app_name)) {
-			if (kstrtoul(uid_str, 10, &val)) {
-				vfree(buf);
-				return -EINVAL;
-			}
-
-			*uid = (uid_t)val % 100000;
-
-			vfree(buf);
-
-			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
-			    *uid > SUSFS_UID_FILTER_MAX_UID)
-				return -EINVAL;
-
-			return 0;
-		}
-
-		line = tmp;
-	}
-
-	vfree(buf);
-	return -ENOENT;
-}
-
-/*
  * Parses the comma separated list of the app package names, resolves the uid
- * of every app and maps the uids into the given bitmap.
+ * of every app from a single snapshot of /data/system/packages.list, and maps
+ * the uids into the given bitmap.
  *
  * The spaces before and after the commas are ignored.
  * The given string is modified while it is being parsed.
- * If 'skip_failed' is true, the apps whose data path cannot be found are
- * skipped (they are uninstalled already), otherwise an error is returned.
+ * If reading /data/system/packages.list fails, an error is always returned so
+ * callers preserve the existing bitmap instead of replacing it with zeros.
+ * If 'skip_failed' is true, apps absent from packages.list are skipped
+ * (uninstalled already), otherwise an error is returned.
  * Returns 0 on success, a negative errno on failure.
  */
 static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bool skip_failed) {
+	char *pkg_buf = NULL;
 	char *token = NULL;
 	char *saveptr = app_str;
 	uid_t uid = 0;
 	int ret;
+
+	ret = susfs_read_packages_list(&pkg_buf);
+	if (ret)
+		return ret;
 
 	while ((token = strsep(&saveptr, ",")) != NULL) {
 		token = strim(token);
@@ -1996,13 +1999,15 @@ static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bo
 
 		if (!susfs_is_valid_app_name(token)) {
 			SUSFS_LOGE("invalid app name '%s'\n", token);
+			vfree(pkg_buf);
 			return -EINVAL;
 		}
 
-		ret = susfs_resolve_priority_app_uid(token, &uid);
+		ret = susfs_lookup_uid_in_packages_buf(pkg_buf, token, &uid);
 		if (ret) {
 			if (skip_failed)
 				continue;
+			vfree(pkg_buf);
 			return ret;
 		}
 
@@ -2010,8 +2015,10 @@ static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bo
 			SUSFS_LOGE("the uid %u of the app '%s' is out of the allowed range [%d, %d]\n",
 					uid, token, SUSFS_UID_FILTER_MIN_UID,
 					SUSFS_UID_FILTER_MAX_UID);
-			if (!skip_failed)
+			if (!skip_failed) {
+				vfree(pkg_buf);
 				return -EINVAL;
+			}
 			continue;
 		}
 
@@ -2019,6 +2026,7 @@ static int susfs_parse_priority_app_names(char *app_str, unsigned long *bits, bo
 		SUSFS_LOGI("app_name '%s', uid '%u' is now added to priority_uid_filter_bitmap\n", token, uid);
 	}
 
+	vfree(pkg_buf);
 	return 0;
 }
 
@@ -2463,7 +2471,7 @@ static void susfs_sdcard_cleanup_fn(struct work_struct *work)
 
 static int watch_one_dir(struct watch_dir *wd)
 {
-	int ret = kern_path(wd->path, LOOKUP_FOLLOW, &wd->kpath);
+	int ret = susfs_kern_path_init_fs(wd->path, LOOKUP_FOLLOW, &wd->kpath);
 	if (ret) {
 		SUSFS_LOGI("path not ready: %s (%d)\n", wd->path, ret);
 		return ret;
@@ -2472,6 +2480,7 @@ static int watch_one_dir(struct watch_dir *wd)
 	if (!wd->inode) {
 		SUSFS_LOGE("wd->inode is NULL\n");
 		path_put(&wd->kpath);
+		memset(&wd->kpath, 0, sizeof(wd->kpath));
 		return -ENOENT;
 	}
 	ihold(wd->inode);
@@ -2482,6 +2491,7 @@ static int watch_one_dir(struct watch_dir *wd)
 		iput(wd->inode);
 		wd->inode = NULL;
 		path_put(&wd->kpath);
+		memset(&wd->kpath, 0, sizeof(wd->kpath));
 		return ret;
 	}
 	SUSFS_LOGI("watching %s\n", wd->path);
@@ -2544,6 +2554,7 @@ static int add_mark_on_inode(struct inode *inode, u32 mask,
 static int susfs_sdcard_monitor_fn(void *data)
 {
 	struct cred *cred = prepare_creds();
+	struct path android_path;
 	int ret = 0;
 
 	if (!cred) {
@@ -2564,6 +2575,16 @@ static int susfs_sdcard_monitor_fn(void *data)
 
 	INIT_DELAYED_WORK(&sdcard_cleanup_dwork, susfs_sdcard_cleanup_fn);
 
+	if (!susfs_kern_path_init_fs(SDCARD_ANDROID_PATH, LOOKUP_FOLLOW, &android_path)) {
+		path_put(&android_path);
+		if (!test_and_set_bit(0, &sdcard_cleanup_scheduled)) {
+			SUSFS_LOGI("'%s' is already accessible, deferring cleanup for 5 seconds\n",
+				   SDCARD_ANDROID_PATH);
+			queue_delayed_work(system_dfl_wq, &sdcard_cleanup_dwork, 5 * HZ);
+		}
+		return 0;
+	}
+
 	{
 		struct fsnotify_group *grp;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
@@ -2571,14 +2592,37 @@ static int susfs_sdcard_monitor_fn(void *data)
 #else
 		grp = fsnotify_alloc_group(&fsnotify_ops);
 #endif
-		if (IS_ERR(grp))
+		if (IS_ERR(grp)) {
+			SUSFS_LOGE("failed to alloc fsnotify group: %ld\n", PTR_ERR(grp));
+			if (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))
+				static_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);
 			return PTR_ERR(grp);
+		}
 		susfs_fsnotify_group = grp;
 	}
 
 	ret = watch_one_dir(&susfs_watch_dir_data_media_0);
 
 	SUSFS_LOGI("ret: %d\n", ret);
+	if (ret) {
+		struct fsnotify_group *grp = xchg(&susfs_fsnotify_group, NULL);
+
+		if (grp)
+			fsnotify_destroy_group(grp);
+		SUSFS_LOGI("/sdcard is forcibly set decrypted\n");
+		if (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))
+			static_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);
+		return ret;
+	}
+
+	if (!susfs_kern_path_init_fs(SDCARD_ANDROID_PATH, LOOKUP_FOLLOW, &android_path)) {
+		path_put(&android_path);
+		if (!test_and_set_bit(0, &sdcard_cleanup_scheduled)) {
+			SUSFS_LOGI("'%s' detected after watch setup, deferring cleanup for 5 seconds\n",
+				   SDCARD_ANDROID_PATH);
+			queue_delayed_work(system_dfl_wq, &sdcard_cleanup_dwork, 5 * HZ);
+		}
+	}
 
 	return 0;
 }

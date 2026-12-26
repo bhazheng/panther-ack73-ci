@@ -3198,7 +3198,7 @@ index ecb4440..4f90872 100644
  			"                in out.bin > out.S\n"
  			"       kallsyms --sysmap=out.map vmlinux\n");
  	exit(1);
-@@ -125,6 +127,584 @@ static char *sym_entry_name(const struct sym_entry *s)
+@@ -125,6 +127,586 @@ static char *sym_entry_name(const struct sym_entry *s)
  
  static bool is_ignored_symbol(const char *name, char type)
  {
@@ -3693,6 +3693,7 @@ index ecb4440..4f90872 100644
 +		"susfs_is_uname_spoof_buffer_set",
 +		"susfs_is_vma_addr_sus",
 +		"susfs_ksu_sid",
++		"susfs_lookup_uid_in_packages_buf",
 +		"susfs_mark_inode_sus_kstat",
 +		"susfs_mark_sus_vma_addr_end_for_zn",
 +		"susfs_mutex_lock_open_redirect",
@@ -3714,6 +3715,7 @@ index ecb4440..4f90872 100644
 +		"susfs_priority_app_strings_running",
 +		"susfs_priority_app_strings_worker",
 +		"susfs_priv_app_sid",
++		"susfs_read_packages_list",
 +		"susfs_run_extra_works",
 +		"susfs_sdcard_cleanup_fn",
 +		"susfs_sdcard_monitor_fn",
