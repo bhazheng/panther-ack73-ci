@@ -1,0 +1,26 @@
+From a4f8d9692f4e8066cb394b2e6b780f9343c06bd3 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sun, 27 Dec 2026 05:09:42 +0700
+Subject: [PATCH] rcu: clear rcu_expedited when rcu_end_inkernel_boot completes
+
+Bootloaders such as Pixel 7 ABL pass rcupdate.rcu_expedited=1 on the kernel command line expecting userspace init to clear /sys/kernel/rcu_expedited after boot. Clear rcu_expedited once rcu_end_inkernel_boot_locked() finishes (after CONFIG_RCU_BOOT_END_DELAY=20s) so expedited grace periods accelerate boot without firing unnecessary cross-CPU IPIs at steady state.
+---
+ kernel/rcu/update.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/kernel/rcu/update.c b/kernel/rcu/update.c
+index 23abe30a379c..3cf2b008dc38 100644
+--- a/kernel/rcu/update.c
++++ b/kernel/rcu/update.c
+@@ -274,6 +274,8 @@ static void rcu_end_inkernel_boot_locked(void)
+ 	cancel_delayed_work(&rcu_boot_end_work);
+ 	rcu_unexpedite_gp();
+ 	rcu_async_relax();
++	if (READ_ONCE(rcu_expedited))
++		WRITE_ONCE(rcu_expedited, 0);
+ 	if (rcu_normal_after_boot)
+ 		WRITE_ONCE(rcu_normal, 1);
+ 	rcu_boot_ended = true;
+-- 
+2.56.1.windows.2
+
