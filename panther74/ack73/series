@@ -234,3 +234,4 @@
 0211-sched-fair-vh_sched-handle-Linux-7.4-delayed-dequeue.patch
 0212-power-supply-google-queue-periodic-BMS-works-on-syst.patch
 0213-arm64-dts-google-gs201-gpu-lower-firmware-idle-hyste.patch
+0214-sched-fair-vh_sched-skip-vendor-hooks-for-still-dela.patch

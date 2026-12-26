@@ -1,0 +1,93 @@
+From ebcaf7b0dfb10106db65896459360ac2b77882c6 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sat, 26 Dec 2026 23:48:12 +0700
+Subject: [PATCH] sched: fair: vh_sched: skip vendor hooks for still-delayed
+ save/restore cycles
+
+During DEQUEUE_SAVE and ENQUEUE_RESTORE on a sleeping sched_delayed task (such as sched_change_begin/end or prio_changed), core uclamp and util_est skip while se->sched_delayed remains 1. Skip android_rvh_enqueue_task_fair, android_rvh_dequeue_task_fair, and vh_sched enqueue/dequeue hooks when the task remains delayed so num_adpf_tasks and util_est stay balanced, and use get_adpf(p, true) in update_adpf().
+---
+ .../soc/gs/drivers/soc/google/vh/kernel/sched/core.c        | 6 ++++++
+ .../soc/gs/drivers/soc/google/vh/kernel/sched/fair.c        | 4 ++++
+ .../soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c | 2 +-
+ kernel/sched/fair.c                                         | 6 ++++--
+ 4 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+index 975a2b9da91b..a7e24ae024e1 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+@@ -243,6 +243,9 @@ void rvh_enqueue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	if (p->se.sched_delayed && !(flags & ENQUEUE_DELAYED))
++		return;
++
+ 	if (static_branch_likely(&auto_dvfs_headroom_enable)) {
+ 		if (vg[get_vendor_group(p)].disable_util_est) {
+ 			WRITE_ONCE(p->se.avg.util_est, 0);
+@@ -275,6 +278,9 @@ void rvh_dequeue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	if (p->se.sched_delayed)
++		return;
++
+ #if IS_ENABLED(CONFIG_UCLAMP_STATS)
+ 	if (rq->nr_running == 1)
+ 		update_uclamp_stats(rq->cpu, rq_clock(rq));
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+index fc39a1c73645..1f7fc8c30999 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+@@ -2926,6 +2926,10 @@ void rvh_enqueue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	/* Still-delayed tasks (e.g. ENQUEUE_RESTORE) are not runnable. */
++	if (p->se.sched_delayed)
++		return;
++
+ 	if (!task_on_rq_migrating(p)) {
+ 		u64 dequeue_time_ns = sched_clock() - vp->last_dequeue;
+ 		bool dequeued_enough = dequeue_time_ns >= NSEC_PER_MSEC;
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
+index 4d10c07d86fc..c730e5bf7bd8 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
+@@ -1030,7 +1030,7 @@ static int update_adpf(const char *buf, bool val)
+ 	vp = get_vendor_task_struct(p);
+ 	rq = task_rq_lock(p, &rf);
+ 
+-	old_adpf = !!(vp->sched_qos_user_defined_flag & BIT(SCHED_QOS_ADPF_BIT));
++	old_adpf = get_adpf(p, true);
+ 
+ 	if (val)
+ 		set_bit(SCHED_QOS_ADPF_BIT, &vp->sched_qos_user_defined_flag);
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 33ec203275d4..fc7878485ae2 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -8299,7 +8299,8 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	/* At this point se is NULL and we are at root level*/
+ 	add_nr_running(rq, 1);
+ 
+-	trace_android_rvh_enqueue_task_fair(rq, p, flags);
++	if (!se->sched_delayed)
++		trace_android_rvh_enqueue_task_fair(rq, p, flags);
+ 
+ 	/*
+ 	 * Since new tasks are assigned an initial util_avg equal to
+@@ -8441,7 +8442,8 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ 	}
+ 
+ 	/* Run after clear_delayed(se) and before __block_task() releases @p. */
+-	trace_android_rvh_dequeue_task_fair(rq, p, flags);
++	if (!se->sched_delayed && !task_delayed)
++		trace_android_rvh_dequeue_task_fair(rq, p, flags);
+ 
+ 	if (task_delayed) {
+ 		/*
+-- 
+2.56.1.windows.2
+
