@@ -229,3 +229,4 @@
 0206-fuse-allow-passthrough-backing-open-without-CAP_SYS_.patch
 0207-pmdomain-core-queue-genpd-power-off-after-RPM_SUSPEN.patch
 0208-sched-vh_sched-keep-EAS-enabled-with-sched_pixel-on-.patch
+0209-soc-google-eh-keep-Emerald-Hill-powered-off-until-a-.patch

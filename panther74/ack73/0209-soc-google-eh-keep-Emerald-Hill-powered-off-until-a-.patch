@@ -1,0 +1,610 @@
+From 559ed4fae1cbbc2b9db28f486e1f62556c49ff15 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sat, 26 Dec 2026 21:34:19 +0700
+Subject: [PATCH] soc: google: eh: keep Emerald Hill powered off until a client
+ attaches
+
+Android 18 ACK 7.4 uses mainline GKI zram instead of zcomp_eh, so no driver calls eh_create(). Previously eh_of_probe() held pm_runtime_get_sync(), enabled eh-clock, allocated the 16 MiB compression FIFO buffers, and started eh_comp_thread permanently at boot.
+
+Probe hardware capabilities once, disable interrupts and the compression FIFO, gate eh-clock, and release the runtime PM reference so pd-eh powers off immediately. Defer buffer allocation, clock enable, runtime PM activation, S2MPU resume, IRQ registration, and eh_comp_thread creation to eh_create(), and tear them down in eh_destroy(). Guard eh_suspend() and eh_resume() so system suspend does not touch registers while powered off.
+---
+ .../gs/drivers/soc/google/eh/eh_internal.h    |   6 +
+ .../soc/gs/drivers/soc/google/eh/eh_main.c    | 410 +++++++++++-------
+ 2 files changed, 252 insertions(+), 164 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h b/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h
+index 4e76e2ec7775..e2b52afafa5c 100644
+--- a/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h
++++ b/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/eh.h>
+ #include "eh_regs.h"
++#include <linux/mutex.h>
+ #include <linux/spinlock_types.h>
+ #include <linux/wait.h>
+ #include <linux/kobject.h>
+@@ -83,6 +84,11 @@ struct eh_device {
+ 	struct device *s2mpu;
+ 
+ 	int error_irq;
++	int error_irq_num;
++	int comp_irq_num;
++
++	struct mutex state_lock;
++	bool active;
+ 
+ 	/*
+ 	 * no interrupts, need to use a polling
+diff --git a/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c b/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c
+index 4cc83ffc20ec..09cc5a91b2cf 100644
+--- a/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c
++++ b/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c
+@@ -689,7 +689,11 @@ static int eh_comp_thread(void *data)
+ 		int ret;
+ 		bool slept = false;
+ 
+-		wait_event_freezable(eh_dev->comp_wq, ready_to_run(eh_dev, &slept));
++		wait_event_freezable(eh_dev->comp_wq,
++				     ready_to_run(eh_dev, &slept) ||
++				     kthread_should_stop());
++		if (kthread_should_stop())
++			break;
+ 
+ 		/*
+ 		 * The condition check above is racy so the schedule
+@@ -758,19 +762,18 @@ static int eh_sw_init(struct eh_device *eh_dev, int error_irq, int comp_irq)
+ 	eh_dev->comp_thread = kthread_run(eh_comp_thread, eh_dev, "eh_comp_thread");
+ 	if (IS_ERR(eh_dev->comp_thread)) {
+ 		ret = PTR_ERR(eh_dev->comp_thread);
++		eh_dev->comp_thread = NULL;
+ 		goto free_error_irq;
+ 	}
+ 
+-	spin_lock(&eh_dev_list_lock);
+-	list_add(&eh_dev->eh_dev_list, &eh_dev_list);
+-	spin_unlock(&eh_dev_list_lock);
+-
+ 	return 0;
+ 
+ free_error_irq:
+ 	free_irq(eh_dev->error_irq, eh_dev);
++	eh_dev->error_irq = 0;
+ free_comp_irq:
+ 	free_irq(eh_dev->comp_irq, eh_dev);
++	eh_dev->comp_irq = 0;
+ 	return ret;
+ }
+ 
+@@ -894,94 +897,19 @@ static int eh_init_decompression(struct eh_device *eh_dev)
+ 	return ret;
+ }
+ 
+-static void eh_hw_deinit(struct eh_device *eh_dev)
+-{
+-	eh_deinit_decompression(eh_dev);
+-	eh_deinit_compression(eh_dev);
+-	iounmap(eh_dev->regs);
+-	eh_dev->regs = NULL;
+-}
+-
+-static void eh_sw_deinit(struct eh_device *eh_dev)
+-{
+-	if (eh_dev->error_irq) {
+-		free_irq(eh_dev->error_irq, eh_dev);
+-		eh_dev->error_irq = 0;
+-	}
+-
+-	if (eh_dev->comp_irq) {
+-		free_irq(eh_dev->comp_irq, eh_dev);
+-		eh_dev->comp_irq = 0;
+-	}
+-
+-	if (eh_dev->comp_thread) {
+-		kthread_stop(eh_dev->comp_thread);
+-		eh_dev->comp_thread = NULL;
+-	}
+-}
+-
+-/* Initialize HW related stuff */
+-static int eh_hw_init(struct eh_device *eh_dev, unsigned short fifo_size,
+-		      phys_addr_t regs, unsigned short quirks)
++static void eh_hw_disable_regs(struct eh_device *eh_dev)
+ {
+-	int ret;
+-	unsigned long feature;
+-
+-	eh_dev->quirks = quirks;
+-
+-	eh_dev->regs = ioremap(regs, EH_REGS_SIZE);
+-	if (!eh_dev->regs)
+-		return -ENOMEM;
+-
+-	feature = readq(eh_dev->regs + EH_REG_HWFEATURES2);
+-	eh_dev->decompr_cmd_count = EH_FEATURES2_DECOMPR_CMDS(feature);
+-
+-	/*
+-	 * Since EH uses per-cpu mapping for decompression bounce buffer, it
+-	 * couldn't support if the number of CPUs is greater than the number
+-	 * of decompression command register.
+-	 */
+-	if (eh_dev->decompr_cmd_count > num_possible_cpus()) {
+-		pr_err("Too many cpus to support EH decompresion: cpus %d decopmrcmd %d\n",
+-		       num_possible_cpus(), eh_dev->decompr_cmd_count);
+-		ret = -EINVAL;
+-		goto iounmap;
+-	}
+-
+-	if (eh_init_compression(eh_dev, fifo_size)) {
+-		ret = -EINVAL;
+-		goto iounmap;
+-	}
+-
+-	if (eh_init_decompression(eh_dev)) {
+-		ret = -EINVAL;
+-		goto deinit_compr;
+-	}
+-
+-	/* reset the block */
+-	if (eh_reset(eh_dev)) {
+-		ret = -ETIMEDOUT;
+-		goto deinit_decompr;
+-	}
+-
+-	/* set up the fifo and enable */
+-	eh_compr_fifo_init(eh_dev);
+-
+-	/* enable all the interrupts */
+-	writeq(0, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
+-
+-	return 0;
++	unsigned long data;
+ 
+-deinit_decompr:
+-	eh_deinit_decompression(eh_dev);
+-deinit_compr:
+-	eh_deinit_compression(eh_dev);
+-iounmap:
+-	iounmap(eh_dev->regs);
+-	eh_dev->regs = NULL;
++	/* disable all interrupts */
++	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
++	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_CMP);
++	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_DCMP);
+ 
+-	pr_err("failed to eh_hw_init %d\n", ret);
+-	return ret;
++	/* disable compression FIFO */
++	data = readq(eh_dev->regs + EH_REG_CDESC_CTRL);
++	data &= ~(1UL << EH_CDESC_CTRL_COMPRESS_ENABLE_SHIFT);
++	writeq(data, eh_dev->regs + EH_REG_CDESC_CTRL);
+ }
+ 
+ #define EH_ATTR_RO(_name) \
+@@ -1018,8 +946,10 @@ static void eh_kobj_release(struct kobject *kobj)
+ {
+ 	struct eh_device *eh_dev = container_of(kobj, struct eh_device, kobj);
+ 
+-	eh_sw_deinit(eh_dev);
+-	eh_hw_deinit(eh_dev);
++	if (eh_dev->regs) {
++		iounmap(eh_dev->regs);
++		eh_dev->regs = NULL;
++	}
+ 	kfree(eh_dev);
+ }
+ 
+@@ -1029,38 +959,6 @@ static struct kobj_type eh_ktype = {
+ 	.default_groups = eh_groups,
+ };
+ 
+-/* EmeraldHill initialization entry */
+-static int eh_init(struct device *device, struct eh_device *eh_dev,
+-		   unsigned short fifo_size, phys_addr_t regs, int error_irq,
+-		   int comp_irq, unsigned short quirks)
+-{
+-	int ret;
+-
+-	/* verify fifo_size is a power of two and less than 32k */
+-	if (!fifo_size || __ffs(fifo_size) != __fls(fifo_size) ||
+-	    (fifo_size > EH_MAX_FIFO_SIZE)) {
+-		pr_err("invalid fifo size %u\n", fifo_size);
+-		return -EINVAL;
+-	}
+-
+-	ret = eh_hw_init(eh_dev, fifo_size, regs, quirks);
+-	if (ret)
+-		return ret;
+-
+-	ret = eh_sw_init(eh_dev, error_irq, comp_irq);
+-	if (ret) {
+-		eh_hw_deinit(eh_dev);
+-		return ret;
+-	}
+-
+-	ret = kobject_init_and_add(&eh_dev->kobj, &eh_ktype,
+-				   kernel_kobj, "%s", "eh");
+-	if (ret)
+-		kobject_put(&eh_dev->kobj);
+-
+-	return ret;
+-}
+-
+ static void eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
+ 			  void *src, unsigned int slen, struct page *dst_page)
+ {
+@@ -1199,21 +1097,154 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
+ }
+ EXPORT_SYMBOL(eh_decompress_page);
+ 
++static int eh_s2mpu_suspend(struct eh_device *eh_dev)
++{
++	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
++		? pkvm_s2mpu_suspend(eh_dev->s2mpu) : 0;
++}
++
++static int eh_s2mpu_resume(struct eh_device *eh_dev)
++{
++	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
++		? pkvm_s2mpu_resume(eh_dev->s2mpu) : 0;
++}
++
++static int eh_activate(struct eh_device *eh_dev)
++{
++	int ret;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (eh_dev->active) {
++		mutex_unlock(&eh_dev->state_lock);
++		return 0;
++	}
++
++	ret = eh_init_compression(eh_dev, eh_dev->fifo_size);
++	if (ret)
++		goto unlock;
++
++	ret = eh_init_decompression(eh_dev);
++	if (ret)
++		goto deinit_compr;
++
++	ret = pm_runtime_resume_and_get(eh_dev->dev);
++	if (ret) {
++		dev_err(eh_dev->dev, "pm_runtime_resume_and_get returned %d\n", ret);
++		goto deinit_decompr;
++	}
++
++	ret = clk_prepare_enable(eh_dev->clk);
++	if (ret)
++		goto put_pm_runtime;
++
++	ret = eh_s2mpu_resume(eh_dev);
++	if (ret) {
++		dev_err(eh_dev->dev, "could not resume s2mpu: %d\n", ret);
++		goto disable_clk;
++	}
++
++	/* reset the block */
++	if (eh_reset(eh_dev)) {
++		ret = -ETIMEDOUT;
++		goto suspend_s2mpu;
++	}
++
++	/* set up the fifo and enable */
++	eh_compr_fifo_init(eh_dev);
++
++	/* enable error interrupts */
++	writeq(0, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
++
++	ret = eh_sw_init(eh_dev, eh_dev->error_irq_num, eh_dev->comp_irq_num);
++	if (ret)
++		goto disable_regs;
++
++	eh_dev->active = true;
++	mutex_unlock(&eh_dev->state_lock);
++	return 0;
++
++disable_regs:
++	eh_hw_disable_regs(eh_dev);
++suspend_s2mpu:
++	eh_s2mpu_suspend(eh_dev);
++disable_clk:
++	clk_disable_unprepare(eh_dev->clk);
++put_pm_runtime:
++	pm_runtime_put_sync(eh_dev->dev);
++deinit_decompr:
++	eh_deinit_decompression(eh_dev);
++deinit_compr:
++	eh_deinit_compression(eh_dev);
++unlock:
++	mutex_unlock(&eh_dev->state_lock);
++	return ret;
++}
++
++static void eh_deactivate(struct eh_device *eh_dev)
++{
++	int ret;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (!eh_dev->active) {
++		mutex_unlock(&eh_dev->state_lock);
++		return;
++	}
++
++	if (eh_dev->comp_thread) {
++		kthread_stop(eh_dev->comp_thread);
++		eh_dev->comp_thread = NULL;
++	}
++
++	eh_hw_disable_regs(eh_dev);
++
++	if (eh_dev->error_irq) {
++		free_irq(eh_dev->error_irq, eh_dev);
++		eh_dev->error_irq = 0;
++	}
++
++	if (eh_dev->comp_irq) {
++		free_irq(eh_dev->comp_irq, eh_dev);
++		eh_dev->comp_irq = 0;
++	}
++
++	ret = eh_s2mpu_suspend(eh_dev);
++	if (ret)
++		dev_err(eh_dev->dev, "could not suspend s2mpu: %d\n", ret);
++
++	clk_disable_unprepare(eh_dev->clk);
++	pm_runtime_put_sync(eh_dev->dev);
++
++	eh_deinit_decompression(eh_dev);
++	eh_deinit_compression(eh_dev);
++
++	eh_dev->active = false;
++	mutex_unlock(&eh_dev->state_lock);
++}
++
+ struct eh_device *eh_create(eh_cb_fn comp)
+ {
+ 	struct eh_device *ret = ERR_PTR(-ENODEV);
++	int err;
+ 
+ 	spin_lock(&eh_dev_list_lock);
+ 	if (!list_empty(&eh_dev_list)) {
+ 		ret = list_first_entry(&eh_dev_list, struct eh_device,
+ 				       eh_dev_list);
+-		list_del(&ret->eh_dev_list);
++		list_del_init(&ret->eh_dev_list);
+ 	}
+ 	spin_unlock(&eh_dev_list_lock);
+ 	if (IS_ERR(ret))
+ 		return ret;
+ 
+ 	ret->comp_callback = comp;
++	err = eh_activate(ret);
++	if (err) {
++		ret->comp_callback = NULL;
++		spin_lock(&eh_dev_list_lock);
++		list_add(&ret->eh_dev_list, &eh_dev_list);
++		spin_unlock(&eh_dev_list_lock);
++		return ERR_PTR(err);
++	}
+ 
+ 	return ret;
+ }
+@@ -1221,6 +1252,7 @@ EXPORT_SYMBOL(eh_create);
+ 
+ void eh_destroy(struct eh_device *eh_dev)
+ {
++	eh_deactivate(eh_dev);
+ 	eh_dev->comp_callback = NULL;
+ 	spin_lock(&eh_dev_list_lock);
+ 	list_add(&eh_dev->eh_dev_list, &eh_dev_list);
+@@ -1228,18 +1260,6 @@ void eh_destroy(struct eh_device *eh_dev)
+ }
+ EXPORT_SYMBOL(eh_destroy);
+ 
+-static int eh_s2mpu_suspend(struct eh_device *eh_dev)
+-{
+-	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
+-		? pkvm_s2mpu_suspend(eh_dev->s2mpu) : 0;
+-}
+-
+-static int eh_s2mpu_resume(struct eh_device *eh_dev)
+-{
+-	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
+-		? pkvm_s2mpu_resume(eh_dev->s2mpu) : 0;
+-}
+-
+ #ifdef CONFIG_OF
+ static int eh_of_probe(struct platform_device *pdev)
+ {
+@@ -1247,9 +1267,21 @@ static int eh_of_probe(struct platform_device *pdev)
+ 	struct resource *mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	int irqs[2], nr_irqs = 0, ret = 0;
+ 	unsigned short quirks = 0;
++	unsigned long feature;
+ 	struct clk *clk;
+ 	struct device *s2mpu = NULL;
+ 
++	if (!mem)
++		return -EINVAL;
++
++	/* verify fifo_size is a power of two and less than 32k */
++	if (!eh_default_fifo_size ||
++	    __ffs(eh_default_fifo_size) != __fls(eh_default_fifo_size) ||
++	    (eh_default_fifo_size > EH_MAX_FIFO_SIZE)) {
++		pr_err("invalid fifo size %u\n", eh_default_fifo_size);
++		return -EINVAL;
++	}
++
+ 	if (IS_ENABLED(CONFIG_PKVM_S2MPU)) {
+ 		s2mpu = pkvm_s2mpu_of_parse(&pdev->dev);
+ 		if (IS_ERR(s2mpu)) {
+@@ -1265,9 +1297,9 @@ static int eh_of_probe(struct platform_device *pdev)
+ 	pr_info("starting probing\n");
+ 
+ 	pm_runtime_enable(&pdev->dev);
+-	ret = pm_runtime_get_sync(&pdev->dev);
++	ret = pm_runtime_resume_and_get(&pdev->dev);
+ 	if (ret) {
+-		dev_err(&pdev->dev, "pm_runtime_get_sync returned %d\n", ret);
++		dev_err(&pdev->dev, "pm_runtime_resume_and_get returned %d\n", ret);
+ 		goto disable_pm_runtime;
+ 	}
+ 
+@@ -1301,22 +1333,63 @@ static int eh_of_probe(struct platform_device *pdev)
+ 		goto put_disable_clk;
+ 	}
+ 
+-	ret = eh_init(&pdev->dev, eh_dev, eh_default_fifo_size, mem->start,
+-		      irqs[0], irqs[1], quirks);
+-	if (ret)
++	mutex_init(&eh_dev->state_lock);
++	INIT_LIST_HEAD(&eh_dev->eh_dev_list);
++	eh_dev->dev = &pdev->dev;
++	eh_dev->clk = clk;
++	eh_dev->s2mpu = s2mpu;
++	eh_dev->quirks = quirks;
++	eh_dev->fifo_size = eh_default_fifo_size;
++	eh_dev->error_irq_num = irqs[0];
++	eh_dev->comp_irq_num = irqs[1];
++
++	eh_dev->regs = ioremap(mem->start, EH_REGS_SIZE);
++	if (!eh_dev->regs) {
++		ret = -ENOMEM;
+ 		goto free_ehdev;
++	}
+ 
+-	eh_dev->s2mpu = s2mpu;
+-	ret = eh_s2mpu_resume(eh_dev);
+-	if (ret)
+-		dev_err(&pdev->dev, "could not resume s2mpu: %d", ret);
++	feature = readq(eh_dev->regs + EH_REG_HWFEATURES2);
++	eh_dev->decompr_cmd_count = EH_FEATURES2_DECOMPR_CMDS(feature);
++
++	/*
++	 * Since EH uses per-cpu mapping for decompression bounce buffer, it
++	 * couldn't support if the number of CPUs is greater than the number
++	 * of decompression command register.
++	 */
++	if (eh_dev->decompr_cmd_count > num_possible_cpus()) {
++		pr_err("Too many cpus to support EH decompresion: cpus %d decopmrcmd %d\n",
++		       num_possible_cpus(), eh_dev->decompr_cmd_count);
++		ret = -EINVAL;
++		goto iounmap_regs;
++	}
++
++	/* Keep hardware powered off and clock gated until a client attaches. */
++	eh_hw_disable_regs(eh_dev);
++	clk_disable_unprepare(clk);
++	pm_runtime_put_sync(&pdev->dev);
++
++	ret = kobject_init_and_add(&eh_dev->kobj, &eh_ktype,
++				   kernel_kobj, "%s", "eh");
++	if (ret) {
++		kobject_put(&eh_dev->kobj);
++		clk_put(clk);
++		pm_runtime_disable(&pdev->dev);
++		pr_err("Fail to probe %d\n", ret);
++		return ret;
++	}
+ 
+-	eh_dev->clk = clk;
+ 	platform_set_drvdata(pdev, eh_dev);
++	spin_lock(&eh_dev_list_lock);
++	list_add(&eh_dev->eh_dev_list, &eh_dev_list);
++	spin_unlock(&eh_dev_list_lock);
+ 
+-	pr_info("starting probing done\n");
++	pr_info("starting probing done (idle until client attaches)\n");
+ 	return 0;
+ 
++iounmap_regs:
++	iounmap(eh_dev->regs);
++	eh_dev->regs = NULL;
+ free_ehdev:
+ 	kfree(eh_dev);
+ put_disable_clk:
+@@ -1336,9 +1409,12 @@ static void eh_of_remove(struct platform_device *pdev)
+ {
+ 	struct eh_device *eh_dev = platform_get_drvdata(pdev);
+ 
+-	clk_disable_unprepare(eh_dev->clk);
++	spin_lock(&eh_dev_list_lock);
++	list_del_init(&eh_dev->eh_dev_list);
++	spin_unlock(&eh_dev_list_lock);
++
++	eh_deactivate(eh_dev);
+ 	clk_put(eh_dev->clk);
+-	pm_runtime_put_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ 
+ 	kobject_put(&eh_dev->kobj);
+@@ -1346,24 +1422,21 @@ static void eh_of_remove(struct platform_device *pdev)
+ 
+ static int eh_suspend(struct device *dev)
+ {
+-	unsigned long data;
+ 	struct eh_device *eh_dev = dev_get_drvdata(dev);
+-	int ret;
++	int ret = 0;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (!eh_dev->active)
++		goto out;
+ 
+ 	/* check pending work */
+ 	if (atomic_read(&eh_dev->nr_request) > 0) {
+ 		pr_warn("block suspend (compression pending)\n");
+-		return -EBUSY;
++		ret = -EBUSY;
++		goto out;
+ 	}
+ 
+-	/* disable all interrupts */
+-	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
+-	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_DCMP);
+-
+-	/* disable compression FIFO */
+-	data = readq(eh_dev->regs + EH_REG_CDESC_CTRL);
+-	data &= ~(1UL << EH_CDESC_CTRL_COMPRESS_ENABLE_SHIFT);
+-	writeq(data, eh_dev->regs + EH_REG_CDESC_CTRL);
++	eh_hw_disable_regs(eh_dev);
+ 
+ 	/* disable EH clock */
+ 	clk_disable_unprepare(eh_dev->clk);
+@@ -1374,13 +1447,19 @@ static int eh_suspend(struct device *dev)
+ 
+ 	dev_dbg(dev, "EH suspended\n");
+ 
+-	return 0;
++out:
++	mutex_unlock(&eh_dev->state_lock);
++	return ret;
+ }
+ 
+ static int eh_resume(struct device *dev)
+ {
+ 	struct eh_device *eh_dev = dev_get_drvdata(dev);
+-	int ret;
++	int ret = 0;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (!eh_dev->active)
++		goto out;
+ 
+ 	ret = eh_s2mpu_resume(eh_dev);
+ 	if (ret)
+@@ -1397,7 +1476,10 @@ static int eh_resume(struct device *dev)
+ 	writeq(0, eh_dev->regs + EH_REG_INTRP_MASK_DCMP);
+ 
+ 	dev_dbg(dev, "EH resumed\n");
+-	return 0;
++
++out:
++	mutex_unlock(&eh_dev->state_lock);
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops eh_pm_ops = {
+-- 
+2.56.1.windows.2
+
