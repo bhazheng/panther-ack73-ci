@@ -1,0 +1,62 @@
+From f2f49e69b490e1791ad97f67152327f2f205e87f Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Sun, 27 Dec 2026 16:20:15 +0700
+Subject: [PATCH] mm, net: tune MGLRU min_ttl, vmstat interval, and TCP idle
+ defaults
+
+Set default MGLRU lru_gen_min_ttl to 1 second (HZ) to protect active
+working-set pages from short reclaim bursts without triggering premature
+OOM kills. Increase default SMP vmstat folding interval from 1 second to
+10 seconds (10 * HZ) to reduce periodic timer wakeups during idle and
+light use. Disable RFC 2861 TCP slow start after idle by default so
+interactive connections keep their congestion window across short pauses.
+
+All three parameters remain writable at runtime through sysfs and sysctl.
+---
+ mm/vmscan.c         | 2 +-
+ mm/vmstat.c         | 2 +-
+ net/ipv4/tcp_ipv4.c | 2 +-
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index d66e293c8c38..fdb06746cb97 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -4395,7 +4395,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
+ }
+ 
+ /* to protect the working set of the last N jiffies */
+-static unsigned long lru_gen_min_ttl __read_mostly;
++static unsigned long lru_gen_min_ttl __read_mostly = HZ;
+ 
+ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
+ {
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+index c6beac6be2bc..61fa9f9b6173 100644
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1989,7 +1989,7 @@ static const struct seq_operations vmstat_op = {
+ 
+ #ifdef CONFIG_SMP
+ static DEFINE_PER_CPU(struct delayed_work, vmstat_work);
+-static int sysctl_stat_interval __read_mostly = HZ;
++static int sysctl_stat_interval __read_mostly = 10 * HZ;
+ static int vmstat_late_init_done;
+ 
+ #ifdef CONFIG_PROC_FS
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index b4dcb3446e1b..fa5a8986f666 100644
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -3529,7 +3529,7 @@ static int __net_init tcp_sk_init(struct net *net)
+ 	net->ipv4.sysctl_tcp_timestamps = 1;
+ 	net->ipv4.sysctl_tcp_early_retrans = 3;
+ 	net->ipv4.sysctl_tcp_recovery = TCP_RACK_LOSS_DETECTION;
+-	net->ipv4.sysctl_tcp_slow_start_after_idle = 1; /* By default, RFC2861 behavior.  */
++	net->ipv4.sysctl_tcp_slow_start_after_idle = 0;
+ 	net->ipv4.sysctl_tcp_retrans_collapse = 1;
+ 	net->ipv4.sysctl_tcp_max_reordering = 300;
+ 	net->ipv4.sysctl_tcp_dsack = 1;
+-- 
+2.56.1.windows.2
+
