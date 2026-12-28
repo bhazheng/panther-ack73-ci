@@ -1,0 +1,152 @@
+From 2f91b824b35d4ed5fc4857b4f10a22b661d0e632 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 17:01:00 +0700
+Subject: [PATCH] soc: gs: demote periodic suspend and meter info logs to debug
+
+Demote high-frequency s2mpg12/13 powermeter muxsel, hardlockup_watchdog_enable, gs_tmu_resume, s2m_rtc_read_time, and ufs-pixel-crypto keyslot info messages to debug level (matching s2mpg10/11 powermeter). This cuts ~2,800 repetitive printk writes per 30 minutes across suspend/resume cycles and prevents early ring-buffer wraparound.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
+---
+ .../gs/drivers/regulator/s2mpg12-powermeter.c |  2 +-
+ .../gs/drivers/regulator/s2mpg13-powermeter.c |  2 +-
+ .../soc/gs/drivers/rtc/rtc-s2mpg12.c          | 30 +++++++++----------
+ .../gs/drivers/scsi/ufs/ufs-pixel-crypto.c    |  6 ++--
+ .../drivers/soc/google/hardlockup-watchdog.c  |  2 +-
+ .../gs/drivers/thermal/samsung/gs_tmu_v2.c    |  6 ++--
+ 6 files changed, 24 insertions(+), 24 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/regulator/s2mpg12-powermeter.c b/google-modules/soc/gs/drivers/regulator/s2mpg12-powermeter.c
+index 23737ed7a1b1..98c6f69ecbe9 100644
+--- a/google-modules/soc/gs/drivers/regulator/s2mpg12-powermeter.c
++++ b/google-modules/soc/gs/drivers/regulator/s2mpg12-powermeter.c
+@@ -249,7 +249,7 @@ int s2mpg12_meter_set_muxsel(struct s2mpg12_meter *s2mpg12, int channel,
+ 		return ret;
+ 	}
+ 
+-	dev_info(s2mpg12->dev, "CH%d, %s\n", channel, muxsel_to_str(m));
++	dev_dbg(s2mpg12->dev, "CH%d, %s\n", channel, muxsel_to_str(m));
+ 
+ 	reg += channel;
+ 
+diff --git a/google-modules/soc/gs/drivers/regulator/s2mpg13-powermeter.c b/google-modules/soc/gs/drivers/regulator/s2mpg13-powermeter.c
+index f06a2ee22f5e..38118d4ac73c 100644
+--- a/google-modules/soc/gs/drivers/regulator/s2mpg13-powermeter.c
++++ b/google-modules/soc/gs/drivers/regulator/s2mpg13-powermeter.c
+@@ -266,7 +266,7 @@ int s2mpg13_meter_set_muxsel(struct s2mpg13_meter *s2mpg13, int channel,
+ 		return ret;
+ 	}
+ 
+-	dev_info(s2mpg13->dev, "CH%d, %s\n", channel, muxsel_to_str(m));
++	dev_dbg(s2mpg13->dev, "CH%d, %s\n", channel, muxsel_to_str(m));
+ 
+ 	reg += channel;
+ 
+diff --git a/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c b/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c
+index 21261859aa0d..7c8ce7f8d9ee 100644
+--- a/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c
++++ b/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c
+@@ -132,11 +132,11 @@ static int s2m_rtc_read_time(struct device *dev, struct rtc_time *tm)
+ 		goto out;
+ 	}
+ 
+-	dev_info(info->dev, "%s: %d-%02d-%02d %02d:%02d:%02d(0x%02x)%s\n",
+-		 __func__, data[RTC_YEAR] + 2000, data[RTC_MONTH],
+-		 data[RTC_DATE], data[RTC_HOUR] & 0x1f, data[RTC_MIN],
+-		 data[RTC_SEC], data[RTC_WEEKDAY],
+-		 data[RTC_HOUR] & BIT(HOUR_PM_SHIFT) ? "PM" : "AM");
++	dev_dbg(info->dev, "%s: %d-%02d-%02d %02d:%02d:%02d(0x%02x)%s\n",
++		__func__, data[RTC_YEAR] + 2000, data[RTC_MONTH],
++		data[RTC_DATE], data[RTC_HOUR] & 0x1f, data[RTC_MIN],
++		data[RTC_SEC], data[RTC_WEEKDAY],
++		data[RTC_HOUR] & BIT(HOUR_PM_SHIFT) ? "PM" : "AM");
+ 
+ 	s2m_data_to_tm(data, tm);
+ 	ret = rtc_valid_tm(tm);
+@@ -155,11 +155,11 @@ static int s2m_rtc_set_time(struct device *dev, struct rtc_time *tm)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	dev_info(info->dev, "%s: %d-%02d-%02d %02d:%02d:%02d(0x%02x)%s\n",
+-		 __func__, data[RTC_YEAR] + 2000, data[RTC_MONTH],
+-		 data[RTC_DATE], data[RTC_HOUR] & 0x1f, data[RTC_MIN],
+-		 data[RTC_SEC], data[RTC_WEEKDAY],
+-		 data[RTC_HOUR] & BIT(HOUR_PM_SHIFT) ? "PM" : "AM");
++	dev_dbg(info->dev, "%s: %d-%02d-%02d %02d:%02d:%02d(0x%02x)%s\n",
++		__func__, data[RTC_YEAR] + 2000, data[RTC_MONTH],
++		data[RTC_DATE], data[RTC_HOUR] & 0x1f, data[RTC_MIN],
++		data[RTC_SEC], data[RTC_WEEKDAY],
++		data[RTC_HOUR] & BIT(HOUR_PM_SHIFT) ? "PM" : "AM");
+ 
+ 	mutex_lock(&info->lock);
+ 	ret = s2mpg12_bulk_write(info->i2c, S2MPG12_RTC_SEC, NR_RTC_CNT_REGS,
+@@ -316,11 +316,11 @@ static int s2m_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	dev_info(info->dev, "%s: %d-%02d-%02d %02d:%02d:%02d(0x%02x)%s\n",
+-		 __func__, data[RTC_YEAR] + 2000, data[RTC_MONTH],
+-		 data[RTC_DATE], data[RTC_HOUR] & 0x1f, data[RTC_MIN],
+-		 data[RTC_SEC], data[RTC_WEEKDAY],
+-		 data[RTC_HOUR] & BIT(HOUR_PM_SHIFT) ? "PM" : "AM");
++	dev_dbg(info->dev, "%s: %d-%02d-%02d %02d:%02d:%02d(0x%02x)%s\n",
++		__func__, data[RTC_YEAR] + 2000, data[RTC_MONTH],
++		data[RTC_DATE], data[RTC_HOUR] & 0x1f, data[RTC_MIN],
++		data[RTC_SEC], data[RTC_WEEKDAY],
++		data[RTC_HOUR] & BIT(HOUR_PM_SHIFT) ? "PM" : "AM");
+ 
+ 	if (info->alarm_check) {
+ 		for (i = 0; i < NR_RTC_CNT_REGS; i++)
+diff --git a/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c b/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c
+index 593d8f284a0a..bc30a7ecd3af 100644
+--- a/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c
++++ b/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c
+@@ -123,9 +123,9 @@ static int pixel_ufs_keyslot_program(struct blk_crypto_profile *profile,
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+ 	int err;
+ 
+-	dev_info(ufs->dev,
+-		 "kdn: programming keyslot %u with %u-byte wrapped key\n",
+-		 slot, key->size);
++	dev_dbg(ufs->dev,
++		"kdn: programming keyslot %u with %u-byte wrapped key\n",
++		slot, key->size);
+ 
+ 	/*
+ 	 * This hardware doesn't allow any encrypted I/O at all while a keyslot
+diff --git a/google-modules/soc/gs/drivers/soc/google/hardlockup-watchdog.c b/google-modules/soc/gs/drivers/soc/google/hardlockup-watchdog.c
+index d90d0100fe50..16bb0250b782 100644
+--- a/google-modules/soc/gs/drivers/soc/google/hardlockup-watchdog.c
++++ b/google-modules/soc/gs/drivers/soc/google/hardlockup-watchdog.c
+@@ -234,7 +234,7 @@ static void hardlockup_watchdog_enable(unsigned int cpu)
+ 	/* Initialize timestamp */
+ 	__touch_hardlockup_watchdog();
+ 
+-	pr_info("%s: cpu%x: enabled - interval: %llu sec\n", __func__, cpu,
++	pr_debug("%s: cpu%x: enabled - interval: %llu sec\n", __func__, cpu,
+ 			hardlockup_watchdog.sample_period / NSEC_PER_SEC);
+ }
+ 
+diff --git a/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c b/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
+index bca8ed4d4da7..09a60f58bc06 100644
+--- a/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
++++ b/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
+@@ -3388,8 +3388,8 @@ static int gs_tmu_resume(struct device *dev)
+ 
+ 	exynos_acpm_tmu_set_read_temp(data->id, &temp, &stat);
+ 
+-	pr_info("%s: thermal zone %d temp %d stat %d\n",
+-		__func__, data->tzd->id, temp, stat);
++	pr_debug("%s: thermal zone %d temp %d stat %d\n",
++		 __func__, data->tzd->id, temp, stat);
+ 
+ 	enable_irq(data->irq);
+ 	suspended_count--;
+@@ -3398,7 +3398,7 @@ static int gs_tmu_resume(struct device *dev)
+ 	set_cpus_allowed_ptr(data->thermal_worker.task, &mask);
+ 
+ 	if (!suspended_count)
+-		pr_info("%s: TMU resume complete\n", __func__);
++		pr_debug("%s: TMU resume complete\n", __func__);
+ #endif
+ 
+ 	return 0;
