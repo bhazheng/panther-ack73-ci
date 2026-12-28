@@ -1,0 +1,91 @@
+From b9be01929643bead5f2c00ebe6e0560597ac2001 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:35:14 +0700
+Subject: [PATCH] sched: vh_sched: keep UCLAMP_MIN and UCLAMP_MAX active states
+ paired
+
+apply_uclamp_filters() removes a filtered task from both UCLAMP_MIN and
+UCLAMP_MAX together to avoid UCLAMP_FLAG_IDLE mismatches. However,
+task_tick_uclamp() restored UCLAMP_MIN and UCLAMP_MAX independently.
+
+With uclamp_max_filter_enable enabled, a task (such as an RT binder
+thread with utilization between 50 and 100) could re-enter UCLAMP_MIN
+while staying inactive in UCLAMP_MAX. When UCLAMP_MAX later emptied,
+uclamp_idle_value() set UCLAMP_FLAG_IDLE while UCLAMP_MIN still held
+active buckets, causing uclamp_idle_reset() on the next enqueue to lower
+rq->uclamp[UCLAMP_MIN].value below an active bucket value and trigger
+WARN_ON_ONCE(bucket->value > rq_clamp) in dequeue_task().
+
+Restore both UCLAMP_MIN and UCLAMP_MAX together in task_tick_uclamp()
+whenever either filter stops applying. Also guard uclamp_rq_dec_id() and
+uclamp_rq_inc_id() in boost_priority_task() with p->uclamp[UCLAMP_MIN].active
+so inactive tasks are never added to UCLAMP_MIN alone.
+---
+ .../drivers/soc/google/vh/kernel/sched/core.c | 20 ++++++++++++-------
+ .../soc/google/vh/kernel/sched/sched_lib.c    | 12 ++++++++---
+ 2 files changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+index c1d9d1f7e93b..43bf50040a69 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+@@ -154,20 +154,26 @@ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr)
+ 			reset_min = true;
+ 	}
+ 
+-	if (reset_min) {
++	/*
++	 * Keep UCLAMP_MIN and UCLAMP_MAX active states paired, matching
++	 * apply_uclamp_filters(). Restoring only UCLAMP_MIN lets UCLAMP_MAX
++	 * become empty and set UCLAMP_FLAG_IDLE while UCLAMP_MIN still has
++	 * active buckets, corrupting rq->uclamp[UCLAMP_MIN].value on the next
++	 * enqueue.
++	 */
++	if (reset_min || reset_max) {
+ 		uclamp_reset_ignore_uclamp_min(curr);
+ 		if (!curr->uclamp[UCLAMP_MIN].active)
+ 			uclamp_rq_inc_id(rq, curr, UCLAMP_MIN);
+-	}
+-	if (reset_max) {
++
+ 		uclamp_reset_ignore_uclamp_max(curr);
+ 		if (!curr->uclamp[UCLAMP_MAX].active)
+ 			uclamp_rq_inc_id(rq, curr, UCLAMP_MAX);
+-	}
+ 
+-	/* Reset clamp idle holding when there is one RUNNABLE task */
+-	if ((reset_min || reset_max) && rq->uclamp_flags & UCLAMP_FLAG_IDLE)
+-		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
++		/* Reset clamp idle holding when there is one RUNNABLE task */
++		if (rq->uclamp_flags & UCLAMP_FLAG_IDLE)
++			rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
++	}
+ }
+ #else
+ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr) {}
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c
+index a4abfb24de4f..6ab98efcb78b 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c
+@@ -163,9 +163,15 @@ static inline void boost_priority_task(struct task_struct *p)
+ 	struct rq_flags rf;
+ 
+ 	rq = task_rq_lock(p, &rf);
+-	uclamp_rq_dec_id(rq, p, UCLAMP_MIN);
+-	uclamp_se_set(&p->uclamp_req[UCLAMP_MIN], vendor_sched_priority_task_boost_value, true);
+-	uclamp_rq_inc_id(rq, p, UCLAMP_MIN);
++	if (p->uclamp[UCLAMP_MIN].active) {
++		uclamp_rq_dec_id(rq, p, UCLAMP_MIN);
++		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
++			      vendor_sched_priority_task_boost_value, true);
++		uclamp_rq_inc_id(rq, p, UCLAMP_MIN);
++	} else {
++		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
++			      vendor_sched_priority_task_boost_value, true);
++	}
+ 	task_rq_unlock(rq, p, &rf);
+ }
+ 
+-- 
+2.56.1.windows.2
+
