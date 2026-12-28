@@ -297,7 +297,6 @@ jobs:
           int main(void) {
             mount("proc", "/proc", "proc", 0, NULL);
             mount("sysfs", "/sys", "sysfs", 0, NULL);
-            mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
             mkdir("/sys/kernel/debug", 0755);
             mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
             mkdir("/sys/fs/pstore", 0755);

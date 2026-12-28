@@ -1,0 +1,105 @@
+From af3a78247da01da97f922ceee9118137c1a6eacb Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 10:35:12 +0700
+Subject: [PATCH] sched, net, gs201: enable uclamp_max filter, cap
+ tcp_notsent_lowat, and trim log noise
+
+Default vh_sched uclamp_max_filter_enable to true so brief uncapped tasks
+do not lift CPU frequency caps while ADPF and high-util tasks stay
+unaffected. Cap net.ipv4.tcp_notsent_lowat at 131072 bytes (128 KiB) to
+reduce unsent socket queue latency alongside BBR and fq_codel.
+
+Rate-limit the GS201 pinctrl suspend wakeup-mask warning with
+dev_warn_once because exynos-pm and exynos-cpupm program PMU wakeup
+masks separately. Check the 1 MiB section boundary before invoking
+exynos_iommu_map_once and exynos_iommu_unmap_once so cross-section
+modem DMA buffers go straight to the multi-page loop without error spam.
+---
+ google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c     | 6 ++++--
+ google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c   | 4 ++--
+ .../soc/gs/drivers/soc/google/vh/kernel/sched/core.c        | 2 +-
+ .../soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h  | 2 +-
+ net/ipv4/tcp_ipv4.c                                         | 2 +-
+ 5 files changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c
+index 87353917afb8..e7b97085a670 100644
+--- a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c
++++ b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c
+@@ -1081,7 +1081,8 @@ int pcie_iommu_map(unsigned long iova, phys_addr_t paddr, size_t size,
+ 	spin_lock_irqsave(&domain->pgtablelock, flags);
+ 
+ 	if (g_sysmmu_drvdata[hsi_block_num]->use_map_once) {
+-		if (size < SZ_64K) { /* This code assume that there is no LARGE Pages(64KB) */
++		if (size < SZ_64K &&
++		    (iova & ~SECT_MASK) + size <= SECT_SIZE) { /* This code assume that there is no LARGE Pages(64KB) */
+ 			ret = exynos_iommu_map_once(
+ 				iova, paddr, size, prot, domain, hsi_block_num);
+ 			if (ret == 0)
+@@ -1250,7 +1251,8 @@ size_t pcie_iommu_unmap(unsigned long iova, size_t size, int hsi_block_num)
+ 	spin_lock_irqsave(&domain->pgtablelock, flags);
+ 
+ 	if (g_sysmmu_drvdata[hsi_block_num]->use_map_once) {
+-		if (size < SZ_64K) { /* This code assume that there is no LARGE Pages(64KB) */
++		if (size < SZ_64K &&
++		    (iova & ~SECT_MASK) + size <= SECT_SIZE) { /* This code assume that there is no LARGE Pages(64KB) */
+ 			unmapped = exynos_iommu_unmap_once(iova, size, domain, hsi_block_num);
+ 			if (unmapped == size)
+ 				goto end_unmap;
+diff --git a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c
+index 06888c383137..2bdecb5f75b3 100644
+--- a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c
++++ b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c
+@@ -448,8 +448,8 @@ exynos_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
+ 				    struct exynos_irq_chip *irq_chip)
+ {
+ 	if (!drvdata->retention_ctrl || !drvdata->retention_ctrl->priv) {
+-		dev_warn(drvdata->dev,
+-			 "No retention data configured bank with external wakeup interrupt. Wake-up mask will not be set.\n");
++		dev_warn_once(drvdata->dev,
++			      "No retention data configured bank with external wakeup interrupt. Wake-up mask will not be set.\n");
+ 		return;
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+index 9b736d926734..c1d9d1f7e93b 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+@@ -53,7 +53,7 @@ unsigned int sysctl_sched_uclamp_max_filter_rt = 100;
+  * Enable and disable uclamp min/max filters at runtime
+  */
+ DEFINE_STATIC_KEY_TRUE(uclamp_min_filter_enable);
+-DEFINE_STATIC_KEY_FALSE(uclamp_max_filter_enable);
++DEFINE_STATIC_KEY_TRUE(uclamp_max_filter_enable);
+ 
+ DEFINE_STATIC_KEY_TRUE(tapered_dvfs_headroom_enable);
+ DEFINE_STATIC_KEY_FALSE(auto_dvfs_headroom_enable);
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
+index 175f232792e6..9b2e2586025d 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
+@@ -401,7 +401,7 @@ extern bool vendor_sched_auto_prefer_idle;
+ extern struct vendor_group_property vg[VG_MAX];
+ 
+ DECLARE_STATIC_KEY_TRUE(uclamp_min_filter_enable);
+-DECLARE_STATIC_KEY_FALSE(uclamp_max_filter_enable);
++DECLARE_STATIC_KEY_TRUE(uclamp_max_filter_enable);
+ 
+ DECLARE_STATIC_KEY_TRUE(tapered_dvfs_headroom_enable);
+ 
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index fa5a8986f666..846c11324709 100644
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -3516,7 +3516,7 @@ static int __net_init tcp_sk_init(struct net *net)
+ 	net->ipv4.sysctl_tcp_retries2 = TCP_RETR2;
+ 	net->ipv4.sysctl_tcp_orphan_retries = 0;
+ 	net->ipv4.sysctl_tcp_fin_timeout = TCP_FIN_TIMEOUT;
+-	net->ipv4.sysctl_tcp_notsent_lowat = UINT_MAX;
++	net->ipv4.sysctl_tcp_notsent_lowat = 131072;
+ 	net->ipv4.sysctl_tcp_tw_reuse = 2;
+ 	net->ipv4.sysctl_tcp_tw_reuse_delay = 1 * MSEC_PER_SEC;
+ 	net->ipv4.sysctl_tcp_no_ssthresh_metrics_save = 1;
+-- 
+2.56.1.windows.2
+

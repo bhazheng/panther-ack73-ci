@@ -105,7 +105,8 @@ case "$1" in
         -d FUNCTION_TRACER -d PSTORE_FTRACE \
         -e PSTORE -e PSTORE_COMPRESS -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_RAM \
         -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE -e SERIAL_EARLYCON \
-        -e BLK_DEV_INITRD -e RD_GZIP -e DEVTMPFS -e DEVTMPFS_MOUNT \
+        -e BLK_DEV_INITRD -e RD_GZIP -d DEVTMPFS -d DEVTMPFS_MOUNT \
+        -d SCHEDSTATS -d ARM64_PTR_AUTH -d ARM64_BTI -d ARM64_MTE -d ARM64_SVE \
         -e VIRTIO -e VIRTIO_MMIO -e VIRTIO_BLK -e VIRTIO_CONSOLE \
         -d IOMMU_DEFAULT_DMA_STRICT -e IOMMU_DEFAULT_DMA_LAZY \
         -e CMDLINE_EXTEND -d CMDLINE_FROM_BOOTLOADER \
@@ -189,6 +190,11 @@ case "$1" in
         grep -Fx "CONFIG_$option=y" out/.config || { echo "Missing $option"; exit 1; }
       done
       grep -Fx 'CONFIG_DEFAULT_NET_SCH="fq_codel"' out/.config || { echo "Missing DEFAULT_NET_SCH=fq_codel"; exit 1; }
+      if grep -Eq '^CONFIG_(DEVTMPFS|DEVTMPFS_MOUNT|SCHEDSTATS|ARM64_PTR_AUTH|ARM64_PTR_AUTH_KERNEL|ARM64_BTI|ARM64_BTI_KERNEL|ARM64_MTE|ARM64_SVE)=y$' out/.config; then
+        echo "Unexpected enabled DEVTMPFS/SCHEDSTATS/unused-ISA option"
+        grep -E '^CONFIG_(DEVTMPFS|DEVTMPFS_MOUNT|SCHEDSTATS|ARM64_PTR_AUTH|ARM64_PTR_AUTH_KERNEL|ARM64_BTI|ARM64_BTI_KERNEL|ARM64_MTE|ARM64_SVE)=' out/.config
+        exit 1
+      fi
       if [[ -d drivers/kernelsu ]]; then
         for option in KSU KPROBES OVERLAY_FS EXT4_FS; do
           grep -Fx "CONFIG_$option=y" out/.config || { echo "Missing $option"; exit 1; }
