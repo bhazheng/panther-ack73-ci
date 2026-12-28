@@ -239,3 +239,4 @@
 0216-sched-vh_sched-enable-tapered-DVFS-headroom-and-ucla.patch
 0217-mm-net-tune-vmstat-interval-and-TCP-idle-defaults.patch
 0218-sched-net-gs201-enable-uclamp_max-filter-cap-tcp_not.patch
+0219-cpif-pcie-exynos-reduce-modem-wake-time-and-link-cyc.patch
