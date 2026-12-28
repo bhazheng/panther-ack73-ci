@@ -56,8 +56,6 @@ cp_thermal_zone.ko
 cpif.ko
 cpif_page.ko
 crc-t10dif.ko
-crct10dif_common.ko
-crct10dif_generic.ko
 cs40l26-core.ko
 cs40l26-i2c.ko
 dbgcore-dump.ko
@@ -84,7 +82,6 @@ exynos-cpupm.ko
 exynos-dm.ko
 exynos-drm.ko
 exynos-ecc-handler.ko
-exynos-hvm.ko
 exynos-pcie-iommu.ko
 exynos-pd-dbg.ko
 exynos-pd.ko
@@ -126,7 +123,6 @@ gsa.ko
 gsa_gsc.ko
 gvotable.ko
 gxp.ko
-gzvm.ko
 hardlockup-debug.ko
 hardlockup-watchdog.ko
 hci_uart.ko
@@ -147,7 +143,6 @@ keydebug.ko
 kheaders.ko
 l2tp_core.ko
 l2tp_ppp.ko
-libarc4.ko
 ln8411.ko
 logbuffer.ko
 lwis.ko
@@ -189,7 +184,6 @@ mcps802154_region_nfcc_coex.ko
 mcps802154_region_pctt.ko
 memlat-devfreq.ko
 mii.ko
-netfs.ko
 nfc.ko
 nhc_dest.ko
 nhc_fragment.ko
@@ -246,7 +240,6 @@ pstore_blk.ko
 pstore_zone.ko
 ptp.ko
 ptp_kvm.ko
-pwrseq-core.ko
 r8152.ko
 r8153_ecm.ko
 rfcomm.ko
@@ -254,7 +247,6 @@ rfkill.ko
 rt9471_charger.ko
 rtc-s2mpg12.ko
 rtl8150.ko
-rust_binder.ko
 s2mpg12-key.ko
 s2mpg12-mfd.ko
 s2mpg12-powermeter.ko
@@ -288,7 +280,6 @@ slg51002-core.ko
 slg51002-regulator.ko
 slhc.ko
 smfc.ko
-snd-hda-codec-hdmi.ko
 snd-soc-audio-graph-card.ko
 snd-soc-cs35l41-i2c.ko
 snd-soc-cs35l41-spi.ko
@@ -305,7 +296,6 @@ st33spi.ko
 st54spi.ko
 stmvl53l1.ko
 syna_touch.ko
-sysrq-hook.ko
 systrace.ko
 tcpci_max77759.ko
 tipc.ko
@@ -326,11 +316,8 @@ usbnet.ko
 usbserial.ko
 vcan.ko
 vcpu_stall_detector.ko
-vh_preemptirq_long.ko
 vh_sched.ko
 virtio_balloon.ko
-virtio_blk.ko
-virtio_console.ko
 virtio_pci.ko
 virtio_pci_legacy_dev.ko
 virtio_pci_modern_dev.ko

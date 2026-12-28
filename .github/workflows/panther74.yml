@@ -1,13 +1,8 @@
 name: Pixel 7 ACK 7.4 bring-up
 on:
-  workflow_dispatch:
-    inputs:
-      upstream74:
-        description: Run the experimental upstream 7.4 comparison instead
-        type: boolean
-        default: false
+  workflow_dispatch: {}
   push:
-    branches: [panther-7.4-bringup, panther-7.4-norust, panther-ack73-compile]
+    branches: [panther-7.4-bringup]
 permissions:
   contents: read
 jobs:
@@ -41,7 +36,6 @@ jobs:
             /arch/arm64/configs/gs201_defconfig
             /build_config/
       - name: Fetch pinned KernelSU-Next (pershoot dev-susfs)
-        if: ${{ !inputs.upstream74 }}
         uses: actions/checkout@v7
         with:
           repository: pershoot/KernelSU-Next
@@ -50,7 +44,6 @@ jobs:
           path: ksu
           persist-credentials: false
       - name: Fetch pinned NoMount (maxsteeel dev)
-        if: ${{ !inputs.upstream74 }}
         uses: actions/checkout@v7
         with:
           repository: maxsteeel/nomount
@@ -58,31 +51,22 @@ jobs:
           fetch-depth: 0
           path: nomount
           persist-credentials: false
-      - if: inputs.upstream74
-        uses: actions/checkout@v7
-        with:
-          repository: torvalds/linux
-          ref: 87b69755cfd30f028f8f8822a7f1ea88036f7d88
-          path: linux
-          persist-credentials: false
       - uses: actions/cache/restore@v6
         id: ack-cache
-        if: ${{ !inputs.upstream74 }}
         with:
           path: linux/.git
           key: ack-source-${{ env.ACK }}
       - name: Fetch pinned Android 18 ACK 7.4 (android-mainline + v7.4)
-        if: ${{ !inputs.upstream74 && steps.ack-cache.outputs.cache-hit != 'true' }}
+        if: ${{ steps.ack-cache.outputs.cache-hit != 'true' }}
         run: |
           git init linux
           git -C linux fetch --depth=1 --no-tags https://github.com/bhazheng/android_kernel_google_tensynos.git "$ACK"
       - uses: actions/cache/save@v6
-        if: ${{ !inputs.upstream74 && steps.ack-cache.outputs.cache-hit != 'true' }}
+        if: ${{ steps.ack-cache.outputs.cache-hit != 'true' }}
         with:
           path: linux/.git
           key: ack-source-${{ env.ACK }}
-      - if: ${{ !inputs.upstream74 }}
-        run: git -C linux checkout --detach "$ACK"
+      - run: git -C linux checkout --detach "$ACK"
       - name: Prepare GS201 sources
         run: |
           sudo apt-get update
@@ -91,49 +75,42 @@ jobs:
           cp -a donor/google-modules linux/
           ln -s . linux/private
           cp donor/arch/arm64/configs/gs201_defconfig linux/arch/arm64/configs/
-          if [[ "${{ inputs.upstream74 }}" == true ]]; then
-            git -C linux apply --check ../panther74/gs201.patch
-            git -C linux apply ../panther74/gs201.patch
-            version=7.4.0
-          else
-            bash panther74/apply-ack73.sh linux
-            cp -a ksu linux/KernelSU-Next
-            git -c core.autocrlf=false -C linux/KernelSU-Next apply --check ../../panther74/ksu/0001-panther73-harden-preinit-and-adb-root.patch
-            git -c core.autocrlf=false -C linux/KernelSU-Next apply ../../panther74/ksu/0001-panther73-harden-preinit-and-adb-root.patch
-            ln -s ../KernelSU-Next/kernel linux/drivers/kernelsu
-            for hf in linux/KernelSU-Next/kernel/compat/samsung_kdp.c \
-                      linux/KernelSU-Next/kernel/sulog/event.c \
-                      linux/KernelSU-Next/kernel/include/ksu_samsung_kdp.h \
-                      linux/KernelSU-Next/kernel/include/klog.h; do
-              [[ -f "$hf" ]] && sed -i '1i#include <linux/pid.h>' "$hf"
-            done
-            sed -i 's|^KSU_KERNEL_DIR := \$(srctree)/\$(src)\r\?$|KSU_KERNEL_DIR := $(abspath $(src))|' \
-              linux/KernelSU-Next/kernel/Kbuild
-            grep -Fq 'KSU_KERNEL_DIR := $(abspath $(src))' linux/KernelSU-Next/kernel/Kbuild
-            grep -Fq 'source "drivers/kernelsu/Kconfig"' linux/drivers/Kconfig || \
-              sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' linux/drivers/Kconfig
-            grep -Fq 'kernelsu' linux/drivers/Makefile || \
-              printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> linux/drivers/Makefile
-            cp panther74/susfs/fs/susfs.c linux/fs/susfs.c
-            cp panther74/susfs/include/linux/susfs.h linux/include/linux/susfs.h
-            cp panther74/susfs/include/linux/susfs_def.h linux/include/linux/susfs_def.h
-            git -c core.autocrlf=false -C linux apply --check ../panther74/susfs/50_add_susfs_in_ack-7.4.patch
-            git -c core.autocrlf=false -C linux apply ../panther74/susfs/50_add_susfs_in_ack-7.4.patch
-            cp -a nomount linux/NoMount
-            git -c core.autocrlf=false -C linux/NoMount apply --check ../../panther74/nomount/0001-panther73-harden-nomount-v24.patch
-            git -c core.autocrlf=false -C linux/NoMount apply ../../panther74/nomount/0001-panther73-harden-nomount-v24.patch
-            ln -sfn ../NoMount/kernel/src linux/fs/nomount
-            sed -i 's|^NM_REAL_PATH := \$(realpath \$(srctree)/\$(src))\r\?$|NM_REAL_PATH := $(realpath $(src))|' \
-              linux/NoMount/kernel/src/Makefile
-            grep -Fq 'nomount/' linux/fs/Makefile || \
-              printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> linux/fs/Makefile
-            grep -Fq 'source "fs/nomount/Kconfig"' linux/fs/Kconfig || \
-              awk '/^endmenu/{last=NR} {a[NR]=$0} END{for(i=1;i<=NR;i++){if(i==last) print "source \"fs/nomount/Kconfig\""; print a[i]}}' \
-                linux/fs/Kconfig > linux/fs/Kconfig.tmp && mv linux/fs/Kconfig.tmp linux/fs/Kconfig
-            version=7.4.0
-            touch linux/.scmversion
-          fi
-          test "$(make -s -C linux kernelversion)" = "$version"
+          bash panther74/apply-patches.sh linux
+          cp -a ksu linux/KernelSU-Next
+          git -c core.autocrlf=false -C linux/KernelSU-Next apply --check ../../panther74/ksu/0001-panther74-harden-preinit-and-adb-root.patch
+          git -c core.autocrlf=false -C linux/KernelSU-Next apply ../../panther74/ksu/0001-panther74-harden-preinit-and-adb-root.patch
+          ln -s ../KernelSU-Next/kernel linux/drivers/kernelsu
+          for hf in linux/KernelSU-Next/kernel/compat/samsung_kdp.c \
+                    linux/KernelSU-Next/kernel/sulog/event.c \
+                    linux/KernelSU-Next/kernel/include/ksu_samsung_kdp.h \
+                    linux/KernelSU-Next/kernel/include/klog.h; do
+            [[ -f "$hf" ]] && sed -i '1i#include <linux/pid.h>' "$hf"
+          done
+          sed -i 's|^KSU_KERNEL_DIR := \$(srctree)/\$(src)\r\?$|KSU_KERNEL_DIR := $(abspath $(src))|' \
+            linux/KernelSU-Next/kernel/Kbuild
+          grep -Fq 'KSU_KERNEL_DIR := $(abspath $(src))' linux/KernelSU-Next/kernel/Kbuild
+          grep -Fq 'source "drivers/kernelsu/Kconfig"' linux/drivers/Kconfig || \
+            sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' linux/drivers/Kconfig
+          grep -Fq 'kernelsu' linux/drivers/Makefile || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> linux/drivers/Makefile
+          cp panther74/susfs/fs/susfs.c linux/fs/susfs.c
+          cp panther74/susfs/include/linux/susfs.h linux/include/linux/susfs.h
+          cp panther74/susfs/include/linux/susfs_def.h linux/include/linux/susfs_def.h
+          git -c core.autocrlf=false -C linux apply --check ../panther74/susfs/50_add_susfs_in_ack-7.4.patch
+          git -c core.autocrlf=false -C linux apply ../panther74/susfs/50_add_susfs_in_ack-7.4.patch
+          cp -a nomount linux/NoMount
+          git -c core.autocrlf=false -C linux/NoMount apply --check ../../panther74/nomount/0001-panther74-harden-nomount-v24.patch
+          git -c core.autocrlf=false -C linux/NoMount apply ../../panther74/nomount/0001-panther74-harden-nomount-v24.patch
+          ln -sfn ../NoMount/kernel/src linux/fs/nomount
+          sed -i 's|^NM_REAL_PATH := \$(realpath \$(srctree)/\$(src))\r\?$|NM_REAL_PATH := $(realpath $(src))|' \
+            linux/NoMount/kernel/src/Makefile
+          grep -Fq 'nomount/' linux/fs/Makefile || \
+            printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> linux/fs/Makefile
+          grep -Fq 'source "fs/nomount/Kconfig"' linux/fs/Kconfig || \
+            awk '/^endmenu/{last=NR} {a[NR]=$0} END{for(i=1;i<=NR;i++){if(i==last) print "source \"fs/nomount/Kconfig\""; print a[i]}}' \
+              linux/fs/Kconfig > linux/fs/Kconfig.tmp && mv linux/fs/Kconfig.tmp linux/fs/Kconfig
+          touch linux/.scmversion
+          test "$(make -s -C linux kernelversion)" = "7.4.0"
           git -C linux rev-parse HEAD > logs/base.txt
       - uses: actions/cache/restore@v6
         id: pahole
@@ -237,11 +214,9 @@ jobs:
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Build Image and link modules
-        if: github.ref_name != 'panther-ack73-compile'
         shell: bash
         run: bash panther74/probe.sh image 2>&1 | tee logs/image.log
       - name: Emulate dev 7.4 debug Image in QEMU (aarch64 virt)
-        if: github.ref_name != 'panther-ack73-compile'
         shell: bash
         run: |
           sudo apt-get update
@@ -355,7 +330,6 @@ jobs:
           grep -Fq "=== QEMU_BOOT_SUCCESS ===" logs/qemu-boot.log
           grep -Eq "Protected (nVHE|hVHE) mode initialized successfully" logs/qemu-boot.log
       - name: Collect kernel and compare donor module lists
-        if: github.ref_name != 'panther-ack73-compile'
         shell: bash
         run: |
           mkdir dist
@@ -373,7 +347,6 @@ jobs:
               sort -u | comm -23 - logs/built-modules.txt > "logs/$list-missing.txt"
           done
       - name: Package YAAP flashable payloads
-        if: github.ref_name != 'panther-ack73-compile'
         shell: bash
         run: bash panther74/package-ci.sh 2>&1 | tee logs/package.log
       - name: Report all build, device tree and packaging warnings
@@ -387,13 +360,11 @@ jobs:
             echo "$stage.log emitted $(wc -l < "logs/$stage-warnings.txt") warnings across $(wc -l < "logs/$stage-warning-counts.txt") distinct diagnostics." >> "$GITHUB_STEP_SUMMARY"
           done
       - uses: actions/upload-artifact@v7
-        if: github.ref_name != 'panther-ack73-compile'
         with:
           name: panther-yaap-pack
           path: yaap-pack-out/
           retention-days: 7
       - uses: actions/upload-artifact@v7
-        if: github.ref_name != 'panther-ack73-compile'
         with:
           name: panther-kernel-build
           include-hidden-files: true

@@ -1,0 +1,3720 @@
+From d1a0fb154ac5b8b14a207128e17e28a866a0b761 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:38 +0700
+Subject: [PATCH] sched: vh_sched: port Pixel scheduler, pixel_em, and sched_tp
+ to 7.4
+
+Port vh_sched, pixel_em, and sched_tp to Linux 7.4 EEVDF, delayed
+dequeue, proxy execution, typed HRTICK checks, idle PMU sampling,
+RT backup-mask filtering, RCU-safe procfs handling, paired UCLAMP
+active-state resets, and jump-label transition safe uclamp checks.
+---
+ .../drivers/soc/google/vh/include/pixel_em.h  |   2 +
+ .../gs/drivers/soc/google/vh/include/sched.h  |   6 +-
+ .../google/vh/kernel/metrics/init_metrics.c   |   4 +-
+ .../google/vh/kernel/metrics/perf_metrics.c   |  23 +-
+ .../soc/google/vh/kernel/pixel_em/pixel_em.c  |  63 +++-
+ .../drivers/soc/google/vh/kernel/sched/Kbuild |   2 +-
+ .../drivers/soc/google/vh/kernel/sched/core.c | 138 ++++----
+ .../soc/google/vh/kernel/sched/cpufreq_gov.c  | 188 +++++++----
+ .../drivers/soc/google/vh/kernel/sched/fair.c | 302 +++++++++++------
+ .../drivers/soc/google/vh/kernel/sched/init.c | 135 +-------
+ .../vh/kernel/sched/init_preemptirq_long.c    |  10 +-
+ .../drivers/soc/google/vh/kernel/sched/pelt.c |   1 +
+ .../vh/kernel/sched/preemptirq_callbacks.h    |  17 +
+ .../google/vh/kernel/sched/preemptirq_long.c  |   2 +
+ .../soc/google/vh/kernel/sched/procfs_node.c  | 308 +++++++++++-------
+ .../drivers/soc/google/vh/kernel/sched/rt.c   | 123 ++++---
+ .../google/vh/kernel/sched/sched_callbacks.h  | 116 +++++++
+ .../soc/google/vh/kernel/sched/sched_events.h |   2 +-
+ .../soc/google/vh/kernel/sched/sched_lib.c    |  23 +-
+ .../soc/google/vh/kernel/sched/sched_priv.h   |  56 ++--
+ .../soc/google/vh/kernel/sched/sched_tp.c     |   3 +-
+ .../soc/google/vh/kernel/sched/topology.c     |   1 +
+ .../vh/kernel/sched/topology_callbacks.h      |  13 +
+ .../drivers/soc/google/vh/kernel/systrace.c   |   1 +
+ 24 files changed, 961 insertions(+), 578 deletions(-)
+ create mode 100644 google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_callbacks.h
+ create mode 100644 google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h
+ create mode 100644 google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology_callbacks.h
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/include/pixel_em.h b/google-modules/soc/gs/drivers/soc/google/vh/include/pixel_em.h
+index 80442489e3ef..7f811a569cfe 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/include/pixel_em.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/include/pixel_em.h
+@@ -8,6 +8,8 @@
+ #ifndef __PIXEL_EM_H__
+ #define __PIXEL_EM_H__
+ 
++void update_thermal_freq_cap(unsigned int cpu);
++
+ #if IS_ENABLED(CONFIG_PIXEL_EM)
+ 
+ struct pixel_em_opp {
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h b/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
+index 0fc7a5836ff8..2898f9e2e8a6 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/include/sched.h
+@@ -124,6 +124,10 @@ struct vendor_task_struct {
+ 
+ 	// ADPF scheduler hint value.
+ 	int adpf_adj;
++#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
++	/* Snapshot of util_est added to vendor_cfs_util on enqueue */
++	u32 util_est_enqueued;
++#endif
+ 	// Definition of real_cap: the current cpu_cap that a task was actually running on.
+ 	u64 real_cap_avg;
+ 	// The total durtion for real_cap calculation.
+@@ -135,7 +139,7 @@ struct vendor_task_struct {
+ 	u64 boost_at_fork_start_ns;
+ };
+ 
+-ANDROID_VENDOR_CHECK_SIZE_ALIGN(u64 android_vendor_data1[64], struct vendor_task_struct t);
++ANDROID_VENDOR_CHECK_SIZE_ALIGN(u64 android_vendor_data1[30], struct vendor_task_struct t);
+ 
+ static inline struct vendor_task_struct *get_vendor_task_struct(struct task_struct *p)
+ {
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/init_metrics.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/init_metrics.c
+index 9b39b63278b9..42db3f4da43b 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/init_metrics.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/init_metrics.c
+@@ -8,8 +8,8 @@
+ #include <linux/module.h>
+ #include <linux/kobject.h>
+ 
+-extern perf_metrics_init(struct kobject *metrics_kobj);
+-extern thermal_metrics_init(struct kobject *metrics_kobj);
++extern int perf_metrics_init(struct kobject *metrics_kobj);
++extern int thermal_metrics_init(struct kobject *metrics_kobj);
+ 
+ struct kobject *metrics_kobj;
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/perf_metrics.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/perf_metrics.c
+index a2f01e0b7182..cabf50983584 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/perf_metrics.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/metrics/perf_metrics.c
+@@ -155,12 +155,18 @@ static void update_min_latency(struct task_struct *prev, struct task_struct *nex
+ 
+ static int irq_latency_cmp(const void *a, const void *b)
+ {
+-	return ((struct irq_entry *)b)->latency - ((struct irq_entry *)a)->latency;
++	s64 la = ((const struct irq_entry *)a)->latency;
++	s64 lb = ((const struct irq_entry *)b)->latency;
++
++	return (lb > la) - (lb < la);
+ }
+ 
+ static int irq_storm_count_cmp(const void *a, const void *b)
+ {
+-	return ((struct irq_entry *)b)->max_storm_count - ((struct irq_entry *)a)->max_storm_count;
++	s64 sa = ((const struct irq_entry *)a)->max_storm_count;
++	s64 sb = ((const struct irq_entry *)b)->max_storm_count;
++
++	return (sb > sa) - (sb < sa);
+ }
+ 
+ static int runnable_latency_cmp(const void *a, const void *b)
+@@ -223,6 +229,9 @@ static void vendor_hook_resume_end(void *data, void *unused)
+ static void hook_softirq_begin(void *data, unsigned int vec_nr)
+ {
+ 	int cpu_num;
++
++	if (vec_nr >= NR_SOFTIRQS)
++		return;
+ 	cpu_num = raw_smp_processor_id();
+ 	long_irq_stat.softirq_start[cpu_num][vec_nr] = ktime_get();
+ }
+@@ -271,7 +280,7 @@ static void hook_irq_begin(void *data, int irq, struct irqaction *action)
+ 	s64 irq_start_diff_usec;
+ 	s64 curr_storm_count;
+ 	s64 curr_max_storm_count;
+-	if (irq >= MAX_IRQ_NUM)
++	if (irq < 0 || irq >= MAX_IRQ_NUM)
+ 		return;
+ 	cpu_num = raw_smp_processor_id();
+ 
+@@ -311,7 +320,7 @@ static void hook_irq_end(void *data, int irq, struct irqaction *action, int ret)
+ 	int cpu_num;
+ 	ktime_t irq_end;
+ 	s64 curr_max_irq;
+-	if (irq >= MAX_IRQ_NUM)
++	if (irq < 0 || irq >= MAX_IRQ_NUM)
+ 		return;
+ 	cpu_num = raw_smp_processor_id();
+ 	irq_end = ktime_get();
+@@ -590,7 +599,7 @@ static ssize_t softirq_threshold_store(struct kobject *kobj,
+ {
+ 	s64 new_threshold_us;
+ 	int err = kstrtoll(buf, 10, &new_threshold_us);
+-	if (!err || new_threshold_us < 0) {
++	if (err || new_threshold_us < 0) {
+ 		return -EINVAL;
+ 	}
+ 	long_irq_stat.long_softirq_threshold = new_threshold_us;
+@@ -612,7 +621,7 @@ static ssize_t irq_threshold_store(struct kobject *kobj,
+ {
+ 	s64 new_threshold_us;
+ 	int err = kstrtoll(buf, 10, &new_threshold_us);
+-	if (!err || new_threshold_us < 0) {
++	if (err || new_threshold_us < 0) {
+ 		return -EINVAL;
+ 	}
+ 	long_irq_stat.long_irq_threshold = new_threshold_us;
+@@ -634,7 +643,7 @@ static ssize_t irq_storm_threshold_store(struct kobject *kobj,
+ {
+ 	s64 new_threshold_us;
+ 	int err = kstrtoll(buf, 10, &new_threshold_us);
+-	if (!err || new_threshold_us < 0) {
++	if (err || new_threshold_us < 0) {
+ 		return -EINVAL;
+ 	}
+ 	long_irq_stat.irq_storm_threshold_us = new_threshold_us;
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/pixel_em/pixel_em.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/pixel_em/pixel_em.c
+index 678cf36e1eca..4ff42451616e 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/pixel_em/pixel_em.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/pixel_em/pixel_em.c
+@@ -34,7 +34,6 @@ extern void vh_arch_set_freq_scale_pixel_mod(void *data,
+ 					     unsigned long max,
+ 					     unsigned long *scale);
+ 
+-extern bool update_thermal_freq_cap(unsigned int cpu);
+ #if IS_ENABLED(CONFIG_PIXEL_EM_FREQUENCY_SCALING)
+ extern void reset_scaling_freq(int cpu);
+ #endif
+@@ -112,7 +111,7 @@ static bool verify_profile_name(char *name)
+ 
+ static struct pixel_em_profile *find_profile(const char *name)
+ {
+-	struct pixel_em_profile *profile;
++	struct pixel_em_profile *profile = NULL;
+ 	struct list_head *pos;
+ 
+ 	mutex_lock(&profile_list_lock);
+@@ -153,10 +152,11 @@ static void apply_profile(struct pixel_em_profile *profile)
+ 	for (cluster_id = 0; cluster_id < profile->num_clusters; cluster_id++) {
+ 		struct pixel_em_cluster *cluster = &profile->clusters[cluster_id];
+ 		int cluster_cap = cluster->opps[cluster->num_opps - 1].capacity;
+-		int cpu;
++		int cpu, first_cpu;
+ 		struct cpufreq_policy *policy;
+ 
+-		cpu = cpumask_first(&cluster->cpus);
++		first_cpu = cpumask_first(&cluster->cpus);
++		cpu = first_cpu;
+ 		policy = cpufreq_cpu_get(cpu);
+ 		if (policy) {
+ 			unsigned int cur_freq;
+@@ -195,7 +195,8 @@ static void apply_profile(struct pixel_em_profile *profile)
+ 			pr_err("Could not find cpufreq policy for CPU %d!\n", cpu);
+ 		}
+ 
+-		update_thermal_freq_cap(cpu);
++		if (first_cpu < nr_cpu_ids)
++			update_thermal_freq_cap(first_cpu);
+ 	}
+ }
+ 
+@@ -491,7 +492,7 @@ static int parse_profile(const char *profile_input, int profile_input_length)
+ 	char *cur_line;
+ 	char *sep_iterator = profile_input_dup;
+ 	char *profile_name;
+-	struct pixel_em_profile *profile;
++	struct pixel_em_profile *profile = NULL;
+ 	struct pixel_em_profile *pre_existing_profile;
+ 	int current_cpu_id = -1;
+ 	int res = profile_input_length;
+@@ -558,6 +559,12 @@ static int parse_profile(const char *profile_input, int profile_input_length)
+ #if IS_ENABLED(CONFIG_PIXEL_EM_VOLTAGE_SCALING)
+ 		} else if (strncasecmp(skipped_blanks, "voltage_table", 13) == 0) {
+ 			char val;
++			if (current_cpu_id < 0) {
++				pr_err("Error: no CPU id specified before parsing '%s'!\n",
++				       skipped_blanks);
++				res = -EINVAL;
++				goto early_return;
++			}
+ 			if (sscanf(skipped_blanks + 14, "%c", &val) != 1) {
+ 				pr_err("Error when parsing '%s'!\n", skipped_blanks);
+ 				res = -EINVAL;
+@@ -569,6 +576,12 @@ static int parse_profile(const char *profile_input, int profile_input_length)
+ 			}
+ 			pr_debug("Setting voltage table to %d...\n", voltage_table);
+ 		} else if (strncasecmp(skipped_blanks, "voltage_scaling_target", 22) == 0) {
++			if (current_cpu_id < 0) {
++				pr_err("Error: no CPU id specified before parsing '%s'!\n",
++				       skipped_blanks);
++				res = -EINVAL;
++				goto early_return;
++			}
+ 			if (sscanf(skipped_blanks + 23, "%d", &voltage_scaling_target) != 1) {
+ 				pr_err("Error when parsing '%s'!\n", skipped_blanks);
+ 				res = -EINVAL;
+@@ -588,6 +601,12 @@ static int parse_profile(const char *profile_input, int profile_input_length)
+ #if IS_ENABLED(CONFIG_PIXEL_EM_FREQUENCY_SCALING)
+ 		} else if (strncasecmp(skipped_blanks, "frequency_scaling_table", 23) == 0) {
+ 			char val;
++			if (current_cpu_id < 0) {
++				pr_err("Error: no CPU id specified before parsing '%s'!\n",
++				       skipped_blanks);
++				res = -EINVAL;
++				goto early_return;
++			}
+ 			if (sscanf(skipped_blanks + 24, "%c", &val) != 1) {
+ 				pr_err("Error when parsing '%s'!\n", skipped_blanks);
+ 				res = -EINVAL;
+@@ -601,6 +620,12 @@ static int parse_profile(const char *profile_input, int profile_input_length)
+ 			pr_debug("Setting frequency scaling table to %d...\n",
+ 				 frequency_scaling_table);
+ 		} else if (strncasecmp(skipped_blanks, "frequency_scaling_target", 24) == 0) {
++			if (current_cpu_id < 0) {
++				pr_err("Error: no CPU id specified before parsing '%s'!\n",
++				       skipped_blanks);
++				res = -EINVAL;
++				goto early_return;
++			}
+ 			if (sscanf(skipped_blanks + 25, "%d", &frequency_scaling_target) != 1) {
+ 				pr_err("Error when parsing '%s'!\n", skipped_blanks);
+ 				res = -EINVAL;
+@@ -619,6 +644,12 @@ static int parse_profile(const char *profile_input, int profile_input_length)
+ 				 frequency_scaling_target);
+ 		} else if (strncasecmp(skipped_blanks, "constraint_type", 15) == 0) {
+ 			char val[16];
++			if (current_cpu_id < 0) {
++				pr_err("Error: no CPU id specified before parsing '%s'!\n",
++				       skipped_blanks);
++				res = -EINVAL;
++				goto early_return;
++			}
+ 			if (sscanf(skipped_blanks + 16, "%s", val) != 1) {
+ 				pr_err("Error when parsing '%s'!\n", skipped_blanks);
+ 				res = -EINVAL;
+@@ -1124,7 +1155,7 @@ static ssize_t sysfs_active_profile_store(struct kobject *kobj,
+ 	int res = count;
+ 	char *profile_name = kstrndup(buf, count, GFP_KERNEL);
+ 	char *iter = profile_name;
+-	struct pixel_em_profile *profile;
++	struct pixel_em_profile *profile = NULL;
+ 
+ 	if (!profile_name)
+ 		return -ENOMEM;
+@@ -1219,6 +1250,7 @@ static ssize_t sysfs_idle_profile_store(struct kobject *kobj,
+ 		pixel_em_free_idle(old_idle_profile);
+ 		res = count;
+ 	} else {
++		pixel_em_free_idle(new_idle_profile);
+ 		res = -EINVAL;
+ 	}
+ 
+@@ -1457,7 +1489,7 @@ static void pixel_em_clean_up_sysfs_nodes(void)
+ 	sysfs_remove_file(primary_sysfs_folder, &write_profile_attr.attr);
+ 
+ 	if (profiles_sysfs_folder) {
+-		struct pixel_em_profile *profile;
++		struct pixel_em_profile *profile = NULL;
+ 		struct list_head *pos, *tmp;
+ 
+ 		list_for_each_safe(pos, tmp, &profile_list) {
+@@ -1607,7 +1639,7 @@ static int pixel_em_drv_probe(struct platform_device *dev)
+ 			if (res <= 0) {
+ 				pr_err("Error parsing profile #%d.\n", i);
+ 				pixel_em_drv_undo_probe();
+-				return res;
++				return res ? res : -EINVAL;
+ 			}
+ 		} else {
+ 			pr_err("Error retrieving profile #%d.\n", i);
+@@ -1616,12 +1648,10 @@ static int pixel_em_drv_probe(struct platform_device *dev)
+ 		}
+ 	}
+ 
+-	apply_profile(default_profile);
++	WRITE_ONCE(active_profile, default_profile);
+ 
+-	// Probe is successful => do not attempt to free cpu_to_em_pd.
+-	platform_dev = dev;
+-
+-	// Register EM table to all needed drivers here.
++	// Register EM table to all needed drivers before apply_profile() calls
++	// update_thermal_freq_cap().
+ #if IS_ENABLED(CONFIG_VH_SCHED)
+ 	pr_info("Publishing EM profile to vh_sched!\n");
+ 	WRITE_ONCE(vendor_sched_pixel_em_profile, &active_profile);
+@@ -1632,6 +1662,11 @@ static int pixel_em_drv_probe(struct platform_device *dev)
+ 	WRITE_ONCE(exynos_cpu_cooling_pixel_em_profile, &active_profile);
+ #endif
+ 
++	apply_profile(default_profile);
++
++	// Probe is successful => do not attempt to free cpu_to_em_pd.
++	platform_dev = dev;
++
+ 	return 0;
+ }
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/Kbuild b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/Kbuild
+index 85ab647b41d0..d431124156b5 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/Kbuild
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/Kbuild
+@@ -1,5 +1,5 @@
+ ## SPDX-License-Identifier: GPL-2.0-only
+-EXTRA_CFLAGS   += -I$(KERNEL_SRC)/drivers/android
++ccflags-y += -I$(srctree)/drivers/android
+ 
+ ccflags-y += -I$(srctree) -I$(srctree)/$(src)
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+index 593d8e6b9ffe..0691d6bfda47 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
+@@ -11,6 +11,7 @@
+ #include <kernel/sched/sched.h>
+ 
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ #include "sched_events.h"
+ #include <performance/gs_perf_mon/gs_perf_mon.h>
+ 
+@@ -20,8 +21,6 @@ struct vendor_group_list vendor_group_list[VG_MAX];
+ extern void update_uclamp_stats(int cpu, u64 time);
+ #endif
+ 
+-extern int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+-		cpumask_t *valid_mask);
+ /*
+  * Ignore uclamp_min for CFS tasks if
+  *
+@@ -127,38 +126,54 @@ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr)
+ {
+ 	bool can_ignore;
+ 	bool is_ignored;
+-	bool reset_filters = false;
++	bool reset_min = false;
++	bool reset_max = false;
+ 
+ 	if (!uclamp_is_used())
+ 		return;
+ 
++	if (!curr->sched_class->uclamp_enabled || curr->se.sched_delayed ||
++	    !task_on_rq_queued(curr) || task_on_rq_migrating(curr))
++		return;
++
+ 	/*
+ 	 * Condition might have changed since we enqueued the task.
+ 	 */
+ 
+-	can_ignore = uclamp_can_ignore_uclamp_max(rq, curr);
+ 	is_ignored = uclamp_is_ignore_uclamp_max(curr);
++	if (is_ignored) {
++		can_ignore = uclamp_can_ignore_uclamp_max(rq, curr);
++		if (!can_ignore)
++			reset_max = true;
++	}
+ 
+-	if (is_ignored && !can_ignore)
+-		reset_filters = true;
+-
+-	can_ignore = uclamp_can_ignore_uclamp_min(rq, curr);
+ 	is_ignored = uclamp_is_ignore_uclamp_min(curr);
++	if (is_ignored) {
++		can_ignore = uclamp_can_ignore_uclamp_min(rq, curr);
++		if (!can_ignore)
++			reset_min = true;
++	}
+ 
+-	if (is_ignored && !can_ignore)
+-		reset_filters = true;
+-
+-	if (reset_filters) {
++	/*
++	 * Keep UCLAMP_MIN and UCLAMP_MAX active states paired, matching
++	 * apply_uclamp_filters(). Restoring only UCLAMP_MIN lets UCLAMP_MAX
++	 * become empty and set UCLAMP_FLAG_IDLE while UCLAMP_MIN still has
++	 * active buckets, corrupting rq->uclamp[UCLAMP_MIN].value on the next
++	 * enqueue.
++	 */
++	if (reset_min || reset_max) {
+ 		uclamp_reset_ignore_uclamp_min(curr);
++		if (!curr->uclamp[UCLAMP_MIN].active)
++			uclamp_rq_inc_id(rq, curr, UCLAMP_MIN);
++
+ 		uclamp_reset_ignore_uclamp_max(curr);
++		if (!curr->uclamp[UCLAMP_MAX].active)
++			uclamp_rq_inc_id(rq, curr, UCLAMP_MAX);
+ 
+-		uclamp_rq_inc_id(rq, curr, UCLAMP_MIN);
+-		uclamp_rq_inc_id(rq, curr, UCLAMP_MAX);
++		/* Reset clamp idle holding when there is one RUNNABLE task */
++		if (rq->uclamp_flags & UCLAMP_FLAG_IDLE)
++			rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
+ 	}
+-
+-	/* Reset clamp idle holding when there is one RUNNABLE task */
+-	if (reset_filters && rq->uclamp_flags & UCLAMP_FLAG_IDLE)
+-		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
+ }
+ #else
+ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr) {}
+@@ -166,17 +181,46 @@ static inline void task_tick_uclamp(struct rq *rq, struct task_struct *curr) {}
+ 
+ void vh_scheduler_tick_pixel_mod(void *data, struct rq *rq)
+ {
++	struct task_struct *curr, *donor;
++	bool check_rt;
+ 	struct rq_flags rf;
++
+ 	rq_lock(rq, &rf);
+-	task_tick_uclamp(rq, rq->curr);
+-	__update_util_est_invariance(rq, rq->curr, true);
++	curr = rq->curr;
++	donor = rq->donor;
++	task_tick_uclamp(rq, donor);
++	if (task_on_rq_queued(donor) && !donor->se.sched_delayed)
++		__update_util_est_invariance(rq, donor, true);
++	check_rt = donor == curr && !task_is_blocked(donor) &&
++		   donor->prio > 0 && donor->prio < MAX_RT_PRIO;
+ 	rq_unlock(rq, &rf);
+ 
+ 	/* Check if an RT task needs to move to a better fitting CPU */
+-	check_migrate_rt_task(rq, rq->curr);
+-
+-	/* Should be really done when capacity change */
+-	update_auto_fits_capacity();
++	if (check_rt)
++		check_migrate_rt_task(rq, donor);
++
++	/* Only recompute when a CPU capacity or headroom mode changes */
++	{
++		static unsigned long last_cap[CONFIG_VH_SCHED_MAX_CPU_NR];
++		static bool last_auto_dvfs;
++		unsigned long cur_cap[CONFIG_VH_SCHED_MAX_CPU_NR];
++		bool cur_auto_dvfs = static_branch_likely(&auto_dvfs_headroom_enable);
++		bool changed = (cur_auto_dvfs != READ_ONCE(last_auto_dvfs));
++		int cpu;
++		int max_cpu = min(pixel_cpu_num, CONFIG_VH_SCHED_MAX_CPU_NR);
++
++		for (cpu = 0; cpu < max_cpu; cpu++) {
++			cur_cap[cpu] = capacity_orig_of(cpu);
++			if (cur_cap[cpu] != READ_ONCE(last_cap[cpu]))
++				changed = true;
++		}
++		if (unlikely(changed)) {
++			update_auto_fits_capacity();
++			for (cpu = 0; cpu < max_cpu; cpu++)
++				WRITE_ONCE(last_cap[cpu], cur_cap[cpu]);
++			WRITE_ONCE(last_auto_dvfs, cur_auto_dvfs);
++		}
++	}
+ 
+ 	/*
+ 	 * Update our performance counters for profiling per
+@@ -191,7 +235,8 @@ void vh_sched_switch_pixel_mod(void *data, bool preempt, struct task_struct *pre
+ {
+ 	struct rq *rq = task_rq(prev);
+ 
+-	if (task_is_running(prev))
++	if (task_is_running(prev) && task_on_rq_queued(prev) &&
++	    !prev->se.sched_delayed && !task_is_blocked(prev))
+ 		__update_util_est_invariance(rq, prev, rq->nr_running > 1);
+ }
+ 
+@@ -204,6 +249,9 @@ void rvh_enqueue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	if (p->se.sched_delayed && !(flags & ENQUEUE_DELAYED))
++		return;
++
+ 	if (static_branch_likely(&auto_dvfs_headroom_enable)) {
+ 		if (vg[get_vendor_group(p)].disable_util_est) {
+ 			WRITE_ONCE(p->se.avg.util_est, 0);
+@@ -236,6 +284,9 @@ void rvh_dequeue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	if (p->se.sched_delayed)
++		return;
++
+ #if IS_ENABLED(CONFIG_UCLAMP_STATS)
+ 	if (rq->nr_running == 1)
+ 		update_uclamp_stats(rq->cpu, rq_clock(rq));
+@@ -265,18 +316,22 @@ void rvh_set_cpus_allowed_by_task(void *data, const struct cpumask *cpu_valid_ma
+ 	int best_energy_cpu = -1;
+ 
+ 	cpumask_and(&valid_mask, cpu_valid_mask, new_mask);
++	if (cpumask_empty(&valid_mask) || task_is_blocked(p))
++		goto out;
+ 
+ 	/* find a cpu again for the running/runnable/waking tasks
+ 	 * if their current cpu are not allowed
+ 	 */
+-	if ((p->on_cpu || p->__state == TASK_WAKING || task_on_rq_queued(p)) &&
++	if ((p->on_cpu || READ_ONCE(p->__state) == TASK_WAKING || task_on_rq_queued(p)) &&
+ 		!cpumask_test_cpu(task_cpu(p), new_mask)) {
+ 		best_energy_cpu = find_energy_efficient_cpu(p, task_cpu(p), &valid_mask);
+ 
+-		if (best_energy_cpu != -1)
++		if (best_energy_cpu >= 0 && best_energy_cpu < nr_cpu_ids &&
++		    cpumask_test_cpu(best_energy_cpu, &valid_mask))
+ 			*dest_cpu = best_energy_cpu;
+ 	}
+ 
++out:
+ 	trace_set_cpus_allowed_by_task(p, &valid_mask, *dest_cpu);
+ 
+ 	return;
+@@ -370,38 +425,11 @@ static void set_performance_inheritance(struct task_struct *p, struct task_struc
+ 	}
+ 
+ 	if (type == VI_RTMUTEX)
+-		__task_rq_unlock(rq, &rf);
++		__task_rq_unlock(rq, p, &rf);
+ 	else
+ 		task_rq_unlock(rq, p, &rf);
+ }
+ 
+-void vh_binder_set_priority_pixel_mod(void *data, struct binder_transaction *t,
+-	struct task_struct *p)
+-{
+-	if (!t->is_nested)
+-		get_vendor_task_struct(p)->is_binder_task = true;
+-
+-	if (!t->from)
+-		return;
+-
+-	set_performance_inheritance(p, current, VI_BINDER);
+-}
+-
+-void vh_binder_restore_priority_pixel_mod(void *data, struct binder_transaction *t,
+-	struct task_struct *p)
+-{
+-	set_performance_inheritance(p, NULL, VI_BINDER);
+-}
+-
+-void vh_binder_proc_transaction_finish(void *data, struct binder_proc *proc,
+-		struct binder_transaction *t, struct task_struct *binder_th_task,
+-		bool pending_async, bool sync)
+-{
+-	if (binder_th_task && proc->default_priority.prio < NICE_TO_PRIO(0) &&
+-		proc->default_priority.prio >= NICE_TO_PRIO(-20))
+-		proc->default_priority.prio = NICE_TO_PRIO(0);
+-}
+-
+ void rvh_rtmutex_prepare_setprio_pixel_mod(void *data, struct task_struct *p,
+ 	struct task_struct *pi_task)
+ {
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+index 0ecf5880691c..49874f0ba457 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
+@@ -12,6 +12,7 @@
+ #include <kernel/sched/sched.h>
+ 
+ #include <linux/sched/cpufreq.h>
++#include <linux/energy_model.h>
+ #include <trace/events/power.h>
+ #include <linux/perf_event.h>
+ #include <linux/jiffies.h>
+@@ -24,6 +25,7 @@
+ #include "../../../../../devfreq/google/governor_memlat.h"
+ #include "sched_events.h"
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ 
+ #if IS_ENABLED(CONFIG_PIXEL_EM)
+ #include "../../include/pixel_em.h"
+@@ -128,9 +130,7 @@ extern unsigned int pmu_poll_time_ms;
+ 
+ static void pmu_poll_defer_work(u64 time);
+ 
+-#if IS_ENABLED(CONFIG_UCLAMP_TASK) && IS_ENABLED(CONFIG_FAIR_GROUP_SCHED)
+-extern unsigned long cpu_util_cfs_group_mod(int cpu);
+-#else
++#if !IS_ENABLED(CONFIG_UCLAMP_TASK) || !IS_ENABLED(CONFIG_FAIR_GROUP_SCHED)
+ #define cpu_util_cfs_group_mod cpu_util_cfs
+ #endif
+ 
+@@ -142,11 +142,9 @@ unsigned int map_scaling_freq(int cpu, unsigned int freq)
+ }
+ 
+ #if !IS_ENABLED(CONFIG_TICK_DRIVEN_LATGOV)
+-extern int get_ev_data(int cpu, unsigned long *inst, unsigned long *cyc,
+-			unsigned long *stall, unsigned long *l2_cachemiss,
+-			unsigned long *l3_cachemiss, unsigned long *mem_stall,
+-			unsigned long *l2_cache_wb, unsigned long *l3_cache_access,
+-			unsigned long *mem_count, unsigned long *cpu_freq);
++extern int get_ev_data(int cpu, int inst_ev, int cyc_ev, int stall_ev, int cachemiss_ev,
++			unsigned long *inst, unsigned long *cyc,
++			unsigned long *stall, unsigned long *cachemiss);
+ #endif
+ 
+ /************************ Governor internals ***********************/
+@@ -231,6 +229,7 @@ static inline void sugov_update_response_time_mult(struct sugov_policy *sg_polic
+ 						   bool reset_defaults)
+ {
+ 	unsigned long mult;
++	unsigned int resp_ms;
+ 	int cpu;
+ 
+ 	if (reset_defaults) {
+@@ -247,8 +246,14 @@ static inline void sugov_update_response_time_mult(struct sugov_policy *sg_polic
+ 		sg_policy->freq_response_time_ms = new_response_time_ms;
+ 	}
+ 
++	resp_ms = READ_ONCE(sg_policy->tunables->response_time_ms);
++	if (!resp_ms)
++		resp_ms = sg_policy->freq_response_time_ms;
++	if (!resp_ms)
++		return;
++
+ 	mult = sg_policy->freq_response_time_ms * SCHED_CAPACITY_SCALE;
+-	mult /=	sg_policy->tunables->response_time_ms;
++	mult /= resp_ms;
+ 
+ 	if (SCHED_WARN_ON(!mult))
+ 		mult = SCHED_CAPACITY_SCALE;
+@@ -373,7 +378,6 @@ static bool check_sg_policy_initialized(void)
+ 		policy = cpufreq_cpu_get(cpu);
+ 		if (!policy) {
+ 			pr_err("no cpufreq policy for cpu %d\n", cpu);
+-			cpufreq_cpu_put(policy);
+ 			return false;
+ 		}
+ 
+@@ -432,25 +436,29 @@ void update_uclamp_stats(int cpu, u64 time)
+ 	/* uclamp min is in effect */
+ 	if (util_diff_min > 0) {
+ 		stats->last_min_in_effect = true;
+-		stats->last_util_diff_min_index = ((util_diff_min * 100) >> SCHED_CAPACITY_SHIFT)
+-						  / UCLAMP_STATS_STEP;
++		stats->last_util_diff_min_index = min_t(unsigned int,
++			((util_diff_min * 100) >> SCHED_CAPACITY_SHIFT) / UCLAMP_STATS_STEP,
++			UCLAMP_STATS_SLOTS - 1);
+ 	} else
+ 		stats->last_min_in_effect = false;
+ 
+ 	/* uclamp max is in effect */
+ 	if (util_diff_max > 0) {
+ 		stats->last_max_in_effect = true;
+-		stats->last_util_diff_max_index = ((util_diff_max * 100) >> SCHED_CAPACITY_SHIFT)
+-						  / UCLAMP_STATS_STEP;
++		stats->last_util_diff_max_index = min_t(unsigned int,
++			((util_diff_max * 100) >> SCHED_CAPACITY_SHIFT) / UCLAMP_STATS_STEP,
++			UCLAMP_STATS_SLOTS - 1);
+ 	} else
+ 		stats->last_max_in_effect = false;
+ 
+ 	stats->time_in_state_min[stats->last_uclamp_min_index] += delta_ns;
+ 	stats->time_in_state_max[stats->last_uclamp_max_index] += delta_ns;
+-	stats->last_uclamp_min_index = (((uclamp_min + UCLAMP_STATS_STEP) *
+-				100) >> SCHED_CAPACITY_SHIFT) / UCLAMP_STATS_STEP;
+-	stats->last_uclamp_max_index = (((uclamp_max + UCLAMP_STATS_STEP) *
+-				100) >> SCHED_CAPACITY_SHIFT) / UCLAMP_STATS_STEP;
++	stats->last_uclamp_min_index = min_t(unsigned int,
++		(((uclamp_min + UCLAMP_STATS_STEP) * 100) >> SCHED_CAPACITY_SHIFT) /
++		UCLAMP_STATS_STEP, UCLAMP_STATS_SLOTS - 1);
++	stats->last_uclamp_max_index = min_t(unsigned int,
++		(((uclamp_max + UCLAMP_STATS_STEP) * 100) >> SCHED_CAPACITY_SHIFT) /
++		UCLAMP_STATS_STEP, UCLAMP_STATS_SLOTS - 1);
+ out:
+ 	spin_unlock_irqrestore(&stats->lock, flags);
+ }
+@@ -523,8 +531,9 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
+ 	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
+ 		return false;
+ 
+-	if (unlikely(sg_policy->limits_changed)) {
+-		sg_policy->limits_changed = false;
++	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
++		WRITE_ONCE(sg_policy->limits_changed, false);
++		smp_mb();
+ 		sg_policy->need_freq_update = true;
+ 		return true;
+ 	}
+@@ -555,6 +564,10 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
+ 	 * Also we are not going to update update_min_rate_limit_ns, so the minimal
+ 	 * rate limit is still the min(down_rate_delay_ns, up_rate_delay_ns).
+ 	 */
++	if (next_freq >= sg_policy->next_freq || !sg_policy->next_freq ||
++	    !sg_policy->down_rate_limit_scale_pow)
++		return false;
++
+ 	comp = sg_policy->down_rate_delay_ns * next_freq;
+ 	for (i = 0; i < sg_policy->down_rate_limit_scale_pow - 1; i++) {
+ 		comp = comp / sg_policy->next_freq * next_freq;
+@@ -602,6 +615,9 @@ static inline void get_scaling_target_and_freq(int cpu, unsigned int next_freq,
+ 			struct pixel_em_opp *opp;
+ 			int i;
+ 
++			if (!cluster || !cluster->num_opps)
++				return;
++
+ 			if (cluster->frequency_scaling_target != -1 &&
+ 			    cluster->frequency_scaling_table) {
+ 				*target_cpu = cluster->frequency_scaling_target;
+@@ -615,6 +631,7 @@ static inline void get_scaling_target_and_freq(int cpu, unsigned int next_freq,
+ 				if (opp->freq >= next_freq)
+ 					break;
+ 			}
++			opp = &cluster->opps[min(i, cluster->num_opps - 1)];
+ 
+ 			*scaling_freq = opp->scaling_freq;
+ 		}
+@@ -1090,15 +1107,19 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
+ static void update_avg_real_cap_cluster(struct cpufreq_policy *policy)
+ {
+ 	unsigned int j;
++
++	rcu_read_lock();
+ 	for_each_cpu(j, policy->cpus) {
+-		struct task_struct *curr = cpu_rq(j)->curr;
+-		struct vendor_task_struct *vcurr = get_vendor_task_struct(curr);
+-		if (vcurr->adpf_adj) {
+-			get_task_struct(curr);
++		struct task_struct *curr = READ_ONCE(cpu_rq(j)->curr);
++		struct vendor_task_struct *vcurr;
++
++		if (!curr)
++			continue;
++		vcurr = get_vendor_task_struct(curr);
++		if (vcurr->adpf_adj)
+ 			update_task_real_cap(curr);
+-			put_task_struct(curr);
+-		}
+ 	}
++	rcu_read_unlock();
+ }
+ 
+ static void
+@@ -1292,6 +1313,10 @@ void pmu_poll_disable(void)
+ 
+ 		while (cpu < pixel_cpu_num) {
+ 			policy = cpufreq_cpu_get(cpu);
++			if (!policy) {
++				cpu++;
++				continue;
++			}
+ 			sg_policy = policy->governor_data;
+ 
+ 			if (sg_policy)
+@@ -1305,6 +1330,7 @@ void pmu_poll_disable(void)
+ 		}
+ 
+ 		spin_lock(&pmu_poll_enable_lock);
++		pmu_poll_in_progress = false;
+ 		pmu_poll_cancelling = false;
+ 	}
+ 
+@@ -1320,21 +1346,24 @@ static void pmu_limit_work(struct kthread_work *work)
+ 	u64 lcpi = 0, spc = 0;
+ 	unsigned int next_max_freq;
+ 	unsigned long inst, cyc, stall, l3_cachemiss, mem_stall;
+-	unsigned long cpu_freq;
+ 	unsigned long flags;
+ 	bool pmu_throttle = false;
++	bool pmu_checked;
+ 
+ #if IS_ENABLED(CONFIG_TICK_DRIVEN_LATGOV)
+ 	struct gs_cpu_perf_data perf_data;
+-#else
+-	unsigned long l2_cache_wb, l2_cachemiss, l3_cache_access, mem_count;
+ #endif
+ 
+ 	while (cpu < pixel_cpu_num) {
+ 		policy = cpufreq_cpu_get(cpu);
++		if (!policy) {
++			cpu++;
++			continue;
++		}
+ 		sg_policy = policy->governor_data;
+ 		next_max_freq = policy->cpuinfo.max_freq;
+ 		pmu_throttle = false;
++		pmu_checked = false;
+ 
+ 		// If pmu_limit_enable is not set, or policy max is lower than pum limit freq,
+ 		// such as under thermal throttling, we don't need to call freq_qos_update_request
+@@ -1370,27 +1399,31 @@ static void pmu_limit_work(struct kthread_work *work)
+ 			}
+ 
+ 			cyc = perf_data.perf_ev_last_delta[PERF_CYCLE_IDX];
+-			cpu_freq = cyc / perf_data.time_delta_us;
+ 			l3_cachemiss = perf_data.perf_ev_last_delta[PERF_L3_CACHE_MISS_IDX];
+ 			inst = perf_data.perf_ev_last_delta[PERF_INST_IDX];
+ 			mem_stall = perf_data.perf_ev_last_delta[PERF_STALL_BACKEND_MEM_IDX];
+ 			stall = 0;
+ #else
+-			ret = get_ev_data(ccpu, &inst, &cyc, &stall, &l2_cachemiss,
+-					  &l3_cachemiss, &mem_stall, &l2_cache_wb,
+-					  &l3_cache_access, &mem_count, &cpu_freq);
++			ret = get_ev_data(ccpu, 0x08, 0x11, 0x24, 0x2a,
++					  &inst, &cyc, &stall, &l3_cachemiss);
+ 
+ 			if (ret) {
+ 				sg_policy->tunables->pmu_limit_enable = false;
+ 				pr_err_ratelimited("pmu ev_data read fail\n");
+ 				goto update_next_max_freq;
+ 			}
++			mem_stall = stall;
+ #endif
+ 
+ 			if (inst == 0 || cyc == 0) {
+-				pr_err_ratelimited("pmu read fail for cpu %d\n", ccpu);
+-				goto update_next_max_freq;
++				/*
++				 * An idle CPU can have zero deltas over the sample
++				 * interval. Skip it and evaluate the active CPUs in
++				 * this policy instead of treating it as an error.
++				 */
++				continue;
+ 			}
++			pmu_checked = true;
+ 
+ 			lcpi = l3_cachemiss * 1000 / inst;
+ 			spc = mem_stall * 100 / cyc;
+@@ -1412,6 +1445,9 @@ static void pmu_limit_work(struct kthread_work *work)
+ 			}
+ 		}
+ 
++		if (!pmu_checked)
++			goto update_next_max_freq;
++
+ 		next_max_freq = sg_policy->tunables->limit_frequency;
+ 		pmu_throttle = true;
+ 
+@@ -1428,7 +1464,9 @@ static void pmu_limit_work(struct kthread_work *work)
+ 		cpufreq_cpu_put(policy);
+ 	}
+ 
++	spin_lock_irqsave(&pmu_poll_enable_lock, flags);
+ 	pmu_poll_in_progress = false;
++	spin_unlock_irqrestore(&pmu_poll_enable_lock, flags);
+ 
+ 	return;
+ }
+@@ -1437,6 +1475,9 @@ static void pmu_poll_defer_work(u64 time)
+ {
+ 	u64 delta_ms;
+ 
++	if (likely(!READ_ONCE(pmu_poll_enabled)))
++		return;
++
+ 	if (!spin_trylock(&pmu_poll_enable_lock))
+ 		return;
+ 
+@@ -1470,7 +1511,6 @@ static inline struct sugov_tunables *to_sugov_tunables(struct gov_attr_set *attr
+ 
+ static DEFINE_MUTEX(min_rate_lock);
+ 
+-
+ static void update_min_rate_limit_ns(struct sugov_policy *sg_policy)
+ {
+ 	mutex_lock(&min_rate_lock);
+@@ -1584,16 +1624,17 @@ response_time_ms_store(struct gov_attr_set *attr_set, const char *buf, size_t co
+ 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+ 	struct sugov_policy *sg_policy;
+ 	int response_time_ms;
++	unsigned int val;
+ 
+ 	if (kstrtoint(buf, 10, &response_time_ms))
+ 		return -EINVAL;
+ 
+-	tunables->response_time_ms = response_time_ms;
+-
+ 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
+ 		if (sg_policy->tunables == tunables) {
+-			if (response_time_ms <= 0)
+-				tunables->response_time_ms = sg_policy->freq_response_time_ms;
++			val = response_time_ms <= 0 ?
++				sg_policy->freq_response_time_ms :
++				(unsigned int)response_time_ms;
++			WRITE_ONCE(tunables->response_time_ms, val);
+ 
+ 			sugov_update_response_time_mult(sg_policy, sugov_em_profile_changed(sg_policy));
+ 			break;
+@@ -1609,12 +1650,16 @@ static ssize_t response_time_ms_nom_show(struct gov_attr_set *attr_set, char *bu
+ {
+ 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+ 	struct sugov_policy *sg_policy;
++	unsigned int freq_response_time_ms = 0;
+ 
+-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+-		if (sg_policy->tunables == tunables)
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		if (sg_policy->tunables == tunables) {
++			freq_response_time_ms = sg_policy->freq_response_time_ms;
+ 			break;
++		}
++	}
+ 
+-	return sprintf(buf, "%u\n", sg_policy->freq_response_time_ms);
++	return sprintf(buf, "%u\n", freq_response_time_ms);
+ }
+ 
+ static struct governor_attr response_time_ms_nom = __ATTR_RO(response_time_ms_nom);
+@@ -1640,7 +1685,6 @@ static ssize_t lcpi_threshold_store(struct gov_attr_set *attr_set, const char *b
+ }
+ static struct governor_attr lcpi_threshold = __ATTR_RW(lcpi_threshold);
+ 
+-
+ static ssize_t spc_threshold_show(struct gov_attr_set *attr_set, char *buf)
+ {
+ 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+@@ -1662,7 +1706,6 @@ static ssize_t spc_threshold_store(struct gov_attr_set *attr_set, const char *bu
+ }
+ static struct governor_attr spc_threshold = __ATTR_RW(spc_threshold);
+ 
+-
+ static ssize_t limit_frequency_show(struct gov_attr_set *attr_set, char *buf)
+ {
+ 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+@@ -1674,20 +1717,27 @@ static ssize_t limit_frequency_store(struct gov_attr_set *attr_set, const char *
+ {
+ 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+ 	struct sugov_policy *sg_policy;
+-	struct cpufreq_policy *policy;
++	struct cpufreq_policy *policy = NULL;
+ 	int index;
+ 	unsigned int val;
+ 
+ 	if (kstrtouint(buf, 0, &val))
+ 		return -EINVAL;
+ 
+-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+-		if (sg_policy->tunables == tunables)
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		if (sg_policy->tunables == tunables) {
++			policy = sg_policy->policy;
+ 			break;
++		}
++	}
+ 
+-	policy = sg_policy->policy;
++	if (!policy)
++		return -ENODEV;
+ 
+-	index = cpufreq_frequency_table_target(policy, val, CPUFREQ_RELATION_H);
++	index = cpufreq_frequency_table_target(policy, val, policy->min,
++					       policy->max, CPUFREQ_RELATION_H);
++	if (index < 0)
++		return index;
+ 	tunables->limit_frequency = policy->freq_table[index].frequency;
+ 
+ 	return count;
+@@ -1768,7 +1818,6 @@ static void sugov_policy_free(struct sugov_policy *sg_policy)
+ 	kfree(sg_policy);
+ }
+ 
+-
+ static void pmu_poll_irq_work(struct irq_work *irq_work)
+ {
+ 	kthread_queue_work(&pmu_worker, &pmu_work);
+@@ -1938,17 +1987,19 @@ static int sugov_init(struct cpufreq_policy *policy)
+ 
+ 	sugov_update_response_time_mult(sg_policy, true);
+ 
+-
+-	freq_qos_add_request(&policy->constraints, &sg_policy->pmu_max_freq_req,
+-			     FREQ_QOS_MAX, policy->cpuinfo.max_freq);
+-
+ 	ret = kobject_init_and_add(&tunables->attr_set.kobj, &sugov_tunables_ktype,
+ 				   get_governor_parent_kobj(policy), "%s",
+ 				   sched_pixel_gov.name);
+ 	if (ret)
+ 		goto fail;
+ 
++	ret = freq_qos_add_request(&policy->constraints, &sg_policy->pmu_max_freq_req,
++				   FREQ_QOS_MAX, policy->cpuinfo.max_freq);
++	if (ret < 0)
++		goto fail;
++
+ out:
++	em_rebuild_sched_domains();
+ 	mutex_unlock(&global_tunables_lock);
+ 	return 0;
+ 
+@@ -1993,6 +2044,7 @@ static void sugov_exit(struct cpufreq_policy *policy)
+ 	sugov_kthread_stop(sg_policy);
+ 	sugov_policy_free(sg_policy);
+ 	cpufreq_disable_fast_switch(policy);
++	em_rebuild_sched_domains();
+ }
+ 
+ static int sugov_start(struct cpufreq_policy *policy)
+@@ -2084,7 +2136,8 @@ static void sugov_limits(struct cpufreq_policy *policy)
+ 		mutex_unlock(&sg_policy->work_lock);
+ 	}
+ 
+-	sg_policy->limits_changed = true;
++	smp_wmb();
++	WRITE_ONCE(sg_policy->limits_changed, true);
+ }
+ 
+ struct cpufreq_governor sched_pixel_gov = {
+@@ -2097,3 +2150,26 @@ struct cpufreq_governor sched_pixel_gov = {
+ 	.stop			= sugov_stop,
+ 	.limits			= sugov_limits,
+ };
++
++void rvh_build_perf_domains_pixel_mod(void *data, bool *eas_check)
++{
++	int cpu;
++
++	for_each_cpu(cpu, cpu_active_mask) {
++		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
++		struct cpufreq_governor *gov;
++		bool ok;
++
++		if (!policy)
++			return;
++
++		gov = READ_ONCE(policy->governor);
++		ok = gov && (gov == &sched_pixel_gov ||
++			     !strcmp(gov->name, "schedutil"));
++		cpufreq_cpu_put(policy);
++		if (!ok)
++			return;
++	}
++
++	*eas_check = true;
++}
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+index 6e9416b7b6b0..56a8fc6c5e42 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/fair.c
+@@ -17,6 +17,7 @@
+ #include <uapi/linux/sched/types.h>
+ 
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ #include "sched_events.h"
+ 
+ #if IS_ENABLED(CONFIG_PIXEL_EM)
+@@ -29,12 +30,11 @@ raw_spinlock_t vendor_sched_pixel_em_lock;
+ EXPORT_SYMBOL_GPL(vendor_sched_pixel_em_lock);
+ #endif
+ 
+-extern inline void update_misfit_status(struct task_struct *p, struct rq *rq);
++extern void update_misfit_status(struct task_struct *p, struct rq *rq);
+ 
+ #if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+ extern int ___update_load_sum(u64 now, struct sched_avg *sa,
+ 			  unsigned long load, unsigned long runnable, int running);
+-extern void ___update_load_avg(struct sched_avg *sa, unsigned long load);
+ 
+ static struct vendor_util_group_property ug[UG_MAX];
+ struct vendor_cfs_util vendor_cfs_util[UG_MAX][CONFIG_VH_SCHED_MAX_CPU_NR];
+@@ -85,7 +85,6 @@ unsigned int vh_sched_latency_ns;
+ unsigned long schedutil_cpu_util_pixel_mod(int cpu, unsigned long util_cfs,
+ 				 unsigned long max, enum cpu_util_type type,
+ 				 struct task_struct *p);
+-unsigned int map_scaling_freq(int cpu, unsigned int freq);
+ 
+ extern void rvh_uclamp_eff_get_pixel_mod(void *data, struct task_struct *p, enum uclamp_id clamp_id,
+ 					 struct uclamp_se *uclamp_max, struct uclamp_se *uclamp_eff,
+@@ -135,7 +134,7 @@ static unsigned long capacity_curr_of(int cpu)
+ /* Runqueue only has SCHED_IDLE tasks enqueued */
+ static int sched_idle_rq(struct rq *rq)
+ {
+-	return unlikely(rq->nr_running == rq->cfs.idle_h_nr_running &&
++	return unlikely(rq->nr_running == rq->cfs.h_nr_idle &&
+ 			rq->nr_running);
+ }
+ 
+@@ -195,17 +194,15 @@ u64 sched_slice(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 
+ void set_next_buddy(struct sched_entity *se)
+ {
+-	/* a delayed entity is asleep; EEVDF never picks it as ->next */
+-	if (se->sched_delayed)
++	/*
++	 * ACK 7.3 flat pick only reads ->next on the root cfs_rq and expects
++	 * a runnable, non-delayed task entity.
++	 */
++	if (SCHED_WARN_ON(!se->on_rq) || se->sched_delayed ||
++	    !entity_is_task(se) || se_is_idle(se))
+ 		return;
+ 
+-	for_each_sched_entity(se) {
+-		if (SCHED_WARN_ON(!se->on_rq))
+-			return;
+-		if (se_is_idle(se))
+-			return;
+-		cfs_rq_of(se)->next = se;
+-	}
++	rq_of(cfs_rq_of(se))->cfs.next = se;
+ }
+ 
+ static inline unsigned int
+@@ -277,7 +274,6 @@ unsigned int uclamp_rq_max_value(struct rq *rq, enum uclamp_id clamp_id,
+ 	return uclamp_idle_value(rq, clamp_id, clamp_value);
+ }
+ 
+-
+ /*
+  * When a task is enqueued on a rq, the clamp bucket currently defined by the
+  * task's uclamp::bucket_id is refcounted on that rq. This also immediately
+@@ -288,7 +284,7 @@ unsigned int uclamp_rq_max_value(struct rq *rq, enum uclamp_id clamp_id,
+  * This "local max aggregation" allows to track the exact "requested" value
+  * for each bucket when all its RUNNABLE tasks require the same clamp.
+  */
+-inline void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
++void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
+ 			     enum uclamp_id clamp_id)
+ {
+ 	struct uclamp_rq *uc_rq = &rq->uclamp[clamp_id];
+@@ -297,9 +293,6 @@ inline void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
+ 
+ 	lockdep_assert_rq_held(rq);
+ 
+-	if(SCHED_WARN_ON(!uclamp_is_used()))
+-		return;
+-
+ 	/* Update task effective clamp */
+ 	p->uclamp[clamp_id] = uclamp_eff_get(p, clamp_id);
+ 
+@@ -329,7 +322,7 @@ inline void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
+  * always valid. If it's detected they are not, as defensive programming,
+  * enforce the expected state and warn.
+  */
+-inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
++void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
+ 			     enum uclamp_id clamp_id)
+ {
+ 	struct uclamp_rq *uc_rq = &rq->uclamp[clamp_id];
+@@ -340,9 +333,6 @@ inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
+ 
+ 	lockdep_assert_rq_held(rq);
+ 
+-	if(SCHED_WARN_ON(!uclamp_is_used()))
+-		return;
+-
+ 	/*
+ 	 * If sched_uclamp_used was enabled after task @p was enqueued,
+ 	 * we could end up with unbalanced call to uclamp_rq_dec_id().
+@@ -404,7 +394,7 @@ prio_changed_fair(struct rq *rq, struct task_struct *p, int oldprio)
+ 	if (!task_on_rq_queued(p))
+ 		return;
+ 
+-	if (rq->cfs.nr_running == 1)
++	if (rq->cfs.h_nr_queued == 1)
+ 		return;
+ 
+ 	/*
+@@ -412,7 +402,7 @@ prio_changed_fair(struct rq *rq, struct task_struct *p, int oldprio)
+ 	 * our priority decreased, or if we are not currently running on
+ 	 * this runqueue and our priority is higher than the current's
+ 	 */
+-	if (task_current(rq, p)) {
++	if (task_current_donor(rq, p)) {
+ 		if (p->prio > oldprio)
+ 			resched_curr(rq);
+ 	} else
+@@ -544,7 +534,8 @@ void init_vendor_group_data(void)
+ 
+ 			vendor_cfs_util[group][j].avg.util_avg += READ_ONCE(p->se.avg.util_avg);
+ 			vendor_cfs_util[group][j].avg.util_sum += READ_ONCE(p->se.avg.util_sum);
+-			vendor_cfs_util[group][j].util_est += _task_util_est(p);
++			if (!p->se.sched_delayed)
++				vendor_cfs_util[group][j].util_est += _task_util_est(p);
+ 		}
+ 		rq_unlock_irqrestore(rq, &rf);
+ 	}
+@@ -563,11 +554,13 @@ void init_pixel_em(void)
+ /* This function is called when tasks migrate among vendor groups */
+ void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned int new)
+ {
++	struct vendor_task_struct *vp = get_vendor_task_struct(p);
+ 	int cpu = task_cpu(p);
+ 	unsigned long irqflags;
+ 	unsigned long util_avg, util_sum;
+-	unsigned long util_est;
++	unsigned long util_est = 0;
+ 	int old_mapping, new_mapping;
++	bool runnable_on_rq;
+ 
+ 	old_mapping = get_utilization_group(p, old);
+ 	new_mapping = get_utilization_group(p, new);
+@@ -575,27 +568,26 @@ void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned
+ 	if (old_mapping == new_mapping)
+ 		return;
+ 
+-	if (old_mapping == UG_BG) {
+-		util_avg = min(vendor_cfs_util[old_mapping][cpu].avg.util_avg, p->se.avg.util_avg);
+-		util_sum = min(vendor_cfs_util[old_mapping][cpu].avg.util_sum, p->se.avg.util_sum);
+-
+-	} else {
+-		util_avg = p->se.avg.util_avg;
+-		util_sum = p->se.avg.util_sum;
+-	}
+-
+-	if (likely(sched_feat(UTIL_EST)))
+-		util_est = min(vendor_cfs_util[old_mapping][cpu].util_est, _task_util_est(p));
++	runnable_on_rq = READ_ONCE(p->on_rq) && !READ_ONCE(p->se.sched_delayed);
+ 
+ 	//remove util from old group
+ 	raw_spin_lock_irqsave(&vendor_cfs_util[old_mapping][cpu].lock, irqflags);
+ 	if (old_mapping == UG_BG) {
++		util_avg = min(vendor_cfs_util[old_mapping][cpu].avg.util_avg, p->se.avg.util_avg);
++		util_sum = min(vendor_cfs_util[old_mapping][cpu].avg.util_sum, p->se.avg.util_sum);
+ 		vendor_cfs_util[old_mapping][cpu].avg.util_avg -= util_avg;
+ 		vendor_cfs_util[old_mapping][cpu].avg.util_sum -= util_sum;
++	} else {
++		util_avg = p->se.avg.util_avg;
++		util_sum = p->se.avg.util_sum;
+ 	}
+ 	if (likely(sched_feat(UTIL_EST))) {
+-		if (p->on_rq)
++		if (runnable_on_rq) {
++			util_est = min_t(unsigned long,
++					 vendor_cfs_util[old_mapping][cpu].util_est,
++					 READ_ONCE(vp->util_est_enqueued));
+ 			vendor_cfs_util[old_mapping][cpu].util_est -= util_est;
++		}
+ 	}
+ 	raw_spin_unlock_irqrestore(&vendor_cfs_util[old_mapping][cpu].lock, irqflags);
+ 
+@@ -606,8 +598,10 @@ void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned
+ 		vendor_cfs_util[new_mapping][cpu].avg.util_sum += util_sum;
+ 	}
+ 	if (likely(sched_feat(UTIL_EST))) {
+-		if (p->on_rq)
++		if (runnable_on_rq) {
+ 			vendor_cfs_util[new_mapping][cpu].util_est += util_est;
++			WRITE_ONCE(vp->util_est_enqueued, util_est);
++		}
+ 	}
+ 	raw_spin_unlock_irqrestore(&vendor_cfs_util[new_mapping][cpu].lock, irqflags);
+ }
+@@ -618,13 +612,14 @@ static inline void update_vendor_group_util(u64 now, struct cfs_rq *cfs_rq,
+ {
+ 	int curr_group = -1, se_group = get_utilization_group(task_of(se),
+ 							      get_vendor_group(task_of(se)));
++	struct sched_entity *curr = cfs_rq->h_curr;
+ 	struct sched_avg *sa;
+ 	unsigned long removed_util, irqflags;
+ 	u32 divider;
+ 
+-	if (cfs_rq->curr && entity_is_task(cfs_rq->curr))
+-		curr_group = get_utilization_group(task_of(cfs_rq->curr),
+-						   get_vendor_group(task_of(cfs_rq->curr)));
++	if (curr && entity_is_task(curr))
++		curr_group = get_utilization_group(task_of(curr),
++						   get_vendor_group(task_of(curr)));
+ 
+ 	sa = &vendor_cfs_util[UG_BG][cfs_rq->rq->cpu].avg;
+ 	if (vendor_cfs_util[UG_BG][cfs_rq->rq->cpu].util_removed) {
+@@ -653,7 +648,7 @@ static inline void update_vendor_group_util_blocked(u64 now, struct rq *rq)
+ 	struct sched_avg *sa;
+ 
+ 	sa = &vendor_cfs_util[UG_BG][rq->cpu].avg;
+-	if ((available_idle_cpu(rq->cpu) || task_is_realtime(rq->curr)) &&
++	if ((available_idle_cpu(rq->cpu) || task_is_realtime(rq->donor)) &&
+ 	    (sa->util_avg != 0 || sa->util_sum != 0)) {
+ 		raw_spin_lock_irqsave(&vendor_cfs_util[UG_BG][rq->cpu].lock, irqflags);
+ 		if (___update_load_sum(now, sa, 0, 0, 0))
+@@ -801,7 +796,7 @@ static inline unsigned long cpu_vendor_group_util_est(int cpu, bool with, struct
+ 
+ #if IS_ENABLED(CONFIG_UCLAMP_TASK) && IS_ENABLED(CONFIG_FAIR_GROUP_SCHED)
+ #if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+-unsigned long __always_inline cpu_util_cfs_group_mod(int cpu)
++unsigned long cpu_util_cfs_group_mod(int cpu)
+ {
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		return max(cpu_vendor_group_util(cpu, false, NULL),
+@@ -848,7 +843,7 @@ unsigned long cpu_util_cfs_group_mod(int cpu)
+ 		// TODO: right now the limit of util_est is per task
+ 		// consider to make it per group.
+ 		util = max_t(unsigned long, util,
+-			     READ_ONCE(rq->cfs.avg.util_est.enqueued));
++			     READ_ONCE(rq->cfs.avg.util_est));
+ 	}
+ 
+ 	return util;
+@@ -889,8 +884,9 @@ static inline unsigned long get_group_util(int cpu, struct task_struct *p, unsig
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		unsigned long util_est = vendor_cfs_util[group][cpu].util_est;
+ 
+-		if (subtract && unlikely(task_on_rq_queued(p) || current == p))
+-		lsub_positive(&util_est, _task_util_est(p));
++		if (subtract &&
++		    unlikely((task_on_rq_queued(p) && !p->se.sched_delayed) || current == p))
++			lsub_positive(&util_est, _task_util_est(p));
+ 
+ 		util = max(util, util_est);
+ 	}
+@@ -900,7 +896,7 @@ static inline unsigned long get_group_util(int cpu, struct task_struct *p, unsig
+ #else
+ static unsigned long group_util_without(int cpu, struct task_struct *p, unsigned long max)
+ {
+-	unsigned long util = READ_ONCE(task_group(p)->cfs_rq[cpu]->avg.util_avg);
++	unsigned long util = READ_ONCE(tg_cfs_rq(task_group(p), cpu)->avg.util_avg);
+ 
+ 	if (cpu != task_cpu(p) || !READ_ONCE(p->se.avg.last_update_time))
+ 		goto out;
+@@ -928,7 +924,7 @@ static unsigned long cpu_util_without(int cpu, struct task_struct *p, unsigned l
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		unsigned long estimated;
+ 
+-		if (unlikely(task_on_rq_queued(p) || current == p)) {
++		if (unlikely((task_on_rq_queued(p) && !p->se.sched_delayed) || current == p)) {
+ 			estimated = cpu_vendor_group_util_est(cpu, false, p);
+ 		} else {
+ 			estimated = cpu_vendor_group_util_est(cpu, false, NULL);
+@@ -980,7 +976,7 @@ static unsigned long cpu_util_without(int cpu, struct task_struct *p, unsigned l
+ 	 */
+ 	if (sched_feat(UTIL_EST)) {
+ 		unsigned int estimated =
+-			READ_ONCE(cfs_rq->avg.util_est.enqueued);
++			READ_ONCE(cfs_rq->avg.util_est);
+ 
+ 		/*
+ 		 * Despite the following checks we still have a small window
+@@ -1091,7 +1087,6 @@ static unsigned long cpu_util_next(int cpu, struct task_struct *p, int dst_cpu)
+ 	else
+ 		util = cpu_vendor_group_util(cpu, false, NULL);
+ 
+-
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		unsigned long estimated;
+ 
+@@ -1150,7 +1145,7 @@ static unsigned long cpu_util_next(int cpu, struct task_struct *p, int dst_cpu)
+ 		util = max_t(long, READ_ONCE(rq->cfs.avg.util_avg) - unclamped_util + util, 0);
+ 
+ 	if (sched_feat(UTIL_EST)) {
+-		util_est = READ_ONCE(rq->cfs.avg.util_est.enqueued);
++		util_est = READ_ONCE(rq->cfs.avg.util_est);
+ 
+ 		if (dst_cpu == cpu)
+ 			util_est += _task_util_est(p);
+@@ -1170,8 +1165,12 @@ static inline unsigned long get_wakeup_energy(int cpu, int opp_level)
+ 	unsigned long irqflags;
+ 	raw_spin_lock_irqsave(&vendor_sched_pixel_em_lock, irqflags);
+ 	idle_em_snapshot = READ_ONCE(vendor_sched_pixel_idle_em);
+-	if (idle_em_snapshot) {
+-		energy = idle_em_snapshot->cpu_to_cluster[cpu]->idle_opps[opp_level].energy;
++	if (idle_em_snapshot && cpu >= 0 && cpu < pixel_cpu_num &&
++	    idle_em_snapshot->cpu_to_cluster[cpu]) {
++		struct pixel_em_cluster *cluster = idle_em_snapshot->cpu_to_cluster[cpu];
++
++		if (opp_level >= 0 && opp_level < cluster->num_opps)
++			energy = cluster->idle_opps[opp_level].energy;
+ 	}
+ 	raw_spin_unlock_irqrestore(&vendor_sched_pixel_em_lock, irqflags);
+ 	return energy;
+@@ -1179,7 +1178,9 @@ static inline unsigned long get_wakeup_energy(int cpu, int opp_level)
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_PIXEL_EM_VOLTAGE_SCALING)
+-static void energy_voltage_scaling(unsigned long *energy)
++static void energy_voltage_scaling(unsigned long *energy,
++				   const int *voltage_levels,
++				   const unsigned long *cluster_energies)
+ {
+ 
+ 	unsigned long scaled_energy;
+@@ -1191,17 +1192,21 @@ static void energy_voltage_scaling(unsigned long *energy)
+ 		struct pixel_em_profile *profile = READ_ONCE(*profile_ptr_snapshot);
+ 		if (profile) {
+ 			struct pixel_em_cluster *source_cluster, *target_cluster;
+-			int i, j;
++			int i, j, target_id;
+ 			unsigned long scaling_factor;
+ 
+-			for (cluster_id = 0; cluster_id < profile->num_clusters; cluster_id++) {
++			for (cluster_id = 0; cluster_id < profile->num_clusters &&
++			     cluster_id < CONFIG_VH_SCHED_MAX_CPU_NR; cluster_id++) {
+ 				source_cluster = &profile->clusters[cluster_id];
+ 				if (source_cluster->voltage_scaling_target != -1) {
+ 					target_cluster = profile->cpu_to_cluster[source_cluster->
+ 							 voltage_scaling_target];
++					target_id = target_cluster - profile->clusters;
++					if (target_id < 0 || target_id >= CONFIG_VH_SCHED_MAX_CPU_NR)
++						continue;
+ 
+-					i = source_cluster->voltage_level;
+-					j = target_cluster->voltage_level;
++					i = voltage_levels[cluster_id];
++					j = voltage_levels[target_id];
+ 
+ 					if (i >= source_cluster->num_opps ||
+ 					    j >= target_cluster->num_opps)
+@@ -1213,7 +1218,7 @@ static void energy_voltage_scaling(unsigned long *energy)
+ 					 * (source_cluster->voltage / target_cluster->voltag)^2.
+ 					 */
+ 					if (source_cluster->scaling_factor_table &&
+-					    target_cluster->energy &&
++					    cluster_energies[target_id] &&
+ 					    (source_cluster->opps[i].voltage >
+ 					     target_cluster->opps[j].voltage +
+ 					     VOLTAGE_SCALING_THRESHOLD)) {
+@@ -1222,10 +1227,10 @@ static void energy_voltage_scaling(unsigned long *energy)
+ 							*(source_cluster->scaling_factor_table +
+ 							  i * target_cluster->num_opps + j);
+ 
+-						scaled_energy = (target_cluster->energy *
++						scaled_energy = (cluster_energies[target_id] *
+ 							scaling_factor) >> SCHED_CAPACITY_SHIFT;
+ 
+-						*energy = *energy - target_cluster->energy +
++						*energy = *energy - cluster_energies[target_id] +
+ 							  scaled_energy;
+ 					}
+ 				}
+@@ -1237,7 +1242,11 @@ static void energy_voltage_scaling(unsigned long *energy)
+ 
+ static inline unsigned long em_cpu_energy_pixel_mod(struct em_perf_domain *pd,
+ 				unsigned long max_util, unsigned long sum_util, bool count_idle,
+-				int dst_cpu)
++				int dst_cpu
++#if IS_ENABLED(CONFIG_PIXEL_EM_VOLTAGE_SCALING)
++				, int *voltage_levels, unsigned long *cluster_energies
++#endif
++				)
+ {
+ 	unsigned long freq, scale_cpu;
+ 	struct em_perf_state *ps;
+@@ -1260,6 +1269,9 @@ static inline unsigned long em_cpu_energy_pixel_mod(struct em_perf_domain *pd,
+ 				struct pixel_em_opp *max_opp;
+ 				struct pixel_em_opp *opp;
+ 
++				if (unlikely(!cluster->num_opps))
++					return 0;
++
+ 				max_opp = &cluster->opps[cluster->num_opps - 1];
+ 
+ 				freq = map_util_freq_pixel_mod(max_util,
+@@ -1272,12 +1284,20 @@ static inline unsigned long em_cpu_energy_pixel_mod(struct em_perf_domain *pd,
+ 					if (opp->freq >= freq)
+ 						break;
+ 				}
++				i = min(i, cluster->num_opps - 1);
+ 
+ 				energy = opp->cost * sum_util;
+ 
+ #if IS_ENABLED(CONFIG_PIXEL_EM_VOLTAGE_SCALING)
+-				cluster->voltage_level = i;
+-				cluster->energy = energy;
++				{
++					int cluster_id = cluster - profile->clusters;
++
++					if (cluster_id >= 0 &&
++					    cluster_id < CONFIG_VH_SCHED_MAX_CPU_NR) {
++						voltage_levels[cluster_id] = i;
++						cluster_energies[cluster_id] = energy;
++					}
++				}
+ #endif
+ 
+ 				if (count_idle) {
+@@ -1289,6 +1309,7 @@ static inline unsigned long em_cpu_energy_pixel_mod(struct em_perf_domain *pd,
+ 						if (opp->freq >= cur_freq)
+ 							break;
+ 					}
++					i = min(i, cluster->num_opps - 1);
+ 
+ 					if (check_add_overflow(energy, get_wakeup_energy(dst_cpu, i), &energy)) {
+ 						WARN_ON(1);
+@@ -1323,6 +1344,10 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd, unsig
+ 	struct task_struct *tsk;
+ 	int cpu;
+ 	bool count_idle;
++#if IS_ENABLED(CONFIG_PIXEL_EM_VOLTAGE_SCALING)
++	int voltage_levels[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
++	unsigned long cluster_energies[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
++#endif
+ 
+ 	for (; pd; pd = pd->next) {
+ 		struct cpumask *pd_mask = perf_domain_span(pd);
+@@ -1373,11 +1398,15 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd, unsig
+ 		count_idle = cpumask_test_cpu(dst_cpu, pd_mask) && exit_lat > C1_EXIT_LATENCY;
+ 
+ 		energy += em_cpu_energy_pixel_mod(pd->em_pd, max_util, sum_util, count_idle,
+-						  dst_cpu);
++						  dst_cpu
++#if IS_ENABLED(CONFIG_PIXEL_EM_VOLTAGE_SCALING)
++						  , voltage_levels, cluster_energies
++#endif
++						  );
+ 	}
+ 
+ #if IS_ENABLED(CONFIG_PIXEL_EM_VOLTAGE_SCALING)
+-	energy_voltage_scaling(&energy);
++	energy_voltage_scaling(&energy, voltage_levels, cluster_energies);
+ #endif
+ 
+ 	trace_sched_compute_energy(p, dst_cpu, energy);
+@@ -1415,7 +1444,7 @@ static void prio_changed(struct task_struct *p, int old_prio, int new_prio)
+ 	update_rq_clock(rq);
+ 
+ 	queued = task_on_rq_queued(p);
+-	running = task_current(rq, p);
++	running = task_current_donor(rq, p);
+ 
+ 	if (queued)
+ 		p->sched_class->dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
+@@ -1512,8 +1541,8 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 	unsigned long spare_cap, target_max_spare_cap = 0;
+ 	unsigned long task_importance = ((p->prio <= DEFAULT_PRIO) ? p_util_min : 0) + p_util_max;
+ 	unsigned int exit_lat, pd_best_exit_lat, best_exit_lat;
+-	bool is_idle, task_fits, util_fits;
+-	bool idle_target_found = false, importance_target_found = false;
++	bool is_idle, task_fits = false, util_fits;
++	bool importance_target_found = false;
+ 	bool prefer_idle = get_prefer_idle(p);
+ 	unsigned long capacity, wake_util, cpu_importance, pd_least_cpu_importantce;
+ #if IS_ENABLED(CONFIG_USE_GROUP_THROTTLE)
+@@ -1545,6 +1574,8 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 	for (; pd; pd = pd->next) {
+ 		unsigned long util_min = p_util_min, util_max = p_util_max;
+ 		unsigned long rq_util_min, rq_util_max;
++		bool idle_target_found = false;
++		bool pd_idle_fits = false, pd_unimportant_fits = false;
+ 		pd_max_spare_cap_running_rt = 0;
+ 		pd_max_spare_cap = 0;
+ 		pd_max_packing_spare_cap = 0;
+@@ -1558,6 +1589,9 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 		pd_least_cpu_importantce = SCHED_CAPACITY_SCALE << 2;
+ 
+ 		for_each_cpu_and(i, perf_domain_span(pd), valid_mask ? valid_mask : p->cpus_ptr) {
++			util_min = p_util_min;
++			util_max = p_util_max;
++
+ 			if (i >= pixel_cpu_num)
+ 				break;
+ 
+@@ -1611,7 +1645,7 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 			 * on the ith cpu
+ 			 */
+ 			if (get_vendor_task_struct(p)->auto_uclamp_max_flags)
+-				util_max = p_util_max = sched_auto_uclamp_max[i];
++				util_max = sched_auto_uclamp_max[i];
+ 
+ 			/*
+ 			 * Skip CPUs that cannot satisfy the capacity request.
+@@ -1637,7 +1671,6 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 
+ 			util_fits = util_fits_cpu(wake_util, util_min, util_max, i);
+ 
+-
+ 			cfs_load = cpu_load(cpu_rq(i));
+ 			if (cfs_load < min_load) {
+ 				min_load = cfs_load;
+@@ -1656,6 +1689,7 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 					/* The first idle cpu will always fall into this case. */
+ 					if (exit_lat < pd_best_exit_lat) {
+ 						pd_best_idle_cpu = i;
++						pd_idle_fits = task_fits;
+ 						pd_best_exit_lat = exit_lat;
+ 					} else if (exit_lat == pd_best_exit_lat) {
+ 						/*
+@@ -1663,8 +1697,10 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 						 * the last cpu if pd_best_idle_cpu != prev_cpu.
+ 						 */
+ 						if (i == prev_cpu ||
+-						    (pd_best_idle_cpu != prev_cpu && this_cpu % 2))
++						    (pd_best_idle_cpu != prev_cpu && this_cpu % 2)) {
+ 							pd_best_idle_cpu = i;
++							pd_idle_fits = task_fits;
++						}
+ 					}
+ 
+ 					idle_target_found = true;
+@@ -1679,7 +1715,8 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 				if (idle_target_found)
+ 					continue;
+ 
+-				if (prefer_fit && task_fits && cpu_curr(i)->prio < MAX_RT_PRIO) {
++				if (prefer_fit && task_fits &&
++				    rcu_dereference(cpu_rq(i)->donor)->prio < MAX_RT_PRIO) {
+ 					if (spare_cap >= pd_max_spare_cap_running_rt) {
+ 						pd_max_spare_cap_running_rt = spare_cap;
+ 						pd_max_spare_cap_running_rt_cpu = i;
+@@ -1694,6 +1731,7 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 						pd_least_cpu_importantce = cpu_importance;
+ 						pd_max_unimportant_spare_cap = spare_cap;
+ 						pd_most_unimportant_cpu = i;
++						pd_unimportant_fits = task_fits;
+ 						importance_target_found = true;
+ 
+ 						/* Only keep the highest cpu */
+@@ -1709,6 +1747,7 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 						if (spare_cap >= pd_max_unimportant_spare_cap) {
+ 							pd_max_unimportant_spare_cap = spare_cap;
+ 							pd_most_unimportant_cpu = i;
++							pd_unimportant_fits = task_fits;
+ 							importance_target_found = true;
+ 
+ 							/* Only keep the highest cpu */
+@@ -1833,7 +1872,7 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 
+ 		/* set the best_idle_cpu of each cluster */
+ 		if (pd_best_idle_cpu != -1) {
+-			if (task_fits) {
++			if (pd_idle_fits) {
+ 				cpumask_set_cpu(pd_best_idle_cpu, &cm[IDLE_FIT]);
+ 			} else {
+ 				cpumask_set_cpu(pd_best_idle_cpu, &cm[IDLE_UNFIT]);
+@@ -1842,7 +1881,7 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 
+ 		/* set the best_important_cpu of each cluster */
+ 		if (pd_most_unimportant_cpu != -1) {
+-			if (task_fits) {
++			if (pd_unimportant_fits) {
+ 				cpumask_set_cpu(pd_most_unimportant_cpu, &cm[UNIMPORTANT_FIT]);
+ 			} else {
+ 				cpumask_set_cpu(pd_most_unimportant_cpu, &cm[UNIMPORTANT_UNFIT]);
+@@ -1863,7 +1902,8 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 		cpumask_or(&cm[IDLE_UNPREFERRED], &cm[IDLE_FIT], &cm[IDLE_UNFIT]);
+ 		cpumask_andnot(&cm[IDLE_UNPREFERRED], &cm[IDLE_UNPREFERRED], preferred_idle_mask);
+ 		// If there is no fit idle CPU in preferred_idle_mask, ignore it
+-		if (task_fits_capacity(p, cpumask_last(preferred_idle_mask)))
++		if (!cpumask_empty(preferred_idle_mask) &&
++		    task_fits_capacity(p, cpumask_last(preferred_idle_mask)))
+ 			cpumask_and(&cm[IDLE_FIT], &cm[IDLE_FIT], preferred_idle_mask);
+ 		cpumask_and(&cm[IDLE_UNFIT], &cm[IDLE_UNFIT], preferred_idle_mask);
+ 	}
+@@ -2033,30 +2073,35 @@ unsigned long map_util_freq_pixel_mod(unsigned long util, unsigned long freq,
+ 				bool efficient = true;
+ 				int i;
+ 
+-				if (!static_branch_likely(&use_em_for_freq_mapping)) {
++				if (unlikely(!cluster || !cluster->num_opps)) {
+ 					freq = freq * util / cap;
+-					freq = map_scaling_freq(cpu, freq);
+-				}
++				} else {
++					if (!static_branch_likely(&use_em_for_freq_mapping)) {
++						freq = freq * util / cap;
++						freq = map_scaling_freq(cpu, freq);
++					}
+ 
+-				for (i = 0; i < cluster->num_opps; i++) {
+-					opp = &cluster->opps[i];
++					for (i = 0; i < cluster->num_opps; i++) {
++						opp = &cluster->opps[i];
+ 
+-					if (static_branch_likely(&skip_inefficient_opps_enable))
+-						efficient = !opp->inefficient;
++						if (static_branch_likely(&skip_inefficient_opps_enable))
++							efficient = !opp->inefficient;
+ 
+-					if (static_branch_likely(&use_em_for_freq_mapping)) {
+-						if (opp->capacity >= util && efficient)
+-							break;
+-					} else {
+-						if (opp->freq >= freq && efficient)
+-							break;
++						if (static_branch_likely(&use_em_for_freq_mapping)) {
++							if (opp->capacity >= util && efficient)
++								break;
++						} else {
++							if (opp->freq >= freq && efficient)
++								break;
++						}
+ 					}
+-				}
++					opp = &cluster->opps[min(i, cluster->num_opps - 1)];
+ 
+-				if (static_branch_likely(&skip_inefficient_opps_enable))
+-					SCHED_WARN_ON(opp->inefficient);
++					if (static_branch_likely(&skip_inefficient_opps_enable))
++						SCHED_WARN_ON(opp->inefficient);
+ 
+-				freq = opp->freq;
++					freq = opp->freq;
++				}
+ 			}
+ 		}
+ 	}
+@@ -2607,8 +2652,15 @@ static struct task_struct *detach_important_task(struct rq *src_rq, int dst_cpu)
+ 		if (!cpumask_test_cpu(dst_cpu, p->cpus_ptr))
+ 			continue;
+ 
+-		if (task_on_cpu(src_rq, p))
++		if (task_on_cpu(src_rq, p) || task_current_donor(src_rq, p) ||
++		    p->se.sched_delayed || task_is_blocked(p) ||
++		    is_migration_disabled(p))
++			continue;
++
++#if IS_ENABLED(CONFIG_FAIR_GROUP_SCHED) && IS_ENABLED(CONFIG_CFS_BANDWIDTH)
++		if (READ_ONCE(tg_cfs_rq(task_group(p), dst_cpu)->throttle_count))
+ 			continue;
++#endif
+ 
+ 		if (is_binder_task(p))
+ 			continue;
+@@ -2756,12 +2808,12 @@ void sched_newidle_balance_pixel_mod(void *data, struct rq *this_rq, struct rq_f
+ 		}
+ 
+ 		/* we assume rt task will release cpu soon */
+-		if (src_rq->curr->prio < MAX_RT_PRIO) {
++		if (src_rq->donor->prio < MAX_RT_PRIO) {
+ 			rq_unlock_irqrestore(src_rq, &src_rf);
+ 			continue;
+ 		}
+ 
+-		if (cpu_importnace <= DEFAULT_IMPRATANCE_THRESHOLD || !src_rq->cfs.nr_running) {
++		if (cpu_importnace <= DEFAULT_IMPRATANCE_THRESHOLD || !src_rq->cfs.nr_queued) {
+ 			rq_unlock_irqrestore(src_rq, &src_rf);
+ 			continue;
+ 		}
+@@ -2789,11 +2841,11 @@ void sched_newidle_balance_pixel_mod(void *data, struct rq *this_rq, struct rq_f
+ 	 * have been enqueued in the meantime. Since we're not going idle,
+ 	 * pretend we pulled a task.
+ 	 */
+-	if (this_rq->cfs.h_nr_running && !*pulled_task)
++	if (this_rq->cfs.h_nr_queued && !*pulled_task)
+ 		*pulled_task = 1;
+ 
+ 	/* Is there a task of a high priority class? */
+-	if (this_rq->nr_running != this_rq->cfs.h_nr_running)
++	if (this_rq->nr_running != this_rq->cfs.h_nr_queued)
+ 		*pulled_task = -1;
+ 
+ 	if (*pulled_task)
+@@ -2868,6 +2920,10 @@ void rvh_enqueue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	/* Still-delayed tasks (e.g. ENQUEUE_RESTORE) are not runnable. */
++	if (p->se.sched_delayed)
++		return;
++
+ 	if (!task_on_rq_migrating(p)) {
+ 		u64 dequeue_time_ns = sched_clock() - vp->last_dequeue;
+ 		bool dequeued_enough = dequeue_time_ns >= NSEC_PER_MSEC;
+@@ -2906,9 +2962,11 @@ void rvh_enqueue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ #if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		int group = get_utilization_group(p, get_vendor_group(p));
++		u32 util_est = _task_util_est(p);
+ 
+ 		raw_spin_lock_irqsave(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+-		vendor_cfs_util[group][rq->cpu].util_est += _task_util_est(p);
++		vendor_cfs_util[group][rq->cpu].util_est += util_est;
++		WRITE_ONCE(vp->util_est_enqueued, util_est);
+ 		raw_spin_unlock_irqrestore(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+ 	}
+ #endif
+@@ -2934,6 +2992,10 @@ void rvh_dequeue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ 	if (!static_branch_unlikely(&enqueue_dequeue_ready))
+ 		return;
+ 
++	/* Delayed tasks were already accounted when entering set_delayed(). */
++	if (flags & DEQUEUE_DELAYED)
++		return;
++
+ 	if (!task_on_rq_migrating(p)) {
+ 		vp->prev_sum_exec_runtime = p->se.sum_exec_runtime;
+ 		vp->prev_util_dequeued = vp->util_dequeued;
+@@ -2947,13 +3009,15 @@ void rvh_dequeue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_stru
+ #if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+ 	if (likely(sched_feat(UTIL_EST))) {
+ 		int group = get_utilization_group(p, get_vendor_group(p));
++		u32 util_est = READ_ONCE(vp->util_est_enqueued);
+ 
+ 		raw_spin_lock_irqsave(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+-		if (!rq->cfs.h_nr_running)
++		if (!rq->cfs.h_nr_runnable)
+ 			vendor_cfs_util[group][rq->cpu].util_est = 0;
+ 		else
+ 			lsub_positive(&vendor_cfs_util[group][rq->cpu].util_est,
+-				      _task_util_est(p));
++				      util_est);
++		WRITE_ONCE(vp->util_est_enqueued, 0);
+ 		raw_spin_unlock_irqrestore(&vendor_cfs_util[group][rq->cpu].lock, irqflags);
+ 	}
+ #endif
+@@ -2985,6 +3049,10 @@ static int find_target_cap(unsigned int freq, unsigned int cpu)
+ 	struct pixel_em_cluster *em_cluster;
+ 	struct task_struct *g, *p;
+ 	int target_cap = 0, i;
++	unsigned int first_cpu;
++
++	if (cpu >= nr_cpu_ids)
++		return -EINVAL;
+ 
+ 	profile_ptr_snapshot = READ_ONCE(vendor_sched_pixel_em_profile);
+ 	if (!profile_ptr_snapshot) {
+@@ -2999,6 +3067,8 @@ static int find_target_cap(unsigned int freq, unsigned int cpu)
+ 	}
+ 
+ 	em_cluster = profile->cpu_to_cluster[cpu];
++	if (unlikely(!em_cluster || !em_cluster->num_opps))
++		return -EINVAL;
+ 
+ 	if (freq >= em_cluster->opps[em_cluster->num_opps - 1].freq)
+ 		target_cap = SCHED_CAPACITY_SCALE;
+@@ -3019,6 +3089,12 @@ static int find_target_cap(unsigned int freq, unsigned int cpu)
+ 	if (target_cap <= 0)
+ 		return -EINVAL;
+ 
++	first_cpu = cpumask_first(&em_cluster->cpus);
++	if (first_cpu < nr_cpu_ids &&
++	    thermal_cap[first_cpu].uclamp_max == (unsigned int)target_cap &&
++	    thermal_cap[first_cpu].freq == freq)
++		return 0;
++
+ 	for_each_cpu(cpu, &em_cluster->cpus) {
+ 		pr_debug("updating CPU:%d uclamp value to :%u freq value to:%u \n",
+ 			cpu, target_cap, freq);
+@@ -3074,7 +3150,8 @@ void update_thermal_freq_cap(unsigned int cpu)
+ 		return;
+ 
+ 	mutex_lock(&thermal_cap_mutex);
+-	WARN_ON(!find_target_cap(thermal_cap[cpu].freq, cpu));
++	if (thermal_cap[cpu].freq)
++		WARN_ON(find_target_cap(thermal_cap[cpu].freq, cpu));
+ 	mutex_unlock(&thermal_cap_mutex);
+ }
+ EXPORT_SYMBOL_GPL(update_thermal_freq_cap);
+@@ -3083,15 +3160,30 @@ void update_task_real_cap(struct task_struct *p)
+ {
+ 	struct vendor_task_struct *vp = get_vendor_task_struct(p);
+ 	u64 now = sched_clock();
+-	u64 dur_ns = now - vp->real_cap_update_ns;
++	u64 dur_ns;
+ 	unsigned long irqflags;
+ 
+ 	raw_spin_lock_irqsave(&vp->lock, irqflags);
++	if (vp->real_cap_update_ns == 0) {
++		vp->real_cap_update_ns = now;
++		vp->real_cap_total_ns = 0;
++		raw_spin_unlock_irqrestore(&vp->lock, irqflags);
++		return;
++	}
++	if (now < vp->real_cap_update_ns) {
++		raw_spin_unlock_irqrestore(&vp->lock, irqflags);
++		return;
++	}
++	dur_ns = now - vp->real_cap_update_ns;
+ 	if (vp->real_cap_avg) {
+ 		u64 workload = vp->real_cap_avg * (vp->real_cap_total_ns >> 10)
+ 			+ (dur_ns >> 10) * capacity_curr_of(task_cpu(p));
++		u64 total_us;
++
+ 		vp->real_cap_total_ns += dur_ns;
+-		vp->real_cap_avg = workload / (vp->real_cap_total_ns >> 10);
++		total_us = vp->real_cap_total_ns >> 10;
++		if (total_us)
++			vp->real_cap_avg = workload / total_us;
+ 	} else {
+ 		vp->real_cap_total_ns = dur_ns;
+ 		vp->real_cap_avg = capacity_curr_of(task_cpu(p));
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
+index f77375c180c2..39eba49d6037 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init.c
+@@ -7,121 +7,30 @@
+  */
+ 
+ #include <linux/sched/cputime.h>
++#include "topology_callbacks.h"
+ #include <kernel/sched/sched.h>
+ #include <linux/cpufreq.h>
+ #include <linux/module.h>
+ #include <linux/suspend.h>
+-#include <trace/hooks/binder.h>
+ #include <trace/hooks/cgroup.h>
+ #include <trace/hooks/sched.h>
+-#include <trace/hooks/suspend.h>
+-#include <trace/hooks/topology.h>
+ #include <trace/hooks/cpufreq.h>
++#include <trace/hooks/topology.h>
+ 
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ 
+-extern void init_uclamp_stats(void);
+-extern int create_procfs_node(void);
+-#if IS_ENABLED(CONFIG_VH_SCHED) && IS_ENABLED(CONFIG_PIXEL_EM)
+-extern void vh_arch_set_freq_scale_pixel_mod(void *data,
+-					     const struct cpumask *cpus,
+-					     unsigned long freq,
+-					     unsigned long max,
+-					     unsigned long *scale);
+-#endif
+ extern void vh_set_sugov_sched_attr_pixel_mod(void *data, struct sched_attr *attr);
+-extern void rvh_set_iowait_pixel_mod(void *data, struct task_struct *p, struct rq *rq,
+-				     int *should_iowait_boost);
+-extern void rvh_select_task_rq_rt_pixel_mod(void *data, struct task_struct *p, int prev_cpu,
+-					    int sd_flag, int wake_flags, int *new_cpu);
+-extern void vh_scheduler_tick_pixel_mod(void *data, struct rq *rq);
+-extern void vh_sched_switch_pixel_mod(void *data, bool preempt, struct task_struct *prev,
+-				      struct task_struct *next, unsigned int prev_state);
+-extern void rvh_cpu_overutilized_pixel_mod(void *data, int cpu, int *overutilized);
+ extern void rvh_uclamp_eff_get_pixel_mod(void *data, struct task_struct *p,
+ 					 enum uclamp_id clamp_id, struct uclamp_se *uclamp_max,
+ 					 struct uclamp_se *uclamp_eff, int *ret);
+-extern void rvh_util_est_update_pixel_mod(void *data, struct cfs_rq *cfs_rq, struct task_struct *p,
+-					  bool task_sleep, int *ret);
+ 
+ #if !IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+ extern void rvh_cpu_cgroup_online_pixel_mod(void *data, struct cgroup_subsys_state *css);
+ #endif
+-extern void rvh_post_init_entity_util_avg_pixel_mod(void *data, struct sched_entity *se);
+-extern void rvh_check_preempt_wakeup_pixel_mod(void *data, struct rq *rq, struct task_struct *p,
+-			bool *preempt, bool *nopreempt, int wake_flags, struct sched_entity *se,
+-			struct sched_entity *pse);
+-extern void vh_sched_uclamp_validate_pixel_mod(void *data, struct task_struct *tsk,
+-					       const struct sched_attr *attr,
+-					       int *ret, bool *done);
+-extern void vh_sched_setscheduler_uclamp_pixel_mod(void *data, struct task_struct *tsk,
+-						   int clamp_id, unsigned int value);
+ extern void init_uclamp_stats(void);
+-extern void vh_dup_task_struct_pixel_mod(void *data, struct task_struct *tsk,
+-					 struct task_struct *orig);
+-extern void rvh_select_task_rq_fair_pixel_mod(void *data, struct task_struct *p, int prev_cpu,
+-					      int sd_flag, int wake_flags, int *target_cpu);
+-extern void init_vendor_group_data(void);
+-extern void init_pixel_em(void);
+-extern void rvh_update_rt_rq_load_avg_pixel_mod(void *data, u64 now, struct rq *rq,
+-						struct task_struct *p, int running);
+-extern void rvh_set_task_cpu_pixel_mod(void *data, struct task_struct *p, unsigned int new_cpu);
+-extern void rvh_enqueue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p, int flags);
+-extern void rvh_dequeue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p, int flags);
+-extern void rvh_enqueue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_struct *p,
+-					    int flags);
+-extern void rvh_dequeue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_struct *p,
+-					    int flags);
+-extern void vh_binder_set_priority_pixel_mod(void *data, struct binder_transaction *t,
+-	struct task_struct *task);
+-extern void vh_binder_restore_priority_pixel_mod(void *data, struct binder_transaction *t,
+-	struct task_struct *task);
+-extern void vh_binder_proc_transaction_finish(void *data, struct binder_proc *proc,
+-		struct binder_transaction *t, struct task_struct *binder_th_task,
+-		bool pending_async, bool sync);
+-extern void rvh_rtmutex_prepare_setprio_pixel_mod(void *data, struct task_struct *p,
+-	struct task_struct *pi_task);
+-extern void vh_dump_throttled_rt_tasks_mod(void *data, int cpu, u64 clock, ktime_t rt_period,
+-					   u64 rt_runtime, s64 rt_period_timer_expires);
+-
+-#if IS_ENABLED(CONFIG_RVH_SCHED_LIB)
+-extern void rvh_sched_setaffinity_mod(void *data, struct task_struct *task,
+-					const struct cpumask *in_mask, int *res);
+-#endif /* IS_ENABLED(CONFIG_RVH_SCHED_LIB) */
+ 
+-extern void rvh_set_cpus_allowed_by_task(void *data, const struct cpumask *cpu_valid_mask,
+-	const struct cpumask *new_mask, struct task_struct *p, unsigned int *dest_cpu);
+-void sched_newidle_balance_pixel_mod(void *data, struct rq *this_rq, struct rq_flags *rf,
+-		int *pulled_task, int *done);
+-extern void rvh_can_migrate_task_pixel_mod(void *data, struct task_struct *p, int dst_cpu,
+-						int *can_migrate);
+-#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+-extern void rvh_attach_entity_load_avg_pixel_mod(void *data, struct cfs_rq *cfs_rq,
+-						 struct sched_entity *se);
+-extern void rvh_detach_entity_load_avg_pixel_mod(void *data, struct cfs_rq *cfs_rq,
+-						 struct sched_entity *se);
+-extern void rvh_update_load_avg_pixel_mod(void *data, u64 now, struct cfs_rq *cfs_rq,
+-					  struct sched_entity *se);
+-extern void rvh_remove_entity_load_avg_pixel_mod(void *data, struct cfs_rq *cfs_rq,
+-						 struct sched_entity *se);
+-extern void rvh_update_blocked_fair_pixel_mod(void *data, struct rq *rq);
+-#endif
+-extern void android_vh_use_amu_fie_pixel_mod(void* data, bool *use_amu_fie);
+-extern void rvh_set_user_nice_locked_pixel_mod(void *data, struct task_struct *p, long *nice,
+-					       bool *allowed);
+-extern void rvh_setscheduler_prio_pixel_mod(void *data, struct task_struct *p);
+-extern void rvh_find_lowest_rq_pixel_mod(void *data, struct task_struct *p,
+-					 struct task_struct *exec_ctx, struct cpumask *lowest_mask,
+-					 int ret, int *cpu);
+-extern void rvh_util_fits_cpu_pixel_mod(void *data, unsigned long util, unsigned long uclamp_min,
+-	unsigned long uclamp_max, int cpu, bool *fits, bool *done);
+-extern void rvh_try_to_wake_up_success_pixel_mod(void *data, struct task_struct *task);
+-
+-extern int pmu_poll_init(void);
+-extern void set_cluster_enabled_cb(int cluster, int enabled);
+ extern void register_set_cluster_enabled_cb(void (*func)(int, int));
+-extern void vh_sched_resume_end(void *data, void *unused);
+-extern void vh_set_task_comm_pixel_mod(void *data, struct task_struct *p, bool exec);
+ 
+ extern struct cpufreq_governor sched_pixel_gov;
+ extern bool wait_for_init;
+@@ -219,6 +128,11 @@ static int init_vendor_task_data(void *data)
+ 		v_tsk->orig_prio = t->static_prio;
+ 		v_tsk->orig_policy = t->policy;
+ 		v_tsk->prev_sum_exec_runtime = t->se.prev_sum_exec_runtime;
++#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
++		if (task_on_rq_queued(t) && !t->se.sched_delayed &&
++		    !rt_task(t) && !dl_task(t))
++			v_tsk->util_est_enqueued = _task_util_est(t);
++#endif
+ 		put_task_struct(t);
+ 	}
+ 	rcu_read_unlock();
+@@ -322,6 +236,7 @@ static int vh_sched_pm_notify(struct notifier_block *nb,
+ 
+ 	case PM_POST_SUSPEND:
+ 		in_suspend_resume = false;
++		vh_sched_resume_end(NULL, NULL);
+ 		break;
+ 	default:
+ 		break;
+@@ -518,11 +433,6 @@ static int vh_sched_init(void)
+ 	if (ret)
+ 		return ret;
+ 
+-#if IS_ENABLED(CONFIG_VH_SCHED) && IS_ENABLED(CONFIG_PIXEL_EM)
+-	ret = register_trace_android_vh_arch_set_freq_scale(vh_arch_set_freq_scale_pixel_mod, NULL);
+-	if (ret)
+-		return ret;
+-#endif
+ 
+ 	ret = register_trace_android_vh_uclamp_validate(
+ 		vh_sched_uclamp_validate_pixel_mod, NULL);
+@@ -534,12 +444,12 @@ static int vh_sched_init(void)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = cpufreq_register_governor(&sched_pixel_gov);
++	ret = register_trace_android_rvh_build_perf_domains(
++		rvh_build_perf_domains_pixel_mod, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = register_trace_android_vh_dump_throttled_rt_tasks(vh_dump_throttled_rt_tasks_mod,
+-								NULL);
++	ret = cpufreq_register_governor(&sched_pixel_gov);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -550,20 +460,6 @@ static int vh_sched_init(void)
+ 		return ret;
+ #endif /* IS_ENABLED(CONFIG_RVH_SCHED_LIB) */
+ 
+-	ret = register_trace_android_vh_binder_set_priority(
+-		vh_binder_set_priority_pixel_mod, NULL);
+-	if (ret)
+-		return ret;
+-
+-	ret = register_trace_android_vh_binder_restore_priority(
+-		vh_binder_restore_priority_pixel_mod, NULL);
+-	if (ret)
+-		return ret;
+-
+-	ret = register_trace_android_vh_binder_proc_transaction_finish(vh_binder_proc_transaction_finish, NULL);
+-	if (ret)
+-		return ret;
+-
+ 	ret = register_trace_android_vh_use_amu_fie(android_vh_use_amu_fie_pixel_mod, NULL);
+ 	if (ret)
+ 		return ret;
+@@ -595,10 +491,6 @@ static int vh_sched_init(void)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = register_trace_android_vh_resume_end(vh_sched_resume_end, NULL);
+-	if (ret)
+-		return ret;
+-
+ 	ret = register_trace_android_rvh_try_to_wake_up_success(
+ 		rvh_try_to_wake_up_success_pixel_mod, NULL);
+ 	if (ret)
+@@ -610,10 +502,11 @@ static int vh_sched_init(void)
+ 
+ 	// Disable TTWU_QUEUE.
+ 	sysctl_sched_features &= ~(1UL << __SCHED_FEAT_TTWU_QUEUE);
+-	static_key_disable(&sched_feat_keys[__SCHED_FEAT_TTWU_QUEUE]);
++	static_key_disable(&sched_feat_keys[__SCHED_FEAT_TTWU_QUEUE].key_true.key);
+ 
+ 	return 0;
+ }
+ 
+ module_init(vh_sched_init);
++MODULE_DESCRIPTION("Google Pixel vendor scheduler hooks");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init_preemptirq_long.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init_preemptirq_long.c
+index 817a0d05ae85..d3dfcb3d5f78 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init_preemptirq_long.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/init_preemptirq_long.c
+@@ -7,20 +7,13 @@
+  */
+ 
+ #include <linux/cpufreq.h>
++#include "preemptirq_callbacks.h"
+ #include <linux/module.h>
+ #include <trace/hooks/sched.h>
+ #include <trace/hooks/topology.h>
+ #include <trace/hooks/preemptirq.h>
+ #include <trace/events/sched.h>
+ 
+-extern void note_irq_disable(void *u1, unsigned long u2, unsigned long u3);
+-extern void test_irq_disable_long(void *u1, unsigned long u2, unsigned long u3);
+-extern void test_preempt_disable_long(void *u1, unsigned long u2, unsigned long u3);
+-extern void note_preempt_disable(void *u1, unsigned long u2, unsigned long u3);
+-extern void note_context_switch(void *u1, bool u2, struct task_struct *u3,
+-				struct task_struct *next, unsigned int prev_state);
+-extern int preemptirq_long_init(void);
+-
+ static int vh_long_preemptirq_init(void)
+ {
+ 	int ret = 0;
+@@ -53,4 +46,5 @@ static int vh_long_preemptirq_init(void)
+ }
+ 
+ module_init(vh_long_preemptirq_init);
++MODULE_DESCRIPTION("Google Pixel long preempt/IRQ latency hooks");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/pelt.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/pelt.c
+index 81e091fc336a..99ef697e64ba 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/pelt.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/pelt.c
+@@ -7,6 +7,7 @@
+ #include <trace/hooks/systrace.h>
+ 
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ 
+ #define LOAD_AVG_MAX 47742
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_callbacks.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_callbacks.h
+new file mode 100644
+index 000000000000..181ac13bb188
+--- /dev/null
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_callbacks.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _VH_PREEMPTIRQ_CALLBACKS_H
++#define _VH_PREEMPTIRQ_CALLBACKS_H
++
++#include <linux/sched.h>
++
++/* preemptirq_long.c */
++void note_irq_disable(void *u1, unsigned long u2, unsigned long u3);
++void test_irq_disable_long(void *u1, unsigned long u2, unsigned long u3);
++void note_preempt_disable(void *u1, unsigned long u2, unsigned long u3);
++void test_preempt_disable_long(void *u1, unsigned long u2,
++				      unsigned long u3);
++void note_context_switch(void *u1, bool u2, struct task_struct *u3,
++				struct task_struct *next, unsigned int prev_state);
++int preemptirq_long_init(void);
++
++#endif /* _VH_PREEMPTIRQ_CALLBACKS_H */
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_long.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_long.c
+index 476b98172908..cb90bfd8a04e 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_long.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/preemptirq_long.c
+@@ -4,8 +4,10 @@
+  */
+ 
+ #include <linux/sched.h>
++#include "preemptirq_callbacks.h"
+ #include <linux/sysctl.h>
+ #include <linux/printk.h>
++#include <linux/ftrace.h>
+ #include <linux/sched/clock.h>
+ 
+ #define CREATE_TRACE_POINTS
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
+index 7b09e14a35a3..c730e5bf7bd8 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
+@@ -9,6 +9,9 @@
+ #include <linux/cpumask.h>
+ #include <linux/cpuset.h>
+ #include <linux/lockdep.h>
++#include <linux/math64.h>
++#include <linux/mutex.h>
++#include <linux/overflow.h>
+ #include <linux/kobject.h>
+ #include <linux/sched.h>
+ #include <linux/sched/cputime.h>
+@@ -21,6 +24,7 @@
+ #include <trace/events/power.h>
+ 
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ #include "sched_events.h"
+ 
+ #if IS_ENABLED(CONFIG_UCLAMP_STATS)
+@@ -47,30 +51,16 @@ static struct idle_inject_device *iidev_l;
+ static struct idle_inject_device *iidev_m;
+ static struct idle_inject_device *iidev_b;
+ 
+-extern void initialize_vendor_group_property(void);
+-
+-extern struct vendor_group_property *get_vendor_group_property(enum vendor_group group);
+-
+-extern void vh_sched_setscheduler_uclamp_pixel_mod(void *data, struct task_struct *tsk,
+-		int clamp_id, unsigned int value);
+-
+ #if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
+ int __read_mostly vendor_sched_ug_bg_auto_prio = THREAD_PRIORITY_BACKGROUND;
+ 
+-extern void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned int new);
+-extern struct vendor_util_group_property *get_vendor_util_group_property(
+-	enum utilization_group group);
+ #endif
+ 
+-extern void update_task_prio(struct task_struct *p, struct vendor_task_struct *vp, bool val);
+-
+ static void apply_uclamp_change(enum vendor_group group, enum uclamp_id clamp_id);
+ 
+ struct uclamp_se uclamp_default[UCLAMP_CNT];
+ unsigned int pmu_poll_time_ms = 10;
+ bool pmu_poll_enabled;
+-extern int pmu_poll_enable(void);
+-extern void pmu_poll_disable(void);
+ 
+ extern unsigned int sysctl_sched_uclamp_min_filter_us;
+ extern unsigned int sysctl_sched_uclamp_max_filter_divider;
+@@ -78,7 +68,6 @@ extern unsigned int sysctl_sched_uclamp_max_filter_divider;
+ extern char priority_task_name[LIB_PATH_LENGTH];
+ extern spinlock_t priority_task_name_lock;
+ 
+-extern int set_prefer_idle_task_name(void);
+ extern char prefer_idle_task_name[LIB_PATH_LENGTH];
+ extern spinlock_t prefer_idle_task_name_lock;
+ 
+@@ -269,6 +258,8 @@ enum vendor_procfs_type {
+ 		}									      \
+ 		PROC_OPS_RW(__grp##_##__attr);
+ 
++static DEFINE_MUTEX(vendor_group_attr_lock);
++
+ #define VENDOR_GROUP_UINT_ATTRIBUTE_CHECK(__grp, __attr, __vg, __check_func)		      \
+ 		static int __grp##_##__attr##_show(struct seq_file *m, void *v) 	      \
+ 		{									      \
+@@ -291,12 +282,15 @@ enum vendor_procfs_type {
+ 			buf[count] = '\0';	\
+ 			if (kstrtouint(buf, 10, &val))					      \
+ 				return -EINVAL;						      \
++			mutex_lock(&vendor_group_attr_lock);				      \
+ 			old_val = gp->__attr;					      \
+ 			gp->__attr = val;						      \
+ 			if (check_func && !check_func(__vg)) {				      \
+ 				gp->__attr = old_val;					      \
++				mutex_unlock(&vendor_group_attr_lock);			      \
+ 				return -EINVAL;						      \
+ 			}								      \
++			mutex_unlock(&vendor_group_attr_lock);				      \
+ 			return count;							      \
+ 		}									      \
+ 		PROC_OPS_RW(__grp##_##__attr);
+@@ -349,7 +343,7 @@ enum vendor_procfs_type {
+ 			if (copy_from_user(buf, ubuf, count))	\
+ 				return -EFAULT;	\
+ 			buf[count] = '\0';	\
+-			if (kstrtoint(buf, 0, &val))					      \
++			if (kstrtouint(buf, 0, &val))					      \
+ 				return -EINVAL;						      \
+ 			if (val > 1024 && val != AUTO_UCLAMP_MAX_MAGIC)			      \
+ 				return -EINVAL;						      \
+@@ -450,7 +444,6 @@ enum vendor_procfs_type {
+ 		}									      \
+ 		PROC_OPS_RW(__grp##_##__attr);
+ 
+-
+ #define UTILIZATION_GROUP_UCLAMP_ATTRIBUTE(__grp, __attr, __ug, __cid)			      \
+ 		static int __grp##_##__attr##_show(struct seq_file *m, void *v) 	\
+ 		{									      \
+@@ -609,18 +602,14 @@ UTILIZATION_GROUP_UCLAMP_ATTRIBUTE(ug_bg, uclamp_max, UG_BG, UCLAMP_MAX);
+ /// ******************************************************************************** ///
+ /// ********************* New code section ***************************************** ///
+ /// ******************************************************************************** ///
+-static int update_vendor_tunables(const char *buf, int count, int type)
++static int update_vendor_tunables(char *buf, int count, int type)
+ {
+-	char *tok, *str1, *str2;
++	char *tok, *str2;
+ 	unsigned int val, tmp[CONFIG_VH_SCHED_MAX_CPU_NR];
+ 	int index = 0;
+ 	unsigned int *updated_tunables;
+ 
+-	str1 = kstrndup(buf, count, GFP_KERNEL);
+-	str2 = str1;
+-
+-	if (!str2)
+-		return -ENOMEM;
++	str2 = buf;
+ 
+ 	while (1) {
+ 		tok = strsep(&str2, " ");
+@@ -676,7 +665,7 @@ static int update_vendor_tunables(const char *buf, int count, int type)
+ 			if (type != TEO_UTIL_THRESHOLD)
+ 				updated_tunables[index] = tmp[0];
+ 			else
+-				teo_cpu_set_util_threshold(index, tmp[pixel_cpu_to_cluster[index]]);
++				teo_cpu_set_util_threshold(index, tmp[0]);
+ 		}
+ 	} else if (index == pixel_cluster_num) {
+ 		for (index = 0; index < pixel_cpu_num; index++) {
+@@ -687,7 +676,7 @@ static int update_vendor_tunables(const char *buf, int count, int type)
+ 		}
+ 	} else if (index == pixel_cpu_num) {
+ 		if (type != TEO_UTIL_THRESHOLD)
+-			memcpy(updated_tunables, tmp, sizeof(tmp));
++			memcpy(updated_tunables, tmp, sizeof(*updated_tunables) * pixel_cpu_num);
+ 		else
+ 			for (index = 0; index < pixel_cpu_num; index++)
+ 				teo_cpu_set_util_threshold(index, tmp[index]);
+@@ -695,10 +684,8 @@ static int update_vendor_tunables(const char *buf, int count, int type)
+ 		goto fail;
+ 	}
+ 
+-	kfree(str1);
+ 	return count;
+ fail:
+-	kfree(str1);
+ 	return -EINVAL;
+ }
+ 
+@@ -713,17 +700,51 @@ inline void __reset_task_affinity(struct task_struct *p)
+ 	set_cpus_allowed_ptr(p, &out_mask);
+ }
+ 
+-/*
+- * Reset cpumask to task's cpuset for all tasks in the system.
+- */
+-static inline void reset_sched_setaffinity(void)
++static void reset_matching_tasks_affinity(enum vendor_group group, bool all)
+ {
+ 	struct task_struct *p, *t;
++	struct task_struct **tasks;
++	int cap = 0, n = 0, i;
+ 
+ 	rcu_read_lock();
+-	for_each_process_thread(p, t)
+-		__reset_task_affinity(t);
++	for_each_process_thread(p, t) {
++		if (all || get_vendor_group(t) == group)
++			cap++;
++	}
+ 	rcu_read_unlock();
++
++	if (cap <= 0)
++		return;
++
++	tasks = kmalloc_array(cap, sizeof(*tasks), GFP_KERNEL);
++	if (!tasks)
++		return;
++
++	rcu_read_lock();
++	for_each_process_thread(p, t) {
++		if (n >= cap)
++			break;
++		if (all || get_vendor_group(t) == group) {
++			get_task_struct(t);
++			tasks[n++] = t;
++		}
++	}
++	rcu_read_unlock();
++
++	for (i = 0; i < n; i++) {
++		__reset_task_affinity(tasks[i]);
++		put_task_struct(tasks[i]);
++	}
++
++	kfree(tasks);
++}
++
++/*
++ * Reset cpumask to task's cpuset for all tasks in the system.
++ */
++static inline void reset_sched_setaffinity(void)
++{
++	reset_matching_tasks_affinity(0, true);
+ }
+ 
+ /*
+@@ -731,17 +752,10 @@ static inline void reset_sched_setaffinity(void)
+  */
+ static inline bool reset_group_sched_setaffinity(enum vendor_group group)
+ {
+-	struct task_struct *p, *t;
+-
+ 	if (!vg[group].disable_sched_setaffinity)
+ 		return true;
+ 
+-	rcu_read_lock();
+-	for_each_process_thread(p, t) {
+-		if (get_vendor_group(t) == group)
+-			__reset_task_affinity(t);
+-	}
+-	rcu_read_unlock();
++	reset_matching_tasks_affinity(group, false);
+ 
+ 	return true;
+ }
+@@ -1016,7 +1030,7 @@ static int update_adpf(const char *buf, bool val)
+ 	vp = get_vendor_task_struct(p);
+ 	rq = task_rq_lock(p, &rf);
+ 
+-	old_adpf = !!(vp->sched_qos_user_defined_flag & BIT(SCHED_QOS_ADPF_BIT));
++	old_adpf = get_adpf(p, true);
+ 
+ 	if (val)
+ 		set_bit(SCHED_QOS_ADPF_BIT, &vp->sched_qos_user_defined_flag);
+@@ -1146,31 +1160,27 @@ static int update_prefer_high_cap(const char *buf, bool val)
+ /*
+  * To set per task rampup multiplier, write the format of pid:multiplier.
+  */
+-static int update_rampup_multiplier_set(const char *buf, int count)
++static int update_rampup_multiplier_set(char *buf, int count)
+ {
+ 	struct vendor_task_struct *vp;
+ 	struct task_struct *p;
+ 	pid_t pid;
+ 	unsigned int multiplier;
+-	char *str1, *str2, *pid_str, *multiplier_str;
++	char *str2, *pid_str, *multiplier_str;
+ 	int ret = 0;
+ 
+-	str1 = kstrndup(buf, count, GFP_KERNEL);
+-	if (!str1)
+-		return -ENOMEM;
+-
+-	str2 = str1;
++	str2 = buf;
+ 	pid_str = strsep(&str2, ":");
+ 	multiplier_str = str2;
+ 
+ 	if (pid_str == NULL || multiplier_str == NULL) {
+ 		ret = -EINVAL;
+-		goto error_free;
++		goto error_out;
+ 	}
+ 
+ 	if (kstrtouint(pid_str, 0, &pid) || kstrtouint(multiplier_str, 0, &multiplier)) {
+ 		ret = -EINVAL;
+-		goto error_free;
++		goto error_out;
+ 	}
+ 
+ 	rcu_read_lock();
+@@ -1195,8 +1205,7 @@ static int update_rampup_multiplier_set(const char *buf, int count)
+ 	put_task_struct(p);
+ error_unlock:
+ 	rcu_read_unlock();
+-error_free:
+-	kfree(str1);
++error_out:
+ 
+ 	return ret;
+ }
+@@ -1290,11 +1299,12 @@ static int update_sched_qos_profiles(const char *buf, enum vendor_sched_qos prof
+ 	}
+ 
+ 	vp = get_vendor_task_struct(p);
+-	vp->sched_qos_profile = profile;
+-	vp->prev_sched_qos_user_defined_flag = vp->sched_qos_user_defined_flag;
+ 
+ 	rq = task_rq_lock(p, &rf);
+ 
++	vp->sched_qos_profile = profile;
++	vp->prev_sched_qos_user_defined_flag = vp->sched_qos_user_defined_flag;
++
+ 	old_adpf = get_adpf(p, true);
+ 	/*
+ 	 Clear all bits except SCHED_QOS_RAMPUP_MULTIPLIER_BIT.
+@@ -1440,15 +1450,38 @@ static int update_vendor_group(const char *buf, enum vendor_group_attribute vta,
+ 	case VTA_TASK_GROUP:
+ 		update_vendor_group_attribute(p, new);
+ 		break;
+-	case VTA_PROC_GROUP:
++	case VTA_PROC_GROUP: {
++		struct task_struct **tasks;
++		int cap = 0, n = 0, i;
++
+ 		rcu_read_lock();
+-		for_each_thread(p, t) {
+-			get_task_struct(t);
+-			update_vendor_group_attribute(t, new);
+-			put_task_struct(t);
+-		}
++		for_each_thread(p, t)
++			cap++;
+ 		rcu_read_unlock();
++
++		if (cap > 0) {
++			tasks = kmalloc_array(cap, sizeof(*tasks), GFP_KERNEL);
++			if (!tasks) {
++				put_task_struct(p);
++				return -ENOMEM;
++			}
++			rcu_read_lock();
++			for_each_thread(p, t) {
++				if (n >= cap)
++					break;
++				get_task_struct(t);
++				tasks[n++] = t;
++			}
++			rcu_read_unlock();
++
++			for (i = 0; i < n; i++) {
++				update_vendor_group_attribute(tasks[i], new);
++				put_task_struct(tasks[i]);
++			}
++			kfree(tasks);
++		}
+ 		break;
++	}
+ 	default:
+ 		break;
+ 	}
+@@ -1461,26 +1494,32 @@ static int update_vendor_group(const char *buf, enum vendor_group_attribute vta,
+ static void apply_adpf_adj_change(struct task_struct *p, int adj)
+ {
+ 	int ucmax, ucmin, pct, pct2util;
++	u64 real_cap_avg;
+ 	unsigned long irqflags;
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 	struct vendor_task_struct *vtp;
+ 
+ 	vtp = get_vendor_task_struct(p);
++	raw_spin_lock_irqsave(&vtp->lock, irqflags);
+ 	vtp->adpf_adj = adj;
++	real_cap_avg = vtp->real_cap_avg;
++	vtp->real_cap_avg = 0;
++	vtp->real_cap_total_ns = 0;
++	raw_spin_unlock_irqrestore(&vtp->lock, irqflags);
+ 
+ 	// Reserved 11 bits for uclamp min and max and 10 bits for percentage hint.
+ 	ucmin = adj & 0x7FF;
+ 	ucmax = (adj >> 11) & 0x7FF;
+ 	pct = (adj >> 22) & 0x3FF;
+-	pct2util = vtp->real_cap_avg * pct / 100;
++	pct2util = (int)min_t(u64, div_u64(real_cap_avg * pct, 100), SCHED_CAPACITY_SCALE);
+ 
+ 	ucmin = max(ucmin, pct2util);
+ 	ucmin = min(ucmin, ucmax);
++	ucmin = clamp(ucmin, 0, (int)SCHED_CAPACITY_SCALE);
+ 
+ 	rq = task_rq_lock(p, &rf);
+ 
+-	ucmin = min(ucmin, (int)SCHED_CAPACITY_SCALE);
+ 	if (p->uclamp[UCLAMP_MIN].active) {
+ 		uclamp_rq_dec_id(rq, p, UCLAMP_MIN);
+ 		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN], ucmin, true);
+@@ -1491,11 +1530,6 @@ static void apply_adpf_adj_change(struct task_struct *p, int adj)
+ 	vh_sched_setscheduler_uclamp_pixel_mod(NULL, p, UCLAMP_MIN, ucmin);
+ 
+ 	task_rq_unlock(rq, p, &rf);
+-
+-	raw_spin_lock_irqsave(&vtp->lock, irqflags);
+-	vtp->real_cap_avg = 0;
+-	vtp->real_cap_total_ns = 0;
+-	raw_spin_unlock_irqrestore(&vtp->lock, irqflags);
+ }
+ 
+ static int update_sched_adpf_adjustment(const char *buf, int count)
+@@ -1520,6 +1554,8 @@ static int update_sched_adpf_adjustment(const char *buf, int count)
+ 		pid_str = strsep(&tok, ":");
+ 		adj_str = tok;
+ 
++		if (!pid_str || !adj_str)
++			goto fail;
+ 		if (kstrtouint(pid_str, 0, &pid))
+ 			goto fail;
+ 		if (kstrtoint(adj_str, 0, &adj))
+@@ -1612,12 +1648,12 @@ static int dump_task_show(struct seq_file *m, void *v)
+ 		uclamp_eff_min = uclamp_eff_value_pixel_mod(t, UCLAMP_MIN);
+ 		uclamp_eff_max = uclamp_eff_value_pixel_mod(t, UCLAMP_MAX);
+ 		rampup_multiplier = vp->rampup_multiplier;
+-		put_task_struct(t);
+ 
+ 		seq_printf(m, "%u %s %s %u %u %u %u 0x%X %llu 0x%lx %u\n",
+ 			   t->pid, t->comm, grp_name, uclamp_min, uclamp_max, uclamp_eff_min,
+ 			   uclamp_eff_max, adpf_adj, real_cap_avg, vp->sched_qos_user_defined_flag,
+ 			   rampup_multiplier);
++		put_task_struct(t);
+ 	}
+ 
+ 	rcu_read_unlock();
+@@ -1994,7 +2030,10 @@ static int uclamp_stats_show(struct seq_file *m, void *v)
+ 
+ 	seq_printf(m, "V, T(ms), %%\n");
+ 	for (i = 0; i < pixel_cpu_num; i++) {
++		u64 denom;
++
+ 		stats = &per_cpu(uclamp_stats, i);
++		denom = stats->total_time / 100;
+ 		seq_printf(m, "CPU %d - total time: %llu ms\n", i, stats->total_time \
+ 		/ NSEC_PER_MSEC);
+ 		seq_printf(m, "uclamp.min\n");
+@@ -2002,7 +2041,7 @@ static int uclamp_stats_show(struct seq_file *m, void *v)
+ 		for (j = 0, index = 0; j < UCLAMP_STATS_SLOTS; j++, index += UCLAMP_STATS_STEP) {
+ 			seq_printf(m, "%d, %llu, %llu%%\n", index,
+ 					stats->time_in_state_min[j] / NSEC_PER_MSEC,
+-					stats->time_in_state_min[j] / (stats->total_time / 100));
++					denom ? (stats->time_in_state_min[j] / denom) : 0);
+ 		}
+ 
+ 		seq_printf(m, "uclamp.max\n");
+@@ -2010,7 +2049,7 @@ static int uclamp_stats_show(struct seq_file *m, void *v)
+ 		for (j = 0, index = 0; j < UCLAMP_STATS_SLOTS; j++, index += UCLAMP_STATS_STEP) {
+ 			seq_printf(m, "%d, %llu, %llu%%\n", index,
+ 					stats->time_in_state_max[j] / NSEC_PER_MSEC,
+-					stats->time_in_state_max[j] / (stats->total_time / 100));
++					denom ? (stats->time_in_state_max[j] / denom) : 0);
+ 		}
+ 	}
+ 
+@@ -2031,18 +2070,20 @@ static int uclamp_effective_stats_show(struct seq_file *m, void *v)
+ 		seq_printf(m, "CPU %d\n", i);
+ 		seq_printf(m, "uclamp.min\n");
+ 		for (j = 0, index = 0; j < UCLAMP_STATS_SLOTS; j++, index += UCLAMP_STATS_STEP) {
++			u64 denom = stats->time_in_state_min[j] / 100;
++
+ 			seq_printf(m, "%d, %llu, %llu%%\n", index,
+ 					stats->effect_time_in_state_min[j] / NSEC_PER_MSEC,
+-					stats->effect_time_in_state_min[j] /
+-					(stats->time_in_state_min[j] / 100));
++					denom ? (stats->effect_time_in_state_min[j] / denom) : 0);
+ 		}
+ 
+ 		seq_printf(m, "uclamp.max\n");
+ 		for (j = 0, index = 0; j < UCLAMP_STATS_SLOTS; j++, index += UCLAMP_STATS_STEP) {
++			u64 denom = stats->time_in_state_max[j] / 100;
++
+ 			seq_printf(m, "%d, %llu, %llu%%\n", index,
+ 					stats->effect_time_in_state_max[j] / NSEC_PER_MSEC,
+-					stats->effect_time_in_state_max[j] /
+-					(stats->time_in_state_max[j] / 100));
++					denom ? (stats->effect_time_in_state_max[j] / denom) : 0);
+ 		}
+ 	}
+ 
+@@ -2058,21 +2099,24 @@ static int uclamp_util_diff_stats_show(struct seq_file *m, void *v)
+ 
+ 	seq_printf(m, "V, T(ms), %%\n");
+ 	for (i = 0; i < pixel_cpu_num; i++) {
++		u64 denom;
++
+ 		stats = &per_cpu(uclamp_stats, i);
++		denom = stats->total_time / 100;
+ 		seq_printf(m, "CPU %d - total time: %llu ms\n",
+ 				 i, stats->total_time / NSEC_PER_MSEC);
+ 		seq_printf(m, "util_diff_min\n");
+ 		for (j = 0, index = 0; j < UCLAMP_STATS_SLOTS; j++, index += UCLAMP_STATS_STEP) {
+ 			seq_printf(m, "%d, %llu, %llu%%\n", index,
+ 					stats->util_diff_min[j] / NSEC_PER_MSEC,
+-					stats->util_diff_min[j] / (stats->total_time / 100));
++					denom ? (stats->util_diff_min[j] / denom) : 0);
+ 		}
+ 
+ 		seq_printf(m, "util_diff_max\n");
+ 		for (j = 0, index = 0; j < UCLAMP_STATS_SLOTS; j++, index -= UCLAMP_STATS_STEP) {
+ 			seq_printf(m, "%d, %llu, %llu%%\n", index,
+ 					stats->util_diff_max[j] / NSEC_PER_MSEC,
+-					stats->util_diff_max[j] / (stats->total_time / 100));
++					denom ? (stats->util_diff_max[j] / denom) : 0);
+ 		}
+ 	}
+ 
+@@ -2606,7 +2650,7 @@ static int enable_hrtick_show(struct seq_file *m, void *v)
+ {
+ 	bool enabled;
+ 
+-	enabled = static_key_enabled(&sched_feat_keys[__SCHED_FEAT_HRTICK]);
++	enabled = sched_feat(HRTICK);
+ 	seq_printf(m, "%d\n", enabled);
+ 	return 0;
+ }
+@@ -2630,10 +2674,10 @@ static ssize_t enable_hrtick_store(struct file *filp,
+ 
+ 	if (!val) {
+ 		sysctl_sched_features &= ~(1UL << __SCHED_FEAT_HRTICK);
+-		static_key_disable(&sched_feat_keys[__SCHED_FEAT_HRTICK]);
++		static_key_disable(&sched_feat_keys[__SCHED_FEAT_HRTICK].key_true.key);
+ 	} else {
+ 		sysctl_sched_features |= 1UL << __SCHED_FEAT_HRTICK;
+-		static_key_enable(&sched_feat_keys[__SCHED_FEAT_HRTICK]);
++		static_key_enable(&sched_feat_keys[__SCHED_FEAT_HRTICK].key_false.key);
+ 	}
+ 
+ 	return count;
+@@ -2771,11 +2815,6 @@ static ssize_t sched_lib_mask_in_store(struct file *filp,
+ 
+ PROC_OPS_RW(sched_lib_mask_in);
+ 
+-extern ssize_t sched_lib_name_store(struct file *filp,
+-				const char __user *ubuffer, size_t count,
+-				loff_t *ppos);
+-extern int sched_lib_name_show(struct seq_file *m, void *v);
+-
+ PROC_OPS_RW(sched_lib_name);
+ 
+ extern bool disable_sched_setaffinity;
+@@ -2855,7 +2894,7 @@ static ssize_t idle_inject_little_trigger_store(struct file *filp,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (val == iidev_little_started)
++	if (!!val == iidev_little_started)
+ 		goto out;
+ 
+ 	iidev_little_started = !!val;
+@@ -2886,7 +2925,8 @@ static ssize_t idle_inject_little_run_duration_us_store(struct file *filp,
+ {
+ 	unsigned int run_duration = 0;
+ 	unsigned int idle_duration = 0;
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -2916,7 +2956,8 @@ static ssize_t idle_inject_little_idle_duration_us_store(struct file *filp,
+ {
+ 	unsigned int run_duration = 0;
+ 	unsigned int idle_duration = 0;
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -2934,7 +2975,8 @@ static ssize_t idle_inject_little_latency_us_store(struct file *filp,
+ 						const char __user *ubuf,
+ 						size_t count, loff_t *pos)
+ {
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -2963,7 +3005,7 @@ static ssize_t idle_inject_mid_trigger_store(struct file *filp,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (val == iidev_mid_started)
++	if (!!val == iidev_mid_started)
+ 		goto out;
+ 
+ 	iidev_mid_started = !!val;
+@@ -2994,7 +3036,8 @@ static ssize_t idle_inject_mid_run_duration_us_store(struct file *filp,
+ {
+ 	unsigned int run_duration = 0;
+ 	unsigned int idle_duration = 0;
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -3024,7 +3067,8 @@ static ssize_t idle_inject_mid_idle_duration_us_store(struct file *filp,
+ {
+ 	unsigned int run_duration = 0;
+ 	unsigned int idle_duration = 0;
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -3042,7 +3086,8 @@ static ssize_t idle_inject_mid_latency_us_store(struct file *filp,
+ 						const char __user *ubuf,
+ 						size_t count, loff_t *pos)
+ {
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -3071,7 +3116,7 @@ static ssize_t idle_inject_big_trigger_store(struct file *filp,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (val == iidev_big_started)
++	if (!!val == iidev_big_started)
+ 		goto out;
+ 
+ 	iidev_big_started = !!val;
+@@ -3102,7 +3147,8 @@ static ssize_t idle_inject_big_run_duration_us_store(struct file *filp,
+ {
+ 	unsigned int run_duration = 0;
+ 	unsigned int idle_duration = 0;
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -3132,7 +3178,8 @@ static ssize_t idle_inject_big_idle_duration_us_store(struct file *filp,
+ {
+ 	unsigned int run_duration = 0;
+ 	unsigned int idle_duration = 0;
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -3150,7 +3197,8 @@ static ssize_t idle_inject_big_latency_us_store(struct file *filp,
+ 						const char __user *ubuf,
+ 						size_t count, loff_t *pos)
+ {
+-	int val, ret;
++	unsigned int val;
++	int ret;
+ 
+ 	ret = kstrtouint_from_user(ubuf, count, 0, &val);
+ 	if (ret)
+@@ -3165,7 +3213,8 @@ PROC_OPS_WO(idle_inject_big_latency_us);
+ /* Sync Trigger mid and big clusters */
+ static int idle_inject_sync_trigger_show(struct seq_file *m, void *v)
+ {
+-	seq_printf(m, "%d\n", iidev_mid_started && iidev_big_started);
++	seq_printf(m, "%d\n",
++		   iidev_little_started && iidev_mid_started && iidev_big_started);
+ 	return 0;
+ }
+ static ssize_t idle_inject_sync_trigger_store(struct file *filp,
+@@ -3178,9 +3227,9 @@ static ssize_t idle_inject_sync_trigger_store(struct file *filp,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (val == iidev_little_started &&
+-	    val == iidev_mid_started &&
+-	    val == iidev_big_started)
++	if (!!val == iidev_little_started &&
++	    !!val == iidev_mid_started &&
++	    !!val == iidev_big_started)
+ 		goto out;
+ 
+ 	iidev_little_started = !!val;
+@@ -3225,7 +3274,7 @@ static ssize_t cpu_skip_mask_store(struct file *filp,
+ }
+ PROC_OPS_RW(cpu_skip_mask);
+ 
+-int priority_task_name_show(struct seq_file *m, void *v)
++static int priority_task_name_show(struct seq_file *m, void *v)
+ {
+ 	unsigned long irqflags;
+ 
+@@ -3238,7 +3287,7 @@ int priority_task_name_show(struct seq_file *m, void *v)
+ /*
+  * Accept multiple partial task names with comma separated
+  */
+-ssize_t priority_task_name_store(struct file *filp, const char __user *ubuf, size_t count,
++static ssize_t priority_task_name_store(struct file *filp, const char __user *ubuf, size_t count,
+ 				 loff_t *ppos)
+ {
+ 	char tmp[sizeof(priority_task_name)];
+@@ -3289,22 +3338,24 @@ static ssize_t priority_task_boost_value_store(struct file *filp, const char __u
+ }
+ PROC_OPS_RW(priority_task_boost_value);
+ 
+-int prefer_idle_task_name_show(struct seq_file *m, void *v)
++static int prefer_idle_task_name_show(struct seq_file *m, void *v)
+ {
++	unsigned long flags;
+ 
+-	spin_lock(&prefer_idle_task_name_lock);
++	spin_lock_irqsave(&prefer_idle_task_name_lock, flags);
+ 	seq_printf(m, "%s\n", prefer_idle_task_name);
+-	spin_unlock(&prefer_idle_task_name_lock);
++	spin_unlock_irqrestore(&prefer_idle_task_name_lock, flags);
+ 	return 0;
+ }
+ 
+ /*
+  * Accept multiple partial task names with comma separated
+  */
+-ssize_t prefer_idle_task_name_store(struct file *filp, const char __user *ubuf, size_t count,
++static ssize_t prefer_idle_task_name_store(struct file *filp, const char __user *ubuf, size_t count,
+ 				 loff_t *ppos)
+ {
+ 	char tmp[sizeof(prefer_idle_task_name)];
++	unsigned long flags;
+ 
+ 	if (count >= sizeof(prefer_idle_task_name))
+ 		return -EINVAL;
+@@ -3313,9 +3364,9 @@ ssize_t prefer_idle_task_name_store(struct file *filp, const char __user *ubuf,
+ 		return -EFAULT;
+ 	tmp[count] = '\0';
+ 
+-	spin_lock(&prefer_idle_task_name_lock);
++	spin_lock_irqsave(&prefer_idle_task_name_lock, flags);
+ 	strscpy(prefer_idle_task_name, tmp, sizeof(prefer_idle_task_name));
+-	spin_unlock(&prefer_idle_task_name_lock);
++	spin_unlock_irqrestore(&prefer_idle_task_name_lock, flags);
+ 
+ 	if (set_prefer_idle_task_name())
+ 		return -EINVAL;
+@@ -3433,7 +3484,7 @@ static ssize_t check_tgid_type_store(struct file *filp,
+ }
+ PROC_OPS_WO(check_tgid_type);
+ 
+-int boost_at_fork_task_name_show(struct seq_file *m, void *v)
++static int boost_at_fork_task_name_show(struct seq_file *m, void *v)
+ {
+ 	unsigned long irqflags;
+ 
+@@ -3446,7 +3497,7 @@ int boost_at_fork_task_name_show(struct seq_file *m, void *v)
+ /*
+  * Accepts a single value only.
+  */
+-ssize_t boost_at_fork_task_name_store(struct file *filp, const char __user *ubuf, size_t count,
++static ssize_t boost_at_fork_task_name_store(struct file *filp, const char __user *ubuf, size_t count,
+ 				 loff_t *ppos)
+ {
+ 	char tmp[sizeof(boost_at_fork_task_name)];
+@@ -3508,7 +3559,7 @@ static ssize_t boost_at_fork_duration_store(struct file *filp,
+ 					    const char __user *ubuf,
+ 					    size_t count, loff_t *pos)
+ {
+-	unsigned long val;
++	unsigned long val, duration_ns;
+ 	char buf[MAX_PROC_SIZE];
+ 
+ 	if (count >= sizeof(buf))
+@@ -3523,7 +3574,9 @@ static ssize_t boost_at_fork_duration_store(struct file *filp,
+ 		return -EINVAL;
+ 
+ 	/* Change from millisecond to nanosecond. */
+-	vendor_sched_boost_at_fork_duration = val * 1000000;
++	if (check_mul_overflow(val, 1000000UL, &duration_ns))
++		return -ERANGE;
++	vendor_sched_boost_at_fork_duration = duration_ns;
+ 
+ 	return count;
+ }
+@@ -3696,7 +3749,6 @@ static struct pentry entries[] = {
+ 	PROC_ENTRY(check_tgid_type),
+ };
+ 
+-
+ int create_procfs_node(void)
+ {
+ 	int i;
+@@ -3715,17 +3767,17 @@ int create_procfs_node(void)
+ 	/* create vendor group directories */
+ 	group_root_dir = proc_mkdir("groups", vendor_sched);
+ 	if (!group_root_dir)
+-		goto out;
++		goto err_remove_proc;
+ 
+ 	/* create sched qos directory */
+ 	sched_qos_dir = proc_mkdir("sched_qos", vendor_sched);
+ 	if (!sched_qos_dir)
+-		goto out;
++		goto err_remove_proc;
+ 
+ 	for (i = 0; i < VG_MAX; i++) {
+ 		group_dirs[i] = proc_mkdir(GRP_NAME[i], group_root_dir);
+ 		if (!group_dirs[i]) {
+-			goto out;
++			goto err_remove_proc;
+ 		}
+ 	}
+ 
+@@ -3757,9 +3809,7 @@ int create_procfs_node(void)
+ 					parent_directory, entries[i].fops)) {
+ 			pr_debug("%s(), create %s failed\n",
+ 					__func__, entries[i].name);
+-			remove_proc_entry("vendor_sched", NULL);
+-
+-			goto out;
++			goto err_remove_proc;
+ 		}
+ 	}
+ 
+@@ -3778,7 +3828,7 @@ int create_procfs_node(void)
+ 		cpumask_set_cpu(i, &cpumask);
+ 	iidev_l = idle_inject_register(&cpumask);
+ 	if (!iidev_l)
+-		goto out;
++		goto err_remove_proc;
+ 	idle_inject_set_duration(iidev_l, 2000, 14000);
+ 	idle_inject_set_latency(iidev_l, 5000);
+ 
+@@ -3787,7 +3837,7 @@ int create_procfs_node(void)
+ 		cpumask_set_cpu(i, &cpumask);
+ 	iidev_m = idle_inject_register(&cpumask);
+ 	if (!iidev_m)
+-		goto out;
++		goto err_unreg_l;
+ 	idle_inject_set_duration(iidev_m, 2000, 14000);
+ 	idle_inject_set_latency(iidev_m, 5000);
+ 
+@@ -3796,14 +3846,22 @@ int create_procfs_node(void)
+ 		cpumask_set_cpu(i, &cpumask);
+ 	iidev_b = idle_inject_register(&cpumask);
+ 	if (!iidev_b)
+-		goto out;
++		goto err_unreg_m;
+ 	idle_inject_set_duration(iidev_b, 2000, 14000);
+ 	idle_inject_set_latency(iidev_b, 5000);
+ 
+ 	return 0;
+ 
++err_unreg_m:
++	idle_inject_unregister(iidev_m);
++	iidev_m = NULL;
++err_unreg_l:
++	idle_inject_unregister(iidev_l);
++	iidev_l = NULL;
++err_remove_proc:
++	remove_proc_subtree("vendor_sched", NULL);
+ out:
+ 	return -ENOMEM;
+ }
+ 
+-MODULE_IMPORT_NS(IDLE_INJECT);
++MODULE_IMPORT_NS("IDLE_INJECT");
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
+index edfa5a1e8cee..97f848e84f5c 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/rt.c
+@@ -12,16 +12,12 @@
+ #include <kernel/sched/pelt.h>
+ 
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ #include "sched_events.h"
+ 
+-extern unsigned long cpu_util(int cpu);
+ extern unsigned long task_util(struct task_struct *p);
+-extern int cpu_is_idle(int cpu);
+-extern int sched_cpu_idle(int cpu);
+ extern int ___update_load_sum(u64 now, struct sched_avg *sa, unsigned long load,
+ 			      unsigned long runnable, int running);
+-extern void ___update_load_avg(struct sched_avg *sa, unsigned long load);
+-extern int get_cluster_enabled(int cluster);
+ 
+ extern struct cpumask cpu_skip_mask_rt;
+ 
+@@ -87,18 +83,21 @@ void check_migrate_rt_task(struct rq *rq, struct task_struct *p)
+ 	bool fits, fits_orig;
+ 	struct task_struct *push_task = NULL;
+ 
++	raw_spin_rq_lock(rq);
+ 	/*
+ 	 * Since stopper masquerades as RT task with prio 0, we must find
+ 	 * a better way to detect the RT class.
+ 	 *
+ 	 * p->sched_class can be used, but requires exporting stuff from GKI
+ 	 * that is defined in linker scripts..
++	 *
++	 * Under proxy execution, get_push_task() operates on rq->donor while
++	 * push_cpu_stop() checks migration_disabled on that task rather than
++	 * exec_ctx. Only push a normal non-proxy running RT task here.
+ 	 */
+-	if (!p->prio || !rt_task(p))
+-		return;
+-
+-	raw_spin_rq_lock(rq);
+-	if (task_on_rq_migrating(p))
++	if (!task_current(rq, p) || !task_current_donor(rq, p) ||
++	    task_is_blocked(p) || p->prio <= 0 || p->prio >= MAX_RT_PRIO ||
++	    !rt_task(p) || task_on_rq_migrating(p))
+ 		goto unlock;
+ 
+ 	rt_task_fits_capacity(p, cpu_of(rq), &fits, &fits_orig);
+@@ -114,8 +113,10 @@ void check_migrate_rt_task(struct rq *rq, struct task_struct *p)
+ 	if (!fits_orig) {
+ 		push_task = get_push_task(rq);
+ 		if (push_task) {
++			preempt_disable();
+ 			raw_spin_rq_unlock(rq);
+ 			stop_one_cpu_nowait(cpu_of(rq), push_cpu_stop, push_task, &rq->push_work);
++			preempt_enable();
+ 			return;
+ 		}
+ 	}
+@@ -133,7 +134,6 @@ static int find_least_loaded_cpu(struct task_struct *p, struct cpumask *lowest_m
+ 	bool task_fits[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+ 	bool task_fits_original[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+ 	bool overutilize[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+-	bool candidates[CONFIG_VH_SCHED_MAX_CPU_NR] = { 0 };
+ 	int cpu, best_cpu = -1;
+ 	unsigned long min_cpu_util;
+ 	unsigned long min_cpu_capacity;
+@@ -146,12 +146,13 @@ static int find_least_loaded_cpu(struct task_struct *p, struct cpumask *lowest_m
+ 	bool fit_orig_and_non_overutilized_found = false, fit_orig_and_overutilized_found = false;
+ 	unsigned long rq_util_min, rq_util_max;
+ 
++	if (backup_mask)
++		cpumask_clear(backup_mask);
++
+ 	if (cpumask_weight(lowest_mask) == 1)
+ 		return cpumask_first(lowest_mask);
+ 
+ 	rcu_read_lock();
+-
+-	cpumask_clear(backup_mask);
+ 	min_exit_lat = UINT_MAX;
+ 	min_cpu_util = ULONG_MAX;
+ 	min_cpu_capacity = ULONG_MAX;
+@@ -231,7 +232,9 @@ static int find_least_loaded_cpu(struct task_struct *p, struct cpumask *lowest_m
+ 		else if (fit_orig_and_overutilized_found && (!task_fits_original[cpu]))
+ 			continue;
+ 
+-		candidates[cpu] = 1;
++		/* The caller owns this mask. Remove the winner after selection. */
++		if (backup_mask && cpu_importance[cpu] <= DEFAULT_IMPRATANCE_THRESHOLD)
++			__cpumask_set_cpu(cpu, backup_mask);
+ 
+ 		/* Always prefer cpu with the least importance. */
+ 		if (cpu_importance[cpu] > least_importance)
+@@ -271,17 +274,13 @@ static int find_least_loaded_cpu(struct task_struct *p, struct cpumask *lowest_m
+ 		best_cpu = cpu;
+ 	}
+ 
+-	/* Set cpus with importance less than or equal to 1024 as backup */
+-	for_each_cpu(cpu, lowest_mask) {
+-		if (candidates[cpu] && cpu_importance[cpu] <= DEFAULT_IMPRATANCE_THRESHOLD &&
+-		    cpu != best_cpu)
+-			cpumask_set_cpu(cpu, backup_mask);
+-	}
++	if (backup_mask && best_cpu >= 0)
++		__cpumask_clear_cpu(best_cpu, backup_mask);
+ 
+ 	rcu_read_unlock();
+ 
+ out:
+-	if (trace_sched_find_least_loaded_cpu_enabled())
++	if (backup_mask && trace_sched_find_least_loaded_cpu_enabled())
+ 		trace_sched_find_least_loaded_cpu(p, get_vendor_group(p),
+ 						  uclamp_eff_value_pixel_mod(p, UCLAMP_MIN),
+ 						  uclamp_eff_value_pixel_mod(p, UCLAMP_MAX),
+@@ -312,11 +311,13 @@ static int __find_lowest_rq(struct task_struct *p, struct cpumask *lowest_mask,
+ 		return -1;
+ 
+ 	if (p->nr_cpus_allowed == 1) {
++		cpumask_clear(backup_mask);
+ 		return cpumask_first(p->cpus_ptr);
+ 	}
+ 
+ 	ret = cpupri_find_fitness(&task_rq(p)->rd->cpupri, p, p, lowest_mask, NULL);
+ 	if (!ret) {
++		cpumask_clear(backup_mask);
+ 		return -1;
+ 	}
+ 
+@@ -375,17 +376,41 @@ static int find_lowest_rq(struct task_struct *p, struct cpumask *backup_mask)
+ void rvh_find_lowest_rq_pixel_mod(void *data, struct task_struct *p,
+ 				  struct task_struct *exec_ctx, struct cpumask *lowest_mask,
+ 				  int ret, int *cpu)
+-
+ {
+ 	struct cpumask backup_mask;
+-	*cpu = __find_lowest_rq(p, lowest_mask, &backup_mask);
++	int best_cpu;
++
++	*cpu = -1;
++
++	/*
++	 * Honor core cpupri results and fall back conservatively when no
++	 * target mask was found or when proxy execution decouples the
++	 * scheduling context from its execution context.
++	 */
++	if (unlikely(!ret || !p || !lowest_mask || cpumask_empty(lowest_mask)))
++		return;
++
++	if (exec_ctx != p || task_is_blocked(p) || p->nr_cpus_allowed == 1)
++		return;
++
++	best_cpu = find_least_loaded_cpu(p, lowest_mask,
++					 trace_sched_find_least_loaded_cpu_enabled() ?
++					 &backup_mask : NULL);
++	if (best_cpu < 0 || best_cpu >= nr_cpu_ids)
++		return;
++
++	if (!cpumask_test_cpu(best_cpu, lowest_mask) ||
++	    !cpumask_test_cpu(best_cpu, p->cpus_ptr) ||
++	    cpu_busy_with_softirqs(best_cpu))
++		return;
++
++	*cpu = best_cpu;
+ }
+ 
+ void rvh_select_task_rq_rt_pixel_mod(void *data, struct task_struct *p, int prev_cpu, int sd_flag,
+ 				     int wake_flags, int *new_cpu)
+ {
+-	struct task_struct *curr, *tgt_task;
+-	struct rq *rq;
++	struct task_struct *tgt_task;
+ 	struct rq *this_cpu_rq;
+ 	int target = -1;
+ 	bool sync = !!(wake_flags & WF_SYNC);
+@@ -401,10 +426,12 @@ void rvh_select_task_rq_rt_pixel_mod(void *data, struct task_struct *p, int prev
+ 	if (sd_flag != SD_BALANCE_WAKE && sd_flag != SD_BALANCE_FORK)
+ 		goto out;
+ 
+-	rq = cpu_rq(prev_cpu);
++	if (task_is_blocked(p)) {
++		*new_cpu = -1;
++		return;
++	}
+ 
+ 	rcu_read_lock();
+-	curr = READ_ONCE(rq->curr);
+ 	this_cpu = smp_processor_id();
+ 	this_cpu_rq = cpu_rq(this_cpu);
+ 
+@@ -430,14 +457,16 @@ void rvh_select_task_rq_rt_pixel_mod(void *data, struct task_struct *p, int prev
+ 
+ 	if (target != -1) {
+ 		tgt_task = READ_ONCE(cpu_rq(target)->curr);
+-		if (task_may_not_preempt_pixel_mod(tgt_task, target) ||
+-			p->prio >= cpu_rq(target)->rt.highest_prio.curr) {
++		if (!cpumask_test_cpu(target, p->cpus_ptr) ||
++		    task_may_not_preempt_pixel_mod(tgt_task, target) ||
++		    p->prio >= cpu_rq(target)->rt.highest_prio.curr) {
+ 			target = -1;
+ 
+ 			for_each_cpu(i, &backup_mask) {
+ 				tgt_task = READ_ONCE(cpu_rq(i)->curr);
+-				if (task_may_not_preempt_pixel_mod(tgt_task, i) ||
+-					p->prio >= cpu_rq(i)->rt.highest_prio.curr) {
++				if (!cpumask_test_cpu(i, p->cpus_ptr) ||
++				    task_may_not_preempt_pixel_mod(tgt_task, i) ||
++				    p->prio >= cpu_rq(i)->rt.highest_prio.curr) {
+ 					continue;
+ 				} else {
+ 					target = i;
+@@ -480,7 +509,7 @@ static void vrq_update_util_removed(struct rq *rq, u32 divider) {
+ 	struct vendor_rq_struct *vrq = get_vendor_rq_struct(rq);
+ 	unsigned long removed_util = 0;
+ 
+-	if (vrq->util_removed) {
++	if (READ_ONCE(vrq->util_removed)) {
+ 		raw_spin_lock(&vrq->lock);
+ 		swap(vrq->util_removed, removed_util);
+ 		raw_spin_unlock(&vrq->lock);
+@@ -504,11 +533,18 @@ void rvh_update_rt_rq_load_avg_pixel_mod(void *data, u64 now, struct rq *rq, str
+ 	}
+ 
+ 	if (!p->se.avg.last_update_time) {
++		unsigned long util_avg = min_t(unsigned long,
++					       rq->avg_rt.util_avg + p->se.avg.util_avg,
++					       SCHED_CAPACITY_SCALE);
++		unsigned long util_sum = min_t(unsigned long,
++					       rq->avg_rt.util_sum + p->se.avg.util_avg * divider,
++					       (unsigned long)LOAD_AVG_MAX << SCHED_CAPACITY_SHIFT);
++
+ 		// RT task p got migrated to this cpu, add its load to the rt util of rq
+ 		p->se.avg.last_update_time = rq->avg_rt.last_update_time;
+ 		p->se.avg.util_sum = p->se.avg.util_avg * divider;
+-		rq->avg_rt.util_avg += p->se.avg.util_avg;
+-		rq->avg_rt.util_sum += p->se.avg.util_sum;
++		WRITE_ONCE(rq->avg_rt.util_avg, util_avg);
++		WRITE_ONCE(rq->avg_rt.util_sum, util_sum);
+ 	}
+ 
+ 	vrq_update_util_removed(rq, divider);
+@@ -523,7 +559,8 @@ void rvh_set_task_cpu_pixel_mod(void *data, struct task_struct *p, unsigned int
+ 	struct vendor_rq_struct *vrq;
+ 	unsigned long flags;
+ 
+-	if (p->prio >= MAX_RT_PRIO)
++	/* Skip non-RT (including PI-boosted CFS) and detached RT tasks. */
++	if (!task_has_rt_policy(p) || !p->se.avg.last_update_time)
+ 		return;
+ 
+ 	vrq = get_vendor_rq_struct(cpu_rq(task_cpu(p)));
+@@ -534,19 +571,3 @@ void rvh_set_task_cpu_pixel_mod(void *data, struct task_struct *p, unsigned int
+ 
+ 	p->se.avg.last_update_time = 0;
+ }
+-
+-void vh_dump_throttled_rt_tasks_mod(void *data, int cpu, u64 clock, ktime_t rt_period,
+-				    u64 rt_runtime, s64 rt_period_timer_expires)
+-{
+-#if IS_ENABLED(CONFIG_SCHED_INFO)
+-	printk_deferred("RT %s (%d) run %llu ns over rt throttled threshold %llu ns on cpu %d",
+-			current->comm,
+-			current->pid,
+-			clock - current->sched_info.last_arrival,
+-			rt_runtime,
+-			cpu);
+-#else
+-	printk_deferred("RT %s (%d) run over rt throttled threshold %llu ns on cpu %d",
+-			current->comm, current->pid, rt_runtime, cpu);
+-#endif
+-}
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h
+new file mode 100644
+index 000000000000..dda4370fd179
+--- /dev/null
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_callbacks.h
+@@ -0,0 +1,116 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _VH_SCHED_CALLBACKS_H
++#define _VH_SCHED_CALLBACKS_H
++
++#include <linux/sched.h>
++#include "../../include/sched.h"
++
++struct cfs_rq;
++struct rq_flags;
++struct sched_attr;
++struct seq_file;
++struct vendor_task_struct;
++
++/* core.c */
++void vh_scheduler_tick_pixel_mod(void *data, struct rq *rq);
++void vh_sched_switch_pixel_mod(void *data, bool preempt, struct task_struct *prev,
++			       struct task_struct *next, unsigned int prev_state);
++void rvh_enqueue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p, int flags);
++void rvh_dequeue_task_pixel_mod(void *data, struct rq *rq, struct task_struct *p, int flags);
++void rvh_set_cpus_allowed_by_task(void *data, const struct cpumask *cpu_valid_mask,
++	const struct cpumask *new_mask, struct task_struct *p, unsigned int *dest_cpu);
++void rvh_rtmutex_prepare_setprio_pixel_mod(void *data, struct task_struct *p,
++	struct task_struct *pi_task);
++void rvh_try_to_wake_up_success_pixel_mod(void *data, struct task_struct *p);
++void set_cluster_enabled_cb(int cluster, int enabled);
++int get_cluster_enabled(int cluster);
++
++/* fair.c */
++int sched_cpu_idle(int cpu);
++void init_vendor_group_data(void);
++void init_pixel_em(void);
++void migrate_vendor_group_util(struct task_struct *p, unsigned int old, unsigned int new);
++unsigned long cpu_util(int cpu);
++struct vendor_group_property *get_vendor_group_property(enum vendor_group group);
++#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
++struct vendor_util_group_property *get_vendor_util_group_property(enum utilization_group group);
++#endif
++void rvh_util_fits_cpu_pixel_mod(void *data, unsigned long util, unsigned long uclamp_min,
++	unsigned long uclamp_max, int cpu, bool *fits, bool *done);
++int cpu_is_idle(int cpu);
++void update_task_prio(struct task_struct *p, struct vendor_task_struct *vp, bool val);
++int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
++		cpumask_t *valid_mask);
++void rvh_set_iowait_pixel_mod(void *data, struct task_struct *p, struct rq *rq,
++			      int *should_iowait_boost);
++void rvh_cpu_overutilized_pixel_mod(void *data, int cpu, int *overutilized);
++void initialize_vendor_group_property(void);
++void rvh_check_preempt_wakeup_pixel_mod(void *data, struct rq *rq, struct task_struct *p,
++			bool *preempt, bool *nopreempt, int wake_flags, struct sched_entity *se,
++			struct sched_entity *pse);
++void rvh_util_est_update_pixel_mod(void *data, struct cfs_rq *cfs_rq, struct task_struct *p,
++				    bool task_sleep, int *ret);
++void rvh_post_init_entity_util_avg_pixel_mod(void *data, struct sched_entity *se);
++void vh_sched_uclamp_validate_pixel_mod(void *data, struct task_struct *tsk,
++					const struct sched_attr *attr,
++					int *ret, bool *done);
++void vh_sched_setscheduler_uclamp_pixel_mod(void *data, struct task_struct *tsk, int clamp_id,
++					    unsigned int value);
++void vh_dup_task_struct_pixel_mod(void *data, struct task_struct *tsk, struct task_struct *orig);
++void rvh_select_task_rq_fair_pixel_mod(void *data, struct task_struct *p, int prev_cpu, int sd_flag,
++				       int wake_flags, int *target_cpu);
++void rvh_set_user_nice_locked_pixel_mod(void *data, struct task_struct *p, long *nice,
++					bool *allowed);
++void rvh_setscheduler_prio_pixel_mod(void *data, struct task_struct *p);
++void sched_newidle_balance_pixel_mod(void *data, struct rq *this_rq, struct rq_flags *rf,
++		int *pulled_task, int *done);
++void rvh_can_migrate_task_pixel_mod(void *data, struct task_struct *mp,
++	int dst_cpu, int *can_migrate);
++void rvh_attach_entity_load_avg_pixel_mod(void *data, struct cfs_rq *cfs_rq,
++					  struct sched_entity *se);
++void rvh_detach_entity_load_avg_pixel_mod(void *data, struct cfs_rq *cfs_rq,
++					  struct sched_entity *se);
++void rvh_update_load_avg_pixel_mod(void *data, u64 now, struct cfs_rq *cfs_rq,
++				   struct sched_entity *se);
++void rvh_remove_entity_load_avg_pixel_mod(void *data, struct cfs_rq *cfs_rq,
++					  struct sched_entity *se);
++void rvh_update_blocked_fair_pixel_mod(void *data, struct rq *rq);
++void rvh_enqueue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_struct *p, int flags);
++void rvh_dequeue_task_fair_pixel_mod(void *data, struct rq *rq, struct task_struct *p, int flags);
++void vh_sched_resume_end(void *data, void *unused);
++unsigned long cpu_util_cfs_group_mod(int cpu);
++
++/* procfs_node.c */
++int create_procfs_node(void);
++
++/* rt.c */
++void rvh_find_lowest_rq_pixel_mod(void *data, struct task_struct *p,
++				  struct task_struct *exec_ctx, struct cpumask *lowest_mask,
++				  int ret, int *cpu);
++void rvh_select_task_rq_rt_pixel_mod(void *data, struct task_struct *p, int prev_cpu, int sd_flag,
++				     int wake_flags, int *new_cpu);
++void rvh_update_rt_rq_load_avg_pixel_mod(void *data, u64 now, struct rq *rq, struct task_struct *p,
++					 int running);
++void rvh_set_task_cpu_pixel_mod(void *data, struct task_struct *p, unsigned int new_cpu);
++
++/* cpufreq_gov.c */
++unsigned int map_scaling_freq(int cpu, unsigned int freq);
++void rvh_build_perf_domains_pixel_mod(void *data, bool *eas_check);
++int pmu_poll_enable(void);
++void pmu_poll_disable(void);
++int pmu_poll_init(void);
++
++/* pelt.c */
++void ___update_load_avg(struct sched_avg *sa, unsigned long load);
++
++/* sched_lib.c */
++ssize_t sched_lib_name_store(struct file *filp,
++			     const char __user *ubuffer, size_t count,
++			     loff_t *ppos);
++int sched_lib_name_show(struct seq_file *m, void *v);
++void rvh_sched_setaffinity_mod(void *data, struct task_struct *task,
++				const struct cpumask *in_mask, int *res);
++void vh_set_task_comm_pixel_mod(void *data, struct task_struct *p, bool exec);
++int set_prefer_idle_task_name(void);
++
++#endif /* _VH_SCHED_CALLBACKS_H */
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_events.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_events.h
+index a6b69bfb6ae2..6df9b9d2011a 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_events.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_events.h
+@@ -8,7 +8,7 @@
+ #define _SCHED_EVENTS_H
+ 
+ #define PATH_SIZE		64
+-#define __SPAN_SIZE		(round_up(NR_CPUS, 4)/4)
++#define __SPAN_SIZE		(round_up(NR_CPUS, 4)/4 + 16)
+ #define SPAN_SIZE		(__SPAN_SIZE > MAX_SPAN_SIZE ? MAX_SPAN_SIZE : __SPAN_SIZE)
+ 
+ #include <linux/tracepoint.h>
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c
+index 2794f5a07618..6ab98efcb78b 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_lib.c
+@@ -12,6 +12,7 @@
+ #include <kernel/sched/sched.h>
+ 
+ #include "sched_priv.h"
++#include "sched_callbacks.h"
+ 
+ static char sched_lib_name[LIB_PATH_LENGTH];
+ unsigned long sched_lib_mask_out_val;
+@@ -84,8 +85,10 @@ static bool is_sched_lib_based_app(pid_t pid)
+ 
+ 	// Copy lib name for thread safe access
+ 	mutex_lock(&__sched_lib_name_mutex);
+-	if (strnlen(sched_lib_name, LIB_PATH_LENGTH) == 0)
++	if (strnlen(sched_lib_name, LIB_PATH_LENGTH) == 0) {
++		mutex_unlock(&__sched_lib_name_mutex);
+ 		goto put_task_struct;
++	}
+ 	strscpy(tmp_lib_name, sched_lib_name, LIB_PATH_LENGTH);
+ 	mutex_unlock(&__sched_lib_name_mutex);
+ 
+@@ -156,14 +159,20 @@ void rvh_sched_setaffinity_mod(void *data, struct task_struct *task,
+  */
+ static inline void boost_priority_task(struct task_struct *p)
+ {
+-	struct rq *rq = task_rq(p);
++	struct rq *rq;
+ 	struct rq_flags rf;
+ 
+-	rq_lock_irqsave(rq, &rf);
+-	uclamp_rq_dec_id(task_rq(p), p, UCLAMP_MIN);
+-	uclamp_se_set(&p->uclamp_req[UCLAMP_MIN], vendor_sched_priority_task_boost_value, true);
+-	uclamp_rq_inc_id(task_rq(p), p, UCLAMP_MIN);
+-	rq_unlock_irqrestore(rq, &rf);
++	rq = task_rq_lock(p, &rf);
++	if (p->uclamp[UCLAMP_MIN].active) {
++		uclamp_rq_dec_id(rq, p, UCLAMP_MIN);
++		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
++			      vendor_sched_priority_task_boost_value, true);
++		uclamp_rq_inc_id(rq, p, UCLAMP_MIN);
++	} else {
++		uclamp_se_set(&p->uclamp_req[UCLAMP_MIN],
++			      vendor_sched_priority_task_boost_value, true);
++	}
++	task_rq_unlock(rq, p, &rf);
+ }
+ 
+ void vh_set_task_comm_pixel_mod(void *data, struct task_struct *p, bool exec)
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
+index 0b85788d5042..658187a2aabe 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
+@@ -96,7 +96,16 @@ static inline unsigned long task_runnable(struct task_struct *p)
+ {
+ 	return READ_ONCE(p->se.avg.runnable_avg);
+ }
+-#include "../drivers/android/binder_internal.h"
++#ifndef CONFIG_RT_SOFTIRQ_AWARE_SCHED
++static inline bool cpu_busy_with_softirqs(int cpu)
++{
++	return false;
++}
++#endif
++
++#ifndef SCHED_WARN_ON
++#define SCHED_WARN_ON(x)	WARN_ON_ONCE(x)
++#endif
+ #include <asm/atomic.h>
+ 
+ #define UCLAMP_STATS_SLOTS  21
+@@ -347,7 +356,7 @@ struct vendor_cfs_util {
+ 	struct sched_avg avg;
+ 	unsigned long util_removed;
+ 	unsigned long util_est;
+-};
++} ____cacheline_aligned_in_smp;
+ #endif
+ 
+ struct vendor_group_list {
+@@ -355,7 +364,7 @@ struct vendor_group_list {
+ 	raw_spinlock_t lock;
+ 	struct list_head *cur_iterator;
+ 	struct mutex iter_mutex;
+-};
++} ____cacheline_aligned_in_smp;
+ 
+ unsigned long apply_dvfs_headroom(unsigned long util, int cpu, bool tapered);
+ unsigned long map_util_freq_pixel_mod(unsigned long util, unsigned long freq,
+@@ -446,10 +455,10 @@ static inline unsigned long capacity_of(int cpu)
+ 	return cpu_rq(cpu)->cpu_capacity;
+ }
+ 
+-extern inline void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
+-				    enum uclamp_id clamp_id);
+-extern inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
+-				    enum uclamp_id clamp_id);
++void uclamp_rq_inc_id(struct rq *rq, struct task_struct *p,
++		      enum uclamp_id clamp_id);
++void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
++		      enum uclamp_id clamp_id);
+ 
+ static inline void
+ uclamp_update_active_locked(struct task_struct *p, enum uclamp_id clamp_id)
+@@ -679,11 +688,11 @@ struct vendor_rq_struct {
+ 	atomic_t num_adpf_tasks;
+ };
+ 
+-ANDROID_VENDOR_CHECK_SIZE_ALIGN(u64 android_vendor_data1[96], struct vendor_rq_struct t);
++ANDROID_VENDOR_CHECK_SIZE_ALIGN(u64 android_oem_data1[16], struct vendor_rq_struct t);
+ 
+ static inline struct vendor_rq_struct *get_vendor_rq_struct(struct rq *rq)
+ {
+-	return (struct vendor_rq_struct *)rq->android_vendor_data1;
++	return (struct vendor_rq_struct *)rq->android_oem_data1;
+ }
+ 
+ static inline bool get_adpf(struct task_struct *p, bool inherited)
+@@ -909,6 +918,9 @@ static inline void init_vendor_task_struct(struct vendor_task_struct *v_tsk)
+ 	v_tsk->prev_sched_qos_user_defined_flag = 0;
+ 	init_vendor_inheritance_struct(&v_tsk->vi);
+ 	v_tsk->adpf_adj = 0;
++#if IS_ENABLED(CONFIG_USE_VENDOR_GROUP_UTIL)
++	v_tsk->util_est_enqueued = 0;
++#endif
+ 	v_tsk->real_cap_avg = 0;
+ 	v_tsk->real_cap_update_ns = 0;
+ 	v_tsk->real_cap_total_ns = 0;
+@@ -934,11 +946,10 @@ extern unsigned int sysctl_sched_uclamp_max_filter_rt;
+ static inline bool uclamp_can_ignore_uclamp_min(struct rq *rq,
+ 						struct task_struct *p)
+ {
+-	struct cpufreq_policy *policy;
+ 	struct sched_entity *se;
+ 	unsigned long runtime;
+ 
+-	if (SCHED_WARN_ON(!uclamp_is_used()))
++	if (!uclamp_is_used())
+ 		return false;
+ 
+ 	if (!static_branch_likely(&uclamp_min_filter_enable))
+@@ -977,16 +988,7 @@ static inline bool uclamp_can_ignore_uclamp_min(struct rq *rq,
+ 	if (!runtime)
+ 		return false;
+ 
+-	/*
+-	 * XXX: This can explode if the governor changes in the wrong moment.
+-	 * We need to create per cpu variables and access those instead. This
+-	 * will be addressed in the future.
+-	 */
+-	policy = cpufreq_cpu_get_raw(cpu_of(rq));
+-	if (!policy)
+-		return false;
+-
+-	if (runtime >= sysctl_sched_uclamp_min_filter_us * 1000)
++	if (runtime >= (u64)sysctl_sched_uclamp_min_filter_us * NSEC_PER_USEC)
+ 		return false;
+ 
+ 	return true;
+@@ -1016,7 +1018,7 @@ static inline bool uclamp_can_ignore_uclamp_max(struct rq *rq,
+ 	struct cfs_rq *cfs_rq;
+ 	bool is_rt = rt_task(p);
+ 
+-	if (SCHED_WARN_ON(!uclamp_is_used()))
++	if (!uclamp_is_used())
+ 		return false;
+ 
+ 	if (!static_branch_likely(&uclamp_max_filter_enable))
+@@ -1125,6 +1127,14 @@ static inline bool apply_uclamp_filters(struct rq *rq, struct task_struct *p)
+ 	unsigned long rq_uclamp_max = rq->uclamp[UCLAMP_MAX].value;
+ 	bool force_cpufreq_update;
+ 
++	/*
++	 * During the brief ARM64 jump-label transition when sched_uclamp_used
++	 * turns on, GKI uclamp_rq_inc() may not have accounted @p yet.
++	 */
++	if (unlikely(!p->uclamp[UCLAMP_MIN].active &&
++		     !p->uclamp[UCLAMP_MAX].active))
++		return false;
++
+ 	/*
+ 	 * For AUTO_UCLAMP_MAX_FLAG_GROUP the effective value should have been
+ 	 * updated correctly already by uclamp_rq_inc_id() by GKI. But for
+@@ -1238,7 +1248,7 @@ static inline void update_adpf_counter(struct task_struct *p, bool old_adpf)
+ {
+ 	lockdep_assert_rq_held(task_rq(p));
+ 
+-	if (task_on_rq_queued(p)) {
++	if (task_on_rq_queued(p) && !p->se.sched_delayed) {
+ 		if (old_adpf && !get_adpf(p, true))
+ 			dec_adpf_counter(p, task_rq(p));
+ 		else if (!old_adpf && get_adpf(p, true))
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_tp.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_tp.c
+index b8ca24909edf..91c25e533cc9 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_tp.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_tp.c
+@@ -223,7 +223,7 @@ static void sched_overutilized(void *data, struct root_domain *rd, bool overutil
+ 	if (trace_sched_overutilized_enabled()) {
+ 		char span[SPAN_SIZE];
+ 
+-		cpumap_print_to_pagebuf(false, span, sched_trace_rd_span(rd));
++		scnprintf(span, sizeof(span), "%*pb", cpumask_pr_args(sched_trace_rd_span(rd)));
+ 
+ 		trace_sched_overutilized(overutilized, span);
+ 	}
+@@ -273,4 +273,5 @@ static void sched_tp_finish(void)
+ module_init(sched_tp_init);
+ module_exit(sched_tp_finish);
+ 
++MODULE_DESCRIPTION("Google Pixel scheduler tracepoints");
+ MODULE_LICENSE("GPL");
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology.c
+index 75342294ac8a..1471b1900710 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/sched.h>
++#include "topology_callbacks.h"
+ #if IS_ENABLED(CONFIG_VH_SCHED) && IS_ENABLED(CONFIG_PIXEL_EM)
+ #include "../../include/pixel_em.h"
+ extern struct pixel_em_profile **vendor_sched_pixel_em_profile;
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology_callbacks.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology_callbacks.h
+new file mode 100644
+index 000000000000..7206415d9314
+--- /dev/null
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/topology_callbacks.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _VH_TOPOLOGY_CALLBACKS_H
++#define _VH_TOPOLOGY_CALLBACKS_H
++
++#include <linux/sched.h>
++
++/* topology.c */
++void vh_arch_set_freq_scale_pixel_mod(void *data, const struct cpumask *cpus,
++                                      unsigned long freq,
++                                      unsigned long max, unsigned long *scale);
++void android_vh_use_amu_fie_pixel_mod(void* data, bool *use_amu_fie);
++
++#endif /* _VH_TOPOLOGY_CALLBACKS_H */
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/systrace.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/systrace.c
+index 0cb3ef2e3d74..9a8956b0d748 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/systrace.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/systrace.c
+@@ -24,4 +24,5 @@ static void systrace_exit(void)
+ module_init(systrace_init);
+ module_exit(systrace_exit);
+ 
++MODULE_DESCRIPTION("Google system trace hooks");
+ MODULE_LICENSE("GPL");

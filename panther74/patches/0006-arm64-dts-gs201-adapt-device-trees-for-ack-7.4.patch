@@ -1,0 +1,5536 @@
+From 3e4f58153ee695d089377448213fd45021d04dc0 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:38 +0700
+Subject: [PATCH] arm64: dts: gs201: adapt device trees and Panther overlays
+ for ACK 7.4
+
+Fix GS201 S2MPU/PCIe addresses, USI/TMU/USB-C graph nodes, unit-address
+alignment, shared GPIOs, SPI chip-select and pin states, GPS/BT/WLAN
+wake pins, and optional debug device matches across GS201 DTS files.
+---
+ .../arm64/boot/dts/google/gs101-audio.dtsi    |    2 +-
+ .../arch/arm64/boot/dts/google/gs201-a0.dts   |  213 +--
+ .../arch/arm64/boot/dts/google/gs201-aoc.dtsi |    8 +-
+ .../arch/arm64/boot/dts/google/gs201-b0.dts   |  199 ++-
+ .../boot/dts/google/gs201-b0_v2-ipop.dts      |  205 ++-
+ .../arch/arm64/boot/dts/google/gs201-bts.dtsi |  148 +-
+ .../boot/dts/google/gs201-cheetah-audio.dtsi  |    6 +-
+ .../boot/dts/google/gs201-cheetah-camera.dtsi |   28 +-
+ .../dts/google/gs201-cheetah-display.dtsi     |    8 +-
+ .../dts/google/gs201-cheetah-thermal.dtsi     |    3 +
+ .../google/gs201-cheetah-wcharger-proto.dtsi  |    3 +
+ .../dts/google/gs201-cheetah-wcharger.dtsi    |    3 +
+ .../dts/google/gs201-cloudripper-audio.dtsi   |   13 +-
+ .../google/gs201-cloudripper-camera-av5.dtsi  |   32 +-
+ .../gs201-cloudripper-cp-s5300-sit.dtsi       |    3 -
+ .../dts/google/gs201-cloudripper-display.dtsi |   21 +-
+ .../dts/google/gs201-cloudripper-ese.dtsi     |    2 -
+ .../dts/google/gs201-cloudripper-gsa-gsc.dtsi |    2 +-
+ .../dts/google/gs201-cloudripper-thermal.dtsi |    3 +
+ .../dts/google/gs201-cloudripper-wlan.dtsi    |    2 -
+ .../dts/google/gs201-common-bluetooth.dtsi    |    2 -
+ .../boot/dts/google/gs201-common-gps.dtsi     |    4 +-
+ .../boot/dts/google/gs201-common-typec.dtsi   |   12 +-
+ .../arm64/boot/dts/google/gs201-common.dtsi   |   10 +-
+ .../boot/dts/google/gs201-cp-s5300-sit.dtsi   |    3 -
+ .../arch/arm64/boot/dts/google/gs201-cpu.dtsi |   20 +-
+ .../dts/google/gs201-cs40l26a-config.dtsi     |    4 +-
+ .../arm64/boot/dts/google/gs201-debug.dtsi    |   24 +-
+ .../arch/arm64/boot/dts/google/gs201-dit.dtsi |    2 +-
+ .../arm64/boot/dts/google/gs201-drm-dpu.dtsi  |    2 +-
+ .../arch/arm64/boot/dts/google/gs201-gsa.dtsi |    2 +-
+ .../boot/dts/google/gs201-isp-event-info.dtsi |  180 +--
+ .../arch/arm64/boot/dts/google/gs201-isp.dtsi |    6 +-
+ .../arch/arm64/boot/dts/google/gs201-mfc.dtsi |    8 +-
+ .../boot/dts/google/gs201-panther-audio.dtsi  |    6 +-
+ .../boot/dts/google/gs201-panther-camera.dtsi |   18 +-
+ .../dts/google/gs201-panther-display.dtsi     |    4 +-
+ .../boot/dts/google/gs201-panther-mp.dtso     |    5 +
+ .../dts/google/gs201-panther-thermal.dtsi     |    3 +
+ .../google/gs201-panther-wcharger-proto.dtsi  |    3 +
+ .../dts/google/gs201-panther-wcharger.dtsi    |    3 +
+ .../arm64/boot/dts/google/gs201-pcie.dtsi     |    2 +
+ .../boot/dts/google/gs201-pm-domains.dtsi     |    2 +
+ .../arm64/boot/dts/google/gs201-pmic.dtsi     |   50 +-
+ .../dts/google/gs201-ravenclaw-audio.dtsi     |    6 +-
+ .../dts/google/gs201-ravenclaw-display.dtsi   |    4 +-
+ .../dts/google/gs201-ravenclaw-thermal.dtsi   |    3 +
+ .../arm64/boot/dts/google/gs201-rmem.dtsi     |   32 +-
+ .../arm64/boot/dts/google/gs201-s2mpu.dtsi    |    2 +-
+ .../arch/arm64/boot/dts/google/gs201-ufs.dtsi |    2 +-
+ .../arch/arm64/boot/dts/google/gs201-usi.dtsi | 1408 +++++++++--------
+ .../gs/arch/arm64/boot/dts/google/gs201.dtsi  |   60 +-
+ 52 files changed, 1485 insertions(+), 1311 deletions(-)
+
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs101-audio.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs101-audio.dtsi
+index 4fd1b178943d..a864deea6f81 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs101-audio.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs101-audio.dtsi
+@@ -12,7 +12,7 @@
+ #include <dt-bindings/sound/google-aoc.h>
+ 
+ / {
+-	V_SYS_dummy: cs35l41_dummy_regulator@0 {
++	V_SYS_dummy: cs35l41_dummy_regulator {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "V_SYS_DUMMY";
+ 		regulator-min-microvolt = <4200000>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-a0.dts b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-a0.dts
+index a5cdf999097f..ce1c249982ed 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-a0.dts
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-a0.dts
+@@ -67,57 +67,71 @@ tmuctrl_0: BIG@100A0000 {
+ 		has-dfs-support;
+ 	};
+ 
+-	tmuctrl_1: MID@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "MID";
+-		id = <1>;
+-		ect_nouse;
+-		pause_enable;
+-		resume_threshold = <110>;
+-		pause_threshold = <115>;
+-		pause_cpus = "4-5";
+-		hardlimit_enable;
+-		hardlimit_clr_threshold = <103>;
+-		hardlimit_threshold = <105>;
+-		hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
+-		#thermal-sensor-cells = <0>;
++	tmu-mid {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <60>;
+-		k_pu = <60>;
+-		k_i = <20>;
+-		i_max = <5>;
+-		integral_cutoff = <20>;
+-		sustainable_power = <1000>;
++		tmuctrl_1: MID@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "MID";
++			id = <1>;
++			ect_nouse;
++			pause_enable;
++			resume_threshold = <110>;
++			pause_threshold = <115>;
++			pause_cpus = "4-5";
++			hardlimit_enable;
++			hardlimit_clr_threshold = <103>;
++			hardlimit_threshold = <105>;
++			hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
++			#thermal-sensor-cells = <0>;
+ 
+-		tmu_work_affinity = "0-7";
+-		hotplug_work_affinity = "0-3";
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <60>;
++			k_pu = <60>;
++			k_i = <20>;
++			i_max = <5>;
++			integral_cutoff = <20>;
++			sustainable_power = <1000>;
++
++			tmu_work_affinity = "0-7";
++			hotplug_work_affinity = "0-3";
++		};
+ 	};
+ 
+-	tmuctrl_2: LITTLE@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "LITTLE";
+-		id = <2>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
++	tmu-little {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <60>;
+-		k_pu = <60>;
+-		k_i = <20>;
+-		i_max = <5>;
+-		integral_cutoff = <20>;
+-		sustainable_power = <200>;
++		tmuctrl_2: LITTLE@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "LITTLE";
++			id = <2>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
+ 
+-		tmu_work_affinity = "0-7";
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <60>;
++			k_pu = <60>;
++			k_i = <20>;
++			i_max = <5>;
++			integral_cutoff = <20>;
++			sustainable_power = <200>;
++
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+ 	tmuctrl_3: G3D@100B0000 {
+@@ -146,57 +160,78 @@ tmuctrl_3: G3D@100B0000 {
+ 		tmu_work_affinity = "0-7";
+ 	};
+ 
+-	tmuctrl_4: ISP@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "ISP";
+-		id = <4>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
++	tmu-isp {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		tmu_work_affinity = "0-7";
++		tmuctrl_4: ISP@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "ISP";
++			id = <4>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
++
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+-	tmuctrl_5: TPU@100B0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100B0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "TPU";
+-		id = <5>;
+-		ect_nouse;
+-		hardlimit_enable;
+-		hardlimit_clr_threshold = <103>;
+-		hardlimit_threshold = <105>;
+-		hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
+-		#thermal-sensor-cells = <0>;
++	tmu-tpu {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <60>;
+-		k_pu = <60>;
+-		k_i = <20>;
+-		i_max = <5>;
+-		integral_cutoff = <20>;
+-		sustainable_power = <200>;
++		tmuctrl_5: TPU@100b0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100B0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "TPU";
++			id = <5>;
++			ect_nouse;
++			hardlimit_enable;
++			hardlimit_clr_threshold = <103>;
++			hardlimit_threshold = <105>;
++			hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
++			#thermal-sensor-cells = <0>;
+ 
+-		tmu_work_affinity = "0-7";
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <60>;
++			k_pu = <60>;
++			k_i = <20>;
++			i_max = <5>;
++			integral_cutoff = <20>;
++			sustainable_power = <200>;
++
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+-	tmuctrl_6: AUR@100B0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100B0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "AUR";
+-		id = <6>;
+-		ect_nouse;
+-		hardlimit_enable;
+-		hardlimit_clr_threshold = <103>;
+-		hardlimit_threshold = <105>;
+-		hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
+-		#thermal-sensor-cells = <0>;
+-		tmu_work_affinity = "0-7";
++	tmu-aur {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		tmuctrl_6: AUR@100b0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100B0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "AUR";
++			id = <6>;
++			ect_nouse;
++			hardlimit_enable;
++			hardlimit_clr_threshold = <103>;
++			hardlimit_threshold = <105>;
++			hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
++			#thermal-sensor-cells = <0>;
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+ 	thermal_zones: thermal-zones {
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-aoc.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-aoc.dtsi
+index dce2dcf04262..f2e4a8666702 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-aoc.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-aoc.dtsi
+@@ -70,7 +70,7 @@ aoc: aoc@19000000 {
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&aoc_vsync_pins>;
+ 
+-		gsa-enabled = "true";
++		gsa-enabled;
+ 
+ 		iommus = <&sysmmu_asoc>;
+ 		memory-region = <&aoc_reserve>;
+@@ -145,9 +145,9 @@ &mbox_aoc_p6 15
+ 		channel-max-pending-msgs = <128>;
+ 		block-channel-threshold = <64>;
+ 
+-		notify-on-state-transition = "true";
+-		hotword-supported = "true";
+-		chre-supported = "true";
++		notify-on-state-transition;
++		hotword-supported;
++		chre-supported;
+ 	};
+ 	aoc_gpiochip: aoc_gpiochip {
+ 		compatible = "google,aoc_uwb_rst";
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0.dts b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0.dts
+index 6c09a60aa46d..b602667c4e5a 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0.dts
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0.dts
+@@ -176,52 +176,66 @@ tmuctrl_0: BIG@100A0000 {
+ 		dfs_throttled_cpus = "4-7";
+ 	};
+ 
+-	tmuctrl_1: MID@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "MID";
+-		id = <1>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
++	tmu-mid {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <60>;
+-		k_pu = <60>;
+-		k_i = <20>;
+-		i_max = <5>;
+-		integral_cutoff = <20>;
+-		sustainable_power = <1000>;
+-		control_temp_step = <100>;
++		tmuctrl_1: MID@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "MID";
++			id = <1>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
+ 
+-		tmu_work_affinity = "0-7";
+-		hotplug_work_affinity = "0-3";
+-		has-dfs-support;
+-		dfs_throttled_cpus = "4-7";
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <60>;
++			k_pu = <60>;
++			k_i = <20>;
++			i_max = <5>;
++			integral_cutoff = <20>;
++			sustainable_power = <1000>;
++			control_temp_step = <100>;
++
++			tmu_work_affinity = "0-7";
++			hotplug_work_affinity = "0-3";
++			has-dfs-support;
++			dfs_throttled_cpus = "4-7";
++		};
+ 	};
+ 
+-	tmuctrl_2: LITTLE@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "LITTLE";
+-		id = <2>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
++	tmu-little {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <40>;
+-		k_pu = <40>;
+-		k_i = <0>;
+-		i_max = <0>;
+-		sustainable_power = <350>;
+-		control_temp_step = <100>;
++		tmuctrl_2: LITTLE@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "LITTLE";
++			id = <2>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
+ 
+-		tmu_work_affinity = "0-7";
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <40>;
++			k_pu = <40>;
++			k_i = <0>;
++			i_max = <0>;
++			sustainable_power = <350>;
++			control_temp_step = <100>;
++
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+ 	tmuctrl_3: G3D@100B0000 {
+@@ -248,55 +262,76 @@ tmuctrl_3: G3D@100B0000 {
+ 		has-dfs-support;
+ 	};
+ 
+-	tmuctrl_4: ISP@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "ISP";
+-		id = <4>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
++	tmu-isp {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		tmu_work_affinity = "0-7";
++		tmuctrl_4: ISP@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "ISP";
++			id = <4>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
++
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+-	tmuctrl_5: TPU@100B0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100B0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "TPU";
+-		id = <5>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
++	tmu-tpu {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
+ 
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <60>;
+-		k_pu = <60>;
+-		k_i = <20>;
+-		i_max = <5>;
+-		integral_cutoff = <20>;
+-		sustainable_power = <200>;
+-		control_temp_step = <100>;
++		tmuctrl_5: TPU@100b0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100B0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "TPU";
++			id = <5>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
+ 
+-		tmu_work_affinity = "0-7";
+-		has-dfs-support;
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <60>;
++			k_pu = <60>;
++			k_i = <20>;
++			i_max = <5>;
++			integral_cutoff = <20>;
++			sustainable_power = <200>;
++			control_temp_step = <100>;
++
++			tmu_work_affinity = "0-7";
++			has-dfs-support;
++		};
+ 	};
+ 
+-	tmuctrl_6: AUR@100B0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100B0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "AUR";
+-		id = <6>;
+-		ect_nouse;
+-		hardlimit_enable;
+-		hardlimit_clr_threshold = <103>;
+-		hardlimit_threshold = <105>;
+-		hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
+-		#thermal-sensor-cells = <0>;
+-		tmu_work_affinity = "0-7";
++	tmu-aur {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		tmuctrl_6: AUR@100b0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100B0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "AUR";
++			id = <6>;
++			ect_nouse;
++			hardlimit_enable;
++			hardlimit_clr_threshold = <103>;
++			hardlimit_threshold = <105>;
++			hardlimit_cooling_state = <THERMAL_NO_LIMIT>;
++			#thermal-sensor-cells = <0>;
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+ 	thermal_zones: thermal-zones {
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0_v2-ipop.dts b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0_v2-ipop.dts
+index 9cfa37ab5b82..a80578916aba 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0_v2-ipop.dts
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-b0_v2-ipop.dts
+@@ -71,52 +71,66 @@ tmuctrl_0: BIG@100A0000 {
+ 		dfs_throttled_cpus = "4-7";
+ 	};
+ 
+-	tmuctrl_1: MID@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "MID";
+-		id = <1>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
+-
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <60>;
+-		k_pu = <60>;
+-		k_i = <20>;
+-		i_max = <5>;
+-		integral_cutoff = <20>;
+-		sustainable_power = <1000>;
+-		control_temp_step = <25>;
+-
+-		tmu_work_affinity = "0-7";
+-		hotplug_work_affinity = "0-3";
+-		has-dfs-support;
+-		dfs_throttled_cpus = "4-7";
++	tmu-mid {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		tmuctrl_1: MID@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "MID";
++			id = <1>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
++
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <60>;
++			k_pu = <60>;
++			k_i = <20>;
++			i_max = <5>;
++			integral_cutoff = <20>;
++			sustainable_power = <1000>;
++			control_temp_step = <25>;
++
++			tmu_work_affinity = "0-7";
++			hotplug_work_affinity = "0-3";
++			has-dfs-support;
++			dfs_throttled_cpus = "4-7";
++		};
+ 	};
+ 
+-	tmuctrl_2: LITTLE@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "LITTLE";
+-		id = <2>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
+-
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <40>;
+-		k_pu = <40>;
+-		k_i = <0>;
+-		i_max = <0>;
+-		sustainable_power = <350>;
+-		control_temp_step = <25>;
+-
+-		tmu_work_affinity = "0-7";
++	tmu-little {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		tmuctrl_2: LITTLE@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "LITTLE";
++			id = <2>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
++
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <40>;
++			k_pu = <40>;
++			k_i = <0>;
++			i_max = <0>;
++			sustainable_power = <350>;
++			control_temp_step = <25>;
++
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+ 	tmuctrl_3: G3D@100B0000 {
+@@ -143,51 +157,72 @@ tmuctrl_3: G3D@100B0000 {
+ 		has-dfs-support;
+ 	};
+ 
+-	tmuctrl_4: ISP@100A0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100A0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "ISP";
+-		id = <4>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
+-
+-		tmu_work_affinity = "0-7";
++	tmu-isp {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		tmuctrl_4: ISP@100a0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100A0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_TOP_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "ISP";
++			id = <4>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
++
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+-	tmuctrl_5: TPU@100B0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100B0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "TPU";
+-		id = <5>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
+-
+-		use-pi-thermal;
+-		polling_delay_on = <50>;
+-		polling_delay_off = <0>;
+-		k_po = <60>;
+-		k_pu = <60>;
+-		k_i = <20>;
+-		i_max = <5>;
+-		integral_cutoff = <20>;
+-		sustainable_power = <200>;
+-		control_temp_step = <25>;
+-
+-		tmu_work_affinity = "0-7";
+-		has-dfs-support;
++	tmu-tpu {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		tmuctrl_5: TPU@100b0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100B0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "TPU";
++			id = <5>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
++
++			use-pi-thermal;
++			polling_delay_on = <50>;
++			polling_delay_off = <0>;
++			k_po = <60>;
++			k_pu = <60>;
++			k_i = <20>;
++			i_max = <5>;
++			integral_cutoff = <20>;
++			sustainable_power = <200>;
++			control_temp_step = <25>;
++
++			tmu_work_affinity = "0-7";
++			has-dfs-support;
++		};
+ 	};
+ 
+-	tmuctrl_6: AUR@100B0000 {
+-		compatible = "samsung,gs201-tmu-v2";
+-		reg = <0x0 0x100B0000 0x800>;
+-		interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
+-		tmu_name = "AUR";
+-		id = <6>;
+-		ect_nouse;
+-		#thermal-sensor-cells = <0>;
+-		tmu_work_affinity = "0-7";
++	tmu-aur {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		tmuctrl_6: AUR@100b0000 {
++			compatible = "samsung,gs201-tmu-v2";
++			reg = <0x0 0x100B0000 0x800>;
++			interrupts = <GIC_SPI IRQ_TMU_TMU_SUB_MISC IRQ_TYPE_LEVEL_HIGH>;
++			tmu_name = "AUR";
++			id = <6>;
++			ect_nouse;
++			#thermal-sensor-cells = <0>;
++			tmu_work_affinity = "0-7";
++		};
+ 	};
+ 
+ 	thermal_zones: thermal-zones {
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-bts.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-bts.dtsi
+index f0b9c283c7ab..2b86d9d67be4 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-bts.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-bts.dtsi
+@@ -54,7 +54,7 @@ exynos-bts {
+ 
+ 		/* TREX_D_NOCL0 */
+ 
+-		bts_corem0{
++		bts_corem0@1e4b4000{
+ 			#address-cells = <2>;
+ 			#size-cells = <1>;
+ 			ranges;
+@@ -62,118 +62,118 @@ bts_corem0{
+ 			status = "okay";
+ 			bts-type = <TREX_BTS>;
+ 		};
+-		bts_corem1{
++		bts_corem1@1e4c4000{
+ 			reg = <0x0 0x1E4C4000 0x400>;
+ 			status = "okay";
+ 			bts-type = <TREX_BTS>;
+ 		};
+-		bts_corem2{
++		bts_corem2@1e4d4000{
+ 			reg = <0x0 0x1E4D4000 0x400>;
+ 			status = "okay";
+ 			bts-type = <TREX_BTS>;
+ 		};
+-		bts_corem3{
++		bts_corem3@1e4e4000{
+ 			reg = <0x0 0x1E4E4000 0x400>;
+ 			status = "okay";
+ 			bts-type = <TREX_BTS>;
+ 		};
+ 
+ 		/* SMC */
+-		bts_smc0: bts_smc0 {
++		bts_smc0: bts_smc0@2084f258 {
+ 			/* reg is set in gs101-a0.dts and gs101-b0.dts */
+ 			status = "okay";
+ 			bts-type = <SMC_BTS>;
+ 		};
+-		bts_smc1: bts_smc1 {
++		bts_smc1: bts_smc1@2094f258 {
+ 			/* reg is set in gs101-a0.dts and gs101-b0.dts */
+ 			status = "okay";
+ 			bts-type = <SMC_BTS>;
+ 		};
+-		bts_smc2: bts_smc2 {
++		bts_smc2: bts_smc2@20a4f258 {
+ 			/* reg is set in gs101-a0.dts and gs101-b0.dts */
+ 			status = "okay";
+ 			bts-type = <SMC_BTS>;
+ 		};
+-		bts_smc3: bts_smc3 {
++		bts_smc3: bts_smc3@20b4f258 {
+ 			/* reg is set in gs101-a0.dts and gs101-b0.dts */
+ 			status = "okay";
+ 			bts-type = <SMC_BTS>;
+ 		};
+ 
+ 		/* TREX_VC_NUM */
+-		bts_vc_num_0 {
++		bts_vc_num_0@1ea81000 {
+ 			reg = <0x0 0x1EA81000 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "gsa, cssys, aoc, alive";
+ 		};
+-		bts_vc_num_1 {
++		bts_vc_num_1@1ea81004 {
+ 			reg = <0x0 0x1EA81004 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "na, na, hsi1, hs10";
+ 		};
+-		bts_vc_num_2 {
++		bts_vc_num_2@1f601000 {
+ 			reg = <0x0 0x1F601000 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "dns, csis1, csis0, bo";
+ 		};
+-		bts_vc_num_3 {
++		bts_vc_num_3@1f601004 {
+ 			reg = <0x0 0x1F601004 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "g2d0, dpu2, dpu1, dpu0";
+ 		};
+-		bts_vc_num_4 {
++		bts_vc_num_4@1f601008 {
+ 			reg = <0x0 0x1F601008 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "gdc0, g3aa, g2d2, g2d1";
+ 		};
+-		bts_vc_num_5 {
++		bts_vc_num_5@1f60100c {
+ 			reg = <0x0 0x1F60100C 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "ipp, hsi2, gdc2, gdc1";
+ 		};
+-		bts_vc_num_6 {
++		bts_vc_num_6@1f601010 {
+ 			reg = <0x0 0x1F601010 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "mfc0, mcsc2, mcsc1, mcsc0";
+ 		};
+-		bts_vc_num_7 {
++		bts_vc_num_7@1f601014 {
+ 			reg = <0x0 0x1F601014 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "tnr1, tnr0, misc, mfc1";
+ 		};
+-		bts_vc_num_8 {
++		bts_vc_num_8@1f601018 {
+ 			reg = <0x0 0x1F601018 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "na, tnr4, tnr3, tnr2";
+ 		};
+-		bts_vc_num_9 {
++		bts_vc_num_9@20511000 {
+ 			reg = <0x0 0x20511000 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "gpu1, gpu0, aur1, aur0";
+ 		};
+-		bts_vc_num_10 {
++		bts_vc_num_10@20511004 {
+ 			reg = <0x0 0x20511004 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "tpu, gpummu, gpu3, gpu2";
+ 		};
+-		bts_vc_num_11 {
++		bts_vc_num_11@1e501000 {
+ 			reg = <0x0 0x1E501000 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+ 			vc-string = "cpu3, cpu2, cpu1, cpu0";
+ 		};
+-		bts_vc_num_12 {
++		bts_vc_num_12@20512000 {
+ 			reg = <0x0 0x20512000 0x4>;
+ 			status = "okay";
+ 			bts-type = <INTERNAL_BTS>;
+@@ -181,56 +181,56 @@ bts_vc_num_12 {
+ 		};
+ 
+ 		/* TREX_D_NOCL2A */
+-		bts_nocl2a_0 {
++		bts_nocl2a_0@1f5b2000 {
+ 			reg = <0x0 0x1F5B2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+-		bts_nocl2a_1 {
++		bts_nocl2a_1@1f5c2000 {
+ 			reg = <0x0 0x1F5C2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+-		bts_nocl2a_2 {
++		bts_nocl2a_2@1f5d2000 {
+ 			reg = <0x0 0x1F5D2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+-		bts_nocl2a_3 {
++		bts_nocl2a_3@1f5e2000 {
+ 			reg = <0x0 0x1F5E2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+ 		/* TREX_D_NOCL1A */
+-		bts_nocl1a_0 {
++		bts_nocl1a_0@204c2000 {
+ 			reg = <0x0 0x204C2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+-		bts_nocl1a_1 {
++		bts_nocl1a_1@204d2000 {
+ 			reg = <0x0 0x204D2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+-		bts_nocl1a_2 {
++		bts_nocl1a_2@204e2000 {
+ 			reg = <0x0 0x204E2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+-		bts_nocl1a_3 {
++		bts_nocl1a_3@204f2000 {
+ 			reg = <0x0 0x204F2000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+ 		/* TREX_D_NOCL1B */
+-		bts_nocl1b {
++		bts_nocl1b@1ea62000 {
+ 			reg = <0x0 0x1EA62000 0x100>;
+ 			status = "okay";
+ 			bts-type = <BUSC_BTS>;
+ 		};
+ 
+ 		/* TREX_D_NOCL2A */
+-		bts_bo {
++		bts_bo@1f400000 {
+ 			reg = <0x0 0x1F400000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -245,7 +245,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_csis0 {
++		bts_csis0@1f410000 {
+ 			reg = <0x0 0x1F410000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -263,7 +263,7 @@ default {
+ 				ex_qurgent_on = <1>;
+ 			};
+ 		};
+-		bts_csis1 {
++		bts_csis1@1f420000 {
+ 			reg = <0x0 0x1F420000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -281,7 +281,7 @@ default {
+ 				ex_qurgent_on = <1>;
+ 			};
+ 		};
+-		bts_dns {
++		bts_dns@1f430000 {
+ 			reg = <0x0 0x1F430000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -296,7 +296,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_dpu0 {
++		bts_dpu0@1f440000 {
+ 			reg = <0x0 0x1F440000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -388,7 +388,7 @@ mfc_uhd_enc60 {
+ 				ex_qurgent_on = <0>;
+ 			};
+ 		};
+-		bts_dpu1 {
++		bts_dpu1@1f450000 {
+ 			reg = <0x0 0x1F450000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -481,7 +481,7 @@ mfc_uhd_enc60 {
+ 				ex_qurgent_on = <0>;
+ 			};
+ 		};
+-		bts_dpu2 {
++		bts_dpu2@1f460000 {
+ 			reg = <0x0 0x1F460000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -581,7 +581,7 @@ mfc_uhd_enc60 {
+ 				ex_qurgent_on = <0>;
+ 			};
+ 		};
+-		bts_gdc0 {
++		bts_gdc0@1f470000 {
+ 			reg = <0x0 0x1F470000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -596,7 +596,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_gdc1 {
++		bts_gdc1@1f480000 {
+ 			reg = <0x0 0x1F480000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -611,7 +611,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_gdc2 {
++		bts_gdc2@1f490000 {
+ 			reg = <0x0 0x1F490000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -626,7 +626,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_g2d0 {
++		bts_g2d0@1f4a0000 {
+ 			reg = <0x0 0x1F4A0000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -711,7 +711,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_g2d1 {
++		bts_g2d1@1f4b0000 {
+ 			reg = <0x0 0x1F4B0000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -796,7 +796,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_g2d2 {
++		bts_g2d2@1f4c0000 {
+ 			reg = <0x0 0x1F4C0000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -881,7 +881,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_g3aa {
++		bts_g3aa@1f4d0000 {
+ 			reg = <0x0 0x1F4D0000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -898,7 +898,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_hsi2 {
++		bts_hsi2@1f4e0000 {
+ 			reg = <0x0 0x1F4E0000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -911,7 +911,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_ipp {
++		bts_ipp@1f4f0000 {
+ 			reg = <0x0 0x1F4F0000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -928,7 +928,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_mcsc0 {
++		bts_mcsc0@1f500000 {
+ 			reg = <0x0 0x1F500000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -943,7 +943,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_mcsc1 {
++		bts_mcsc1@1f510000 {
+ 			reg = <0x0 0x1F510000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -958,7 +958,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_mcsc2 {
++		bts_mcsc2@1f520000 {
+ 			reg = <0x0 0x1F520000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -973,7 +973,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_mfc0 {
++		bts_mfc0@1f530000 {
+ 			reg = <0x0 0x1F530000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1058,7 +1058,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_mfc1 {
++		bts_mfc1@1f540000 {
+ 			reg = <0x0 0x1F540000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1143,7 +1143,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_misc {
++		bts_misc@1f550000 {
+ 			reg = <0x0 0x1F550000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1158,7 +1158,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_tnr0 {
++		bts_tnr0@1f560000 {
+ 			reg = <0x0 0x1F560000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1183,7 +1183,7 @@ camera_default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_tnr1 {
++		bts_tnr1@1f570000 {
+ 			reg = <0x0 0x1F570000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1208,7 +1208,7 @@ camera_default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_tnr2 {
++		bts_tnr2@1f580000 {
+ 			reg = <0x0 0x1F580000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1233,7 +1233,7 @@ camera_default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_tnr3 {
++		bts_tnr3@1f590000 {
+ 			reg = <0x0 0x1F590000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1258,7 +1258,7 @@ camera_default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_tnr4 {
++		bts_tnr4@1f5a0000 {
+ 			reg = <0x0 0x1F5A0000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1284,7 +1284,7 @@ camera_default {
+ 			};
+ 		};
+ 		/* TREX_D_NOCL1A */
+-		bts_aur0 {
++		bts_aur0@20400000 {
+ 			reg = <0x0 0x20400000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1297,7 +1297,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_aur1 {
++		bts_aur1@20410000 {
+ 			reg = <0x0 0x20410000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1310,7 +1310,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_gpu0 {
++		bts_gpu0@20430000 {
+ 			reg = <0x0 0x20430000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1395,7 +1395,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_gpu1 {
++		bts_gpu1@20440000 {
+ 			reg = <0x0 0x20440000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1480,7 +1480,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_gpu2 {
++		bts_gpu2@20450000 {
+ 			reg = <0x0 0x20450000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1565,7 +1565,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_gpu3 {
++		bts_gpu3@20460000 {
+ 			reg = <0x0 0x20460000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1650,7 +1650,7 @@ mfc_uhd_enc60 {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_tpu {
++		bts_tpu@20470000 {
+ 			reg = <0x0 0x20470000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1676,7 +1676,7 @@ tpu_performance {
+ 			};
+ 		};
+ 		/* TREX_D_NOCL1B */
+-		bts_alive {
++		bts_alive@1ea00000 {
+ 			reg = <0x0 0x1EA00000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1689,7 +1689,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_aoc {
++		bts_aoc@1ea10000 {
+ 			reg = <0x0 0x1EA10000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1704,7 +1704,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_cssys {
++		bts_cssys@1ea20000 {
+ 			reg = <0x0 0x1EA20000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1717,7 +1717,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_gsa {
++		bts_gsa@1ea30000 {
+ 			reg = <0x0 0x1EA30000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1730,7 +1730,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_hsi0 {
++		bts_hsi0@1ea40000 {
+ 			reg = <0x0 0x1EA40000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1743,7 +1743,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_hsi1 {
++		bts_hsi1@1ea50000 {
+ 			reg = <0x0 0x1EA50000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1757,7 +1757,7 @@ default {
+ 			};
+ 		};
+ 		/* TREX_D_CORE */
+-		bts_cpu0 {
++		bts_cpu0@1e400000 {
+ 			reg = <0x0 0x1E400000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1770,7 +1770,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_cpu1 {
++		bts_cpu1@1e410000 {
+ 			reg = <0x0 0x1E410000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1783,7 +1783,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_cpu2 {
++		bts_cpu2@1e420000 {
+ 			reg = <0x0 0x1E420000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+@@ -1796,7 +1796,7 @@ default {
+ 				blocking_on = <0>;
+ 			};
+ 		};
+-		bts_cpu3 {
++		bts_cpu3@1e430000 {
+ 			reg = <0x0 0x1E430000 0x100>;
+ 			status = "okay";
+ 			bts-type = <IP_BTS>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-audio.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-audio.dtsi
+index 04ce8484b7e5..080dacb6b8f1 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-audio.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-audio.dtsi
+@@ -36,7 +36,7 @@ codec {
+ &aoc_snd_card {
+ 	clks {
+ 		sys {
+-			sys@cs35l41_l {
++			sys-cs35l41_l {
+ 				comp = <&cs35l41_l>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -49,7 +49,7 @@ sys@cs35l41_l {
+ 				out_mul = <1>;
+ 			};
+ 
+-			sys@cs35l41_r {
++			sys-cs35l41_r {
+ 				comp = <&cs35l41_r>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -179,7 +179,6 @@ cirrus,gpio-config2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio = <&gpp14 3 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+@@ -223,7 +222,6 @@ cirrus,gpio-config2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio =<&gpp22 1 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-camera.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-camera.dtsi
+index cf1731c28e85..74dc8909e003 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-camera.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-camera.dtsi
+@@ -185,7 +185,7 @@ fragment@lwiscamera {
+ 		target-path = "/";
+ 		__overlay__ {
+ 			/* REAR CAMERA NAGUAL */
+-			sensor0: sensor@0 {
++			sensor0: sensor-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -284,7 +284,7 @@ sensor0: sensor@0 {
+ 			};
+ 
+ 			/* FRONT CAMERA DOKKAEBI */
+-			sensor1: sensor@1 {
++			sensor1: sensor-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -368,7 +368,7 @@ sensor1: sensor@1 {
+ 			};
+ 
+ 			/* REAR ULTRA WIDE CAMERA SANDWORM */
+-			sensor2: sensor@2 {
++			sensor2: sensor-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -452,7 +452,7 @@ sensor2: sensor@2 {
+ 			};
+ 
+ 			/* REAR Folded Tele Camera KRAKEN */
+-			sensor3: sensor@3 {
++			sensor3: sensor-3 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -538,7 +538,7 @@ sensor3: sensor@3 {
+ 			};
+ 
+ 			/* EEPROM GARGOYLE for NAGUAL*/
+-			eeprom0: eeprom@0 {
++			eeprom0: eeprom-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -582,7 +582,7 @@ eeprom0: eeprom@0 {
+ 			};
+ 
+ 			/* EEPROM SMAUG for DOKKAEBI */
+-			eeprom1: eeprom@1 {
++			eeprom1: eeprom-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -619,7 +619,7 @@ eeprom1: eeprom@1 {
+ 			};
+ 
+ 			/* EEPROM SMAUG for SANDWORM */
+-			eeprom2: eeprom@2 {
++			eeprom2: eeprom-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -656,7 +656,7 @@ eeprom2: eeprom@2 {
+ 			};
+ 
+ 			/* EEPROM JOTNAR for KRAKEN*/
+-			eeprom3: eeprom@3 {
++			eeprom3: eeprom-3 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -707,7 +707,7 @@ eeprom3: eeprom@3 {
+ 			};
+ 
+ 			/* Actuator SLENDERMAN for NAGUAL*/
+-			actuator0: actuator@0 {
++			actuator0: actuator-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -754,7 +754,7 @@ actuator0: actuator@0 {
+ 			};
+ 
+ 			/* Actuator JOTNAR for KRAKEN */
+-			actuator1: actuator@1 {
++			actuator1: actuator-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -808,7 +808,7 @@ actuator1: actuator@1 {
+ 			};
+ 
+ 			/* Actuator SLENDERMAN for SANDWORM*/
+-			actuator2: actuator@2 {
++			actuator2: actuator-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -855,7 +855,7 @@ actuator2: actuator@2 {
+ 			};
+ 
+ 			/* Ois GARGOYLE for NAGUAL*/
+-			ois0: ois@0 {
++			ois0: ois-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -909,7 +909,7 @@ ois0: ois@0 {
+ 			};
+ 
+ 			/* Ois JOTNAR for KRAKEN */
+-			ois1: ois@1 {
++			ois1: ois-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -962,7 +962,7 @@ ois1: ois@1 {
+ 				i2c-lock-group-id = <3>;
+ 			};
+ 
+-			flash0: flash@0 {
++			flash0: flash-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-display.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-display.dtsi
+index 597f0e77dd28..5f9809a84052 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-display.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-display.dtsi
+@@ -8,13 +8,13 @@
+ #include "gs201-cheetah-display-constants.dtsi"
+ 
+ &drmdsim0 {
+-	sdc_s6e3hc3_c10: panel@0 {
++	sdc_s6e3hc3_c10: panel-0 {
+ 		compatible = "samsung,s6e3hc3-c10";
+ 		label = "sdc-s6e3hc3-c10";
+ 		channel = <0>;
+ 		#include "gs201-cheetah-display-common.dtsi"
+ 	};
+-	panel@1 {
++	panel-1 {
+ 		compatible = "samsung,emul";
+ 		label = "samsung-emul";
+ 		channel = <0>;
+@@ -22,13 +22,13 @@ panel@1 {
+ 		/* reset, power */
+ 		reset-gpios = <&gpa7 1 GPIO_ACTIVE_HIGH>;
+ 	};
+-	boe_nt37290: panel@2 {
++	boe_nt37290: panel-2 {
+ 		compatible = "boe,nt37290";
+ 		label = "boe-nt37290";
+ 		channel = <0>;
+ 		#include "gs201-cheetah-display-common.dtsi"
+ 	};
+-	sdc_s6e3hc4: panel@3 {
++	sdc_s6e3hc4: panel-3 {
+ 		compatible = "samsung,s6e3hc4";
+ 		label = "sdc-s6e3hc4";
+ 		channel = <0>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-thermal.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-thermal.dtsi
+index 959b987fdab8..303b5a381f35 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-thermal.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-thermal.dtsi
+@@ -9,7 +9,10 @@
+ #include <dt-bindings/thermal/thermal.h>
+ 
+ &acpm_mfd_bus1 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	s2mpg13mfd@2f {
++		reg = <0x2f>;
+ 		gs201_tm1: gs201_spmic_tm1 {
+ 			compatible = "google,s2mpg13-spmic-thermal";
+ 			#thermal-sensor-cells = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger-proto.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger-proto.dtsi
+index e9d1fb3bbf7a..0cbc401545ba 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger-proto.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger-proto.dtsi
+@@ -6,7 +6,10 @@
+  */
+ 
+ &hsi2c_15 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	p9412@3c {
++		reg = <0x3c>;
+ 		fod = [B2 2E 93 3B 8B 2B 94 0E 98 02 9E ED 19 06 01 3C];
+ 		fod_epp = [AD 54 83 7F 89 46 87 46 8A 37 8D 1F 32 11 01 50];
+ 		google,q_value = <56>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger.dtsi
+index e8fef173cf7b..f30962f8c808 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cheetah-wcharger.dtsi
+@@ -8,7 +8,10 @@
+ #include "gs201-pantah-wcharger.dtsi"
+ 
+ &hsi2c_15 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	p9412@3c {
++		reg = <0x3c>;
+ 		fod = [AD 2E 8D 39 87 24 95 06 97 FC 9C E6 19 06 01 3C];
+ 		fod_epp = [AD 54 83 7A 89 44 87 46 8A 33 8D 17 32 11 01 50];
+ 		fod_hpp = [A2 5B 83 7F 8F 13 8D 12 87 3E 8F E1 32 11 01 50];
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-audio.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-audio.dtsi
+index 7c8fade407c8..3d49bfe6dddc 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-audio.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-audio.dtsi
+@@ -36,7 +36,7 @@ &dai_be_haptic_rx_codec {
+ &aoc_snd_card {
+ 	clks {
+ 		sys {
+-			sys@cs35l45_1 {
++			sys-cs35l45_1 {
+ 				comp = <&cs35l45_1>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -48,7 +48,7 @@ sys@cs35l45_1 {
+ 				/* out clk multiple */
+ 				out_mul = <1>;
+ 			};
+-			sys@cs35l45_2 {
++			sys-cs35l45_2 {
+ 				comp = <&cs35l45_2>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -60,7 +60,7 @@ sys@cs35l45_2 {
+ 				/* out clk multiple */
+ 				out_mul = <1>;
+ 			};
+-			sys@cs35l45_3 {
++			sys-cs35l45_3 {
+ 				comp = <&cs35l45_3>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -72,7 +72,7 @@ sys@cs35l45_3 {
+ 				/* out clk multiple */
+ 				out_mul = <1>;
+ 			};
+-			sys@cs40l26_codec_2 {
++			sys-cs40l26_codec_2 {
+ 				comp = <&cs40l26_codec_2>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -223,7 +223,6 @@ cirrus,gpio-ctrl2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio = <&gpp14 3 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+@@ -260,7 +259,6 @@ cirrus,gpio-ctrl2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio =<&gpp22 1 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+@@ -297,7 +295,6 @@ cirrus,gpio-ctrl2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio =<&gpp26 4 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+@@ -354,7 +351,7 @@ cs40l26a_haptics_2: cs40l26a@42 {
+ 
+ 		status = "okay";
+ 
+-		cs40l26_codec_2: cs40l26_codec_2@snd {
++		cs40l26_codec_2: cs40l26_codec_2 {
+ 			#sound-dai-cells = <1>;
+ 			sound-name-prefix = "HR";
+ 			compatible = "cs40l26-codec";
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-camera-av5.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-camera-av5.dtsi
+index 15a6d921255a..3a3c7741b243 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-camera-av5.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-camera-av5.dtsi
+@@ -130,7 +130,7 @@ fragment@lwiscamera {
+ 		target-path = "/";
+ 		__overlay__ {
+ 			/* REAR CAMERA NAGUAL */
+-			sensor0: sensor@0 {
++			sensor0: sensor-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -210,7 +210,7 @@ sensor0: sensor@0 {
+ 			};
+ 
+ 			/* FRONT CAMERA BURAQ */
+-			sensor1: sensor@1 {
++			sensor1: sensor-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -282,7 +282,7 @@ sensor1: sensor@1 {
+ 			};
+ 
+ 			/* REAR ULTRA WIDE CAMERA SANDWORM */
+-			sensor2: sensor@2 {
++			sensor2: sensor-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -354,7 +354,7 @@ sensor2: sensor@2 {
+ 			};
+ 
+ 			/* REAR CAMERA LAMASSU */
+-			sensor3: sensor@3 {
++			sensor3: sensor-3 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -444,7 +444,7 @@ sensor3: sensor@3 {
+ 			};
+ 
+ 			/* FRONT CAMERA DOKKAEBI */
+-			sensor4: sensor@4 {
++			sensor4: sensor-4 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -516,7 +516,7 @@ sensor4: sensor@4 {
+ 			};
+ 
+ 			/* REAR TELE CAMERA KRAKEN */
+-			sensor5: sensor@5 {
++			sensor5: sensor-5 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -606,7 +606,7 @@ sensor5: sensor@5 {
+ 			};
+ 
+ 			/* EEPROM GARGOYLE for NAGUAL*/
+-			eeprom0: eeprom@0 {
++			eeprom0: eeprom-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -655,7 +655,7 @@ eeprom0: eeprom@0 {
+ 			};
+ 
+ 			/* EEPROM SMAUG for BURAQ */
+-			eeprom1: eeprom@1 {
++			eeprom1: eeprom-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -690,7 +690,7 @@ eeprom1: eeprom@1 {
+ 			};
+ 
+ 			/* EEPROM SMAUG for SANDWORM */
+-			eeprom2: eeprom@2 {
++			eeprom2: eeprom-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -725,7 +725,7 @@ eeprom2: eeprom@2 {
+ 			};
+ 
+ 			/* EEPROM JOTNAR for LAMASSU*/
+-			eeprom3: eeprom@3 {
++			eeprom3: eeprom-3 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -774,7 +774,7 @@ eeprom3: eeprom@3 {
+ 			};
+ 
+ 			/* Actuator SLENDERMAN for NAGUAL*/
+-			actuator0: actuator@0 {
++			actuator0: actuator-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -823,7 +823,7 @@ actuator0: actuator@0 {
+ 			};
+ 
+ 			/* Actuator JOTNAR for LAMASSU / KRAKEN */
+-			actuator1: actuator@1 {
++			actuator1: actuator-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -872,7 +872,7 @@ actuator1: actuator@1 {
+ 			};
+ 
+ 			/* Actuator SLENDERMAN for SANDWORM */
+-			actuator2: actuator@2 {
++			actuator2: actuator-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -921,7 +921,7 @@ actuator2: actuator@2 {
+ 			};
+ 
+ 			/* Ois GARGOYLE for NAGUAL*/
+-			ois0: ois@0 {
++			ois0: ois-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -970,7 +970,7 @@ ois0: ois@0 {
+ 			};
+ 
+ 			/* Ois JOTNAR for LAMASSU*/
+-			ois1: ois@1 {
++			ois1: ois-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -1018,7 +1018,7 @@ ois1: ois@1 {
+ 					 1000>;
+ 			};
+ 
+-			flash0: flash@0 {
++			flash0: flash-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-cp-s5300-sit.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-cp-s5300-sit.dtsi
+index 8f0ed84297c0..74a0ca77928c 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-cp-s5300-sit.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-cp-s5300-sit.dtsi
+@@ -13,9 +13,6 @@ / {
+ 	fragment@modemif {
+ 		target-path = "/";
+ 		__overlay__ {
+-			#address-cells = <2>;
+-			#size-cells = <1>;
+-
+ 			/* Modem interface information */
+ 			cpif {
+ 				pinctrl-names = "default";
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-display.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-display.dtsi
+index d2eb46629b22..11a17ac4bc51 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-display.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-display.dtsi
+@@ -10,10 +10,7 @@
+ #include "gs201-cheetah-display-constants.dtsi"
+ 
+ &drmdsim0 {
+-	#address-cells = <1>;
+-	#size-cells = <0>;
+-
+-	panel@0 {
++	panel-0 {
+ 		compatible = "samsung,s6e3hc2-fhd";
+ 		label = "samsung-s6e3hc2-fhd";
+ 		channel = <0>;
+@@ -24,7 +21,7 @@ panel@0 {
+ 		vci-supply = <&m_ldo27_reg>;
+ 		vddi-supply = <&m_ldo24_reg>;
+ 	};
+-	panel@1 {
++	panel-1 {
+ 		compatible = "samsung,emul";
+ 		label = "samsung-emul";
+ 		channel = <0>;
+@@ -35,11 +32,9 @@ panel@1 {
+ };
+ 
+ &drmdsim1 {
+-	#address-cells = <1>;
+-	#size-cells = <0>;
+ 	status = "okay";
+ 
+-	panel@0 {
++	panel-0 {
+ 		compatible = "samsung,s6e3hc3";
+ 		label = "samsung-s6e3hc3";
+ 		channel = <0>;
+@@ -52,7 +47,7 @@ panel@0 {
+ 		vci-supply = <&s_ldo6_reg>;
+ 		vddi-supply = <&s_bucka_reg>;
+ 	};
+-	panel@1 {
++	panel-1 {
+ 		compatible = "samsung,emul";
+ 		label = "samsung-emul";
+ 		channel = <0>;
+@@ -60,7 +55,7 @@ panel@1 {
+ 		/* reset, power */
+ 		reset-gpios = <&gpp23 0 GPIO_ACTIVE_HIGH>;
+ 	};
+-	panel@2 {
++	panel-2 {
+ 		compatible = "samsung,s6e3fc3-p10";
+ 		label = "sdc-s6e3fc3-p10";
+ 		channel = <0>;
+@@ -70,7 +65,7 @@ panel@2 {
+ 		vci-supply = <&s_ldo6_reg>;
+ 		vddi-supply = <&s_bucka_reg>;
+ 	};
+-	panel@3 {
++	panel-3 {
+ 		compatible = "samsung,s6e3hc3-c10";
+ 		label = "sdc-s6e3hc3-c10";
+ 		channel = <0>;
+@@ -82,7 +77,7 @@ panel@3 {
+ 		vci-supply = <&s_ldo6_reg>;
+ 		vddi-supply = <&s_bucka_reg>;
+ 	};
+-	panel@4 {
++	panel-4 {
+ 		compatible = "samsung,s6e3hc4";
+ 		label = "sdc-s6e3hc4";
+ 		channel = <0>;
+@@ -94,7 +89,7 @@ panel@4 {
+ 		vci-supply = <&s_ldo6_reg>;
+ 		vddi-supply = <&s_bucka_reg>;
+ 	};
+-	panel@5 {
++	panel-5 {
+ 		compatible = "boe,nt37290";
+ 		label = "boe-nt37290";
+ 		channel = <0>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-ese.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-ese.dtsi
+index a07a714aaec4..f58fcd4ec08c 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-ese.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-ese.dtsi
+@@ -86,7 +86,6 @@ ese2: ese@0 {
+ 		pinctrl-2 = <&spi17_bus_off &spi17_cs_off &ese2_spi_rst>;
+ 
+ 		controller-data {
+-			cs-gpio = <&gpa4 3 GPIO_ACTIVE_HIGH>;
+ 			cs-clock-delay = <10>;
+ 			cs-init-state = <0>;
+ 			samsung,spi-chip-select-mode = <0>;
+@@ -110,7 +109,6 @@ ese1: ese@0 {
+ 		power_mode = "ST54J";
+ 
+ 		controller-data {
+-			cs-gpio = <&gpp21 3 GPIO_ACTIVE_HIGH>;
+ 			cs-clock-delay = <10>;
+ 			samsung,spi-chip-select-mode = <0>;
+ 		};
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-gsa-gsc.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-gsa-gsc.dtsi
+index 6cf3daf2bbcc..761bffd78b7b 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-gsa-gsc.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-gsa-gsc.dtsi
+@@ -2,7 +2,7 @@
+ 
+ /* Setup GSA_GSC proxy driver to talk to GSC over GSA */
+ &gsa {
+-	gsa_gsc@0 {
++	gsa_gsc {
+ 		compatible = "google,gs101-gsa-gsc-v1";
+ 
+ 		interrupt-parent = <&gpa0>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-thermal.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-thermal.dtsi
+index c88b3551a1c8..58ee2942efc0 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-thermal.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-thermal.dtsi
+@@ -9,7 +9,10 @@
+ #include <dt-bindings/thermal/thermal.h>
+ 
+ &acpm_mfd_bus1 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	s2mpg13mfd@2f {
++		reg = <0x2f>;
+ 		gs201_tm1: gs201_spmic_tm1 {
+ 			compatible = "google,s2mpg13-spmic-thermal";
+ 			#thermal-sensor-cells = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-wlan.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-wlan.dtsi
+index 80b08b054b25..4be7a7eb571c 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-wlan.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cloudripper-wlan.dtsi
+@@ -16,8 +16,6 @@ wlan_host_wake: wlan_host_wake {
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+ 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+-		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+-		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+ 	};
+ };
+ 
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-bluetooth.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-bluetooth.dtsi
+index 24cabb93ee49..20aeac0cdf31 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-bluetooth.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-bluetooth.dtsi
+@@ -35,8 +35,6 @@ bt_host_wake: bt-host-wake {
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
+ 		samsung,pin-drv = <GS101_PIN_DRV_2_5_MA>;
+-		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+-		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_DOWN>;
+ 	};
+ };
+ 
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-gps.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-gps.dtsi
+index 34279d7da552..a56e48d63063 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-gps.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-gps.dtsi
+@@ -48,8 +48,6 @@ gps_host_req: gps-host-req {
+ 		samsung,pins = "gpa6-4";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_EINT>;
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+-		samsung,pin-con-pdn = <EXYNOS_PIN_PDN_PREV>;
+-		samsung,pin-pud-pdn = <EXYNOS_PIN_PULL_NONE>;
+ 	};
+ };
+ 
+@@ -89,7 +87,7 @@ bbd_pps {
+ 				status = "okay";
+ 				gpios = <&gpp15 1 GPIO_ACTIVE_HIGH>;
+ 				pinctrl-names = "default";
+-				assert-falling-edge = <0>;
++				assert-falling-edge;
+ 			};
+ 		};
+ 	};
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-typec.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-typec.dtsi
+index d7e0fe4e585b..a7d6f2f34336 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-typec.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common-typec.dtsi
+@@ -81,22 +81,14 @@ VDO_CERT(0x0)
+ 					VDO_PRODUCT(0x4EE1, 0x0)>;
+ 
+ 			port {
+-				#address-cells = <1>;
+-				#size-cells = <0>;
+-				mux_notification_src: endpoint@0 {
+-					reg = <0>;
++				mux_notification_src: endpoint {
+ 					remote-endpoint = <&mux_notification_snk>;
+ 				};
+-
+ 			};
+ 		};
+ 
+ 		port {
+-			#address-cells = <1>;
+-			#size-cells = <0>;
+-
+-			mux_notification_snk: endpoint@0 {
+-				reg = <0>;
++			mux_notification_snk: endpoint {
+ 				remote-endpoint = <&mux_notification_src>;
+ 			};
+ 		};
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common.dtsi
+index 5fcfce5dd57d..a9ba20329865 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-common.dtsi
+@@ -49,13 +49,13 @@ &gpio_keys {
+ 	status = "okay";
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&key_voldown &key_volup &key_power>;
+-	button@1 {
++	button-1 {
+ 		label = "gpio-keys: KEY_VOLUMEDOWN";
+ 		linux,code = <114>;
+ 		gpios = <&gpa10 1 0xf>;
+ 		wakeup-source;
+ 	};
+-	button@2 {
++	button-2 {
+ 		label = "gpio-keys: KEY_VOLUMEUP";
+ 		linux,code = <115>;
+ 		gpios = <&gpa8 5 0xf>;
+@@ -76,7 +76,11 @@ &udc {
+ 	elastic_buf_mode_quirk;
+ 	xhci_l2_support = <1>;
+ 
+-	usbdrd_dwc3: dwc3 {
++	#address-cells = <2>;
++	#size-cells = <1>;
++
++	usbdrd_dwc3: dwc3@11210000 {
++		reg = <0x0 0x11210000 0x10000>;
+ 		dr_mode = "peripheral";
+ 		maximum-speed = "super-speed-plus";
+ 		usb-psy-name = "usb";
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cp-s5300-sit.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cp-s5300-sit.dtsi
+index cf19db506167..9d172d88bd6a 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cp-s5300-sit.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cp-s5300-sit.dtsi
+@@ -13,9 +13,6 @@ / {
+ 	fragment@modemif {
+ 		target-path = "/";
+ 		__overlay__ {
+-			#address-cells = <2>;
+-			#size-cells = <1>;
+-
+ 			/* Modem interface information */
+ 			cpif {
+ 				compatible = "samsung,exynos-cp";
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cpu.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cpu.dtsi
+index 8aeace6f2690..34cf828c0c09 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cpu.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cpu.dtsi
+@@ -56,7 +56,7 @@ cpu0: cpu@0 {
+ 			enable-method = "psci";
+ 			cpu-idle-states =  <&ANANKE_CPU_SLEEP>;
+ 			capacity-dmips-mhz = <250>;
+-			dynamic-power-coefficient = <89>;
++			dynamic-power-coefficient = <133>;
+ 		};
+ 		cpu1: cpu@100 {
+ 			device_type = "cpu";
+@@ -65,7 +65,7 @@ cpu1: cpu@100 {
+ 			enable-method = "psci";
+ 			cpu-idle-states =  <&ANANKE_CPU_SLEEP>;
+ 			capacity-dmips-mhz = <250>;
+-			dynamic-power-coefficient = <89>;
++			dynamic-power-coefficient = <133>;
+ 		};
+ 		cpu2: cpu@200 {
+ 			device_type = "cpu";
+@@ -74,7 +74,7 @@ cpu2: cpu@200 {
+ 			enable-method = "psci";
+ 			cpu-idle-states =  <&ANANKE_CPU_SLEEP>;
+ 			capacity-dmips-mhz = <250>;
+-			dynamic-power-coefficient = <89>;
++			dynamic-power-coefficient = <133>;
+ 		};
+ 		cpu3: cpu@300 {
+ 			device_type = "cpu";
+@@ -83,7 +83,7 @@ cpu3: cpu@300 {
+ 			enable-method = "psci";
+ 			cpu-idle-states =  <&ANANKE_CPU_SLEEP>;
+ 			capacity-dmips-mhz = <250>;
+-			dynamic-power-coefficient = <89>;
++			dynamic-power-coefficient = <133>;
+ 		};
+ 		cpu4: cpu@400 {
+ 			device_type = "cpu";
+@@ -245,7 +245,7 @@ exynos-acme {
+ 		compatible = "samsung,exynos-acme";
+ 		status = "okay";
+ 
+-		cpufreq_domain0: domain@0 {
++		cpufreq_domain0: domain-0 {
+ 			sibling-cpus = CPU_CL0;
+ 			cal-id = <ACPM_DVFS_CPUCL0>;
+ 			dm-type = <DM_CPU_CL0>;
+@@ -266,7 +266,7 @@ dm-constraints {
+ 			};
+ 		};
+ 
+-		cpufreq_domain1: domain@1 {
++		cpufreq_domain1: domain-1 {
+ 			sibling-cpus = CPU_CL1;
+ 			cal-id = <ACPM_DVFS_CPUCL1>;
+ 			dm-type = <DM_CPU_CL1>;
+@@ -287,7 +287,7 @@ dm-constraints {
+ 			};
+ 		};
+ 
+-		cpufreq_domain2: domain@2 {
++		cpufreq_domain2: domain-2 {
+ 			sibling-cpus = CPU_CL2;
+ 			cal-id = <ACPM_DVFS_CPUCL2>;
+ 			dm-type = <DM_CPU_CL2>;
+@@ -310,9 +310,9 @@ dm-constraints {
+ 	};
+ 
+ 	dm-tables {
+-		lit_mif_perf: dm-table@0 {
++		lit_mif_perf: dm-table-0 {
+ 		};
+-		med_ank_perf: dm-table@3 {
++		med_ank_perf: dm-table-3 {
+ 			const-type = <CONSTRAINT_MIN>;
+ 			dm-constraint = <DM_CPU_CL0>;
+ 			driver-cal-id = <ACPM_DVFS_CPUCL1>;
+@@ -335,7 +335,7 @@ med_ank_perf: dm-table@3 {
+ 				  553000	574000
+ 				  400000	300000 >;
+ 		};
+-		big_ank_perf: dm-table@6 {
++		big_ank_perf: dm-table-6 {
+ 			const-type = <CONSTRAINT_MIN>;
+ 			dm-constraint = <DM_CPU_CL0>;
+ 			driver-cal-id = <ACPM_DVFS_CPUCL2>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cs40l26a-config.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cs40l26a-config.dtsi
+index b378551a9241..e0e26f247ff4 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cs40l26a-config.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-cs40l26a-config.dtsi
+@@ -19,7 +19,7 @@ dai_be_haptic_rx_codec: codec {
+ &aoc_snd_card {
+ 	clks {
+ 		sys {
+-			sys@cs40l26_codec {
++			sys-cs40l26_codec {
+ 				comp = <&cs40l26_codec>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -99,7 +99,7 @@ cs40l26a_haptics: cs40l26a@43 {
+ 
+ 		status = "okay";
+ 
+-		cs40l26_codec: cs40l26_codec@snd {
++		cs40l26_codec: cs40l26_codec {
+ 			#sound-dai-cells = <1>;
+ 			compatible = "cs40l26-codec";
+ 			status = "okay";
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-debug.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-debug.dtsi
+index 88184cceefda..eccbcf4fc326 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-debug.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-debug.dtsi
+@@ -93,7 +93,7 @@ debug-kinfo {
+ 		memory-region = <&debug_kinfo_reserved>;
+ 	};
+ 
+-	boot-metrics {
++	boot-metrics@2038000 {
+ 		compatible = "google,boot-metrics";
+ 
+ 		reg = <0x0 0x02038000 0x00001000>;
+@@ -133,7 +133,7 @@ IRQ_TYPE_LEVEL_HIGH>,
+ 		err_unhandled = <GO_PANIC_ID>;
+ 	};
+ 
+-	coresight@2b000000 {
++	coresight {
+ 		compatible = "google,exynos-coresight";
+ 		dbg_base = <0x2b810000>, <0x2b910000>, <0x2ba10000>, <0x2bb10000>,
+ 			   <0x2bc10000>, <0x2bd10000>, <0x2be10000>, <0x2bf10000>;
+@@ -220,41 +220,41 @@ etm7 {
+ 			offset = <0xf40000>;
+ 			funnel-port = <0 3>;
+ 		};
+-		etf0@4000 {
++		etf0 {
+ 			device_type = "etf";
+ 			offset = <0x4000>;
+ 			funnel-port = <2 0>;
+ 		};
+-		etf1@5000 {
++		etf1 {
+ 			device_type = "etf";
+ 			offset = <0x5000>;
+ 			funnel-port = <2 1>;
+ 		};
+-		funnel0@7000 {
++		funnel0 {
+ 			device_type = "funnel";
+ 			offset = <0x7000>;
+ 		};
+-		funnel1@8000 {
++		funnel1 {
+ 			device_type = "funnel";
+ 			offset = <0x8000>;
+ 		};
+-		funnel2@9000 {
++		funnel2 {
+ 			device_type = "funnel";
+ 			offset = <0x9000>;
+ 		};
+-		etr@A000 {
++		etr {
+ 			device_type = "etr";
+ 			sfr_base = <0x2b00c000 0x100>;
+ 			qch-offset = <0x2c>;
+ 			offset = <0xA000>;
+ 			buf-size = <0x100000>;
+ 		};
+-		bdu@10000 {
++		bdu {
+ 			device_type = "bdu";
+ 			offset = <0x10000>;
+ 			funnel-port = <1 5>;
+ 		};
+-		bdu_etf@11000 {
++		bdu_etf {
+ 			device_type = "bdu_etf";
+ 			offset = <0x11000>;
+ 		};
+@@ -697,7 +697,7 @@ etr-miu@110B0000 {
+ 		tmc_buf_size = <0x10000000>;
+ 	};
+ 
+-	exynos-adv_tracer {
++	exynos-adv_tracer@18360000 {
+ 		compatible = "google,exynos-adv-tracer";
+ 		reg = <0x0 0x18360000 0x1000>;
+ 		reg-names = "mailbox";
+@@ -728,8 +728,6 @@ exynos_adv_tracer_s2d {
+ 
+ 	exynos-ehld {
+ 		compatible = "google,exynos-ehld";
+-		#address-cells = <1>;
+-		#size-cells = <1>;
+ 		cs_base = <0x2b000000>;
+ 		sgi_base = <0x10450000>, <0x10470000>, <0x10490000>, <0x104b0000>,
+ 			   <0x104d0000>, <0x104f0000>, <0x10510000>, <0x10530000>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-dit.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-dit.dtsi
+index 5ae2cce0cfd1..a3202a40275b 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-dit.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-dit.dtsi
+@@ -9,7 +9,7 @@
+ #include <dt-bindings/soc/google/exynos-dit.h>
+ 
+ / {
+-	dit {
++	dit@10190000 {
+ 		compatible = "samsung,exynos-dit";
+ 		status = "okay";
+ 
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-drm-dpu.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-drm-dpu.dtsi
+index 387df72dc706..5f765545d7a2 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-drm-dpu.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-drm-dpu.dtsi
+@@ -190,7 +190,7 @@ disp_ss: disp_ss@1C221000 {
+ 		reg-names = "sys";
+ 	};
+ 
+-	mipi_phy_dsim0_m4m4: dphy_m4s4_dsim0@1C2E0000 {
++	mipi_phy_dsim0_m4m4: dphy_m4s4_dsim0 {
+ 		compatible = "samsung,mipi-phy-m4m4";
+ 		isolation = <0x3eb8>;
+ 		owner = <0>; /* 0: DSI,  1: CSI */
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-gsa.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-gsa.dtsi
+index ada087c6f626..09823428940b 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-gsa.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-gsa.dtsi
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ / {
+-	gsa: gsa-ns {
++	gsa: gsa-ns@17c90000 {
+ 		compatible = "google,gs101-gsa-v1";
+ 		#address-cells = <2>;
+ 		#size-cells = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp-event-info.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp-event-info.dtsi
+index ec86237061e3..9265878796c5 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp-event-info.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp-event-info.dtsi
+@@ -21,7 +21,7 @@ / {
+ 	 * CSI Interrupt Event Definitions
+ 	 */
+ 
+-	csi_ctx0_csis_int0: csi-event-info@0 {
++	csi_ctx0_csis_int0: csi-event-info-0 {
+ 		irq-reg-space = "csis-link0";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -69,7 +69,7 @@ csi_ctx0_csis_int0: csi-event-info@0 {
+ 			<CSI_CSIS_INT0_CTX0_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx1_csis_int0: csi-event-info@1 {
++	csi_ctx1_csis_int0: csi-event-info-1 {
+ 		irq-reg-space = "csis-link1";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -117,7 +117,7 @@ csi_ctx1_csis_int0: csi-event-info@1 {
+ 			<CSI_CSIS_INT0_CTX1_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx2_csis_int0: csi-event-info@2 {
++	csi_ctx2_csis_int0: csi-event-info-2 {
+ 		irq-reg-space = "csis-link2";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -165,7 +165,7 @@ csi_ctx2_csis_int0: csi-event-info@2 {
+ 			<CSI_CSIS_INT0_CTX2_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx3_csis_int0: csi-event-info@3 {
++	csi_ctx3_csis_int0: csi-event-info-3 {
+ 		irq-reg-space = "csis-link3";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -213,7 +213,7 @@ csi_ctx3_csis_int0: csi-event-info@3 {
+ 			<CSI_CSIS_INT0_CTX3_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx4_csis_int0: csi-event-info@4 {
++	csi_ctx4_csis_int0: csi-event-info-4 {
+ 		irq-reg-space = "csis-link4";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -261,7 +261,7 @@ csi_ctx4_csis_int0: csi-event-info@4 {
+ 			<CSI_CSIS_INT0_CTX4_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx5_csis_int0: csi-event-info@5 {
++	csi_ctx5_csis_int0: csi-event-info-5 {
+ 		irq-reg-space = "csis-link5";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -309,7 +309,7 @@ csi_ctx5_csis_int0: csi-event-info@5 {
+ 			<CSI_CSIS_INT0_CTX5_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx6_csis_int0: csi-event-info@6 {
++	csi_ctx6_csis_int0: csi-event-info-6 {
+ 		irq-reg-space = "csis-link6";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -357,7 +357,7 @@ csi_ctx6_csis_int0: csi-event-info@6 {
+ 			<CSI_CSIS_INT0_CTX6_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx7_csis_int0: csi-event-info@7 {
++	csi_ctx7_csis_int0: csi-event-info-7 {
+ 		irq-reg-space = "csis-link7";
+ 		irq-src-reg = <0x0 0x14>;
+ 		irq-reset-reg = <0x0 0x14>;
+@@ -405,7 +405,7 @@ csi_ctx7_csis_int0: csi-event-info@7 {
+ 			<CSI_CSIS_INT0_CTX7_ERR_SOT_SYNC_HS_LANE3>;
+ 	};
+ 
+-	csi_ctx0_csis_int1: csi-event-info@8 {
++	csi_ctx0_csis_int1: csi-event-info-8 {
+ 		irq-reg-space = "csis-link0";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -429,7 +429,7 @@ csi_ctx0_csis_int1: csi-event-info@8 {
+ 			<CSI_CSIS_INT1_CTX0_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx1_csis_int1: csi-event-info@9 {
++	csi_ctx1_csis_int1: csi-event-info-9 {
+ 		irq-reg-space = "csis-link1";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -453,7 +453,7 @@ csi_ctx1_csis_int1: csi-event-info@9 {
+ 			<CSI_CSIS_INT1_CTX1_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx2_csis_int1: csi-event-info@10 {
++	csi_ctx2_csis_int1: csi-event-info-10 {
+ 		irq-reg-space = "csis-link2";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -477,7 +477,7 @@ csi_ctx2_csis_int1: csi-event-info@10 {
+ 			<CSI_CSIS_INT1_CTX2_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx3_csis_int1: csi-event-info@11 {
++	csi_ctx3_csis_int1: csi-event-info-11 {
+ 		irq-reg-space = "csis-link3";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -501,7 +501,7 @@ csi_ctx3_csis_int1: csi-event-info@11 {
+ 			<CSI_CSIS_INT1_CTX3_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx4_csis_int1: csi-event-info@12 {
++	csi_ctx4_csis_int1: csi-event-info-12 {
+ 		irq-reg-space = "csis-link4";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -525,7 +525,7 @@ csi_ctx4_csis_int1: csi-event-info@12 {
+ 			<CSI_CSIS_INT1_CTX4_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx5_csis_int1: csi-event-info@13 {
++	csi_ctx5_csis_int1: csi-event-info-13 {
+ 		irq-reg-space = "csis-link5";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -549,7 +549,7 @@ csi_ctx5_csis_int1: csi-event-info@13 {
+ 			<CSI_CSIS_INT1_CTX5_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx6_csis_int1: csi-event-info@14 {
++	csi_ctx6_csis_int1: csi-event-info-14 {
+ 		irq-reg-space = "csis-link6";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -573,7 +573,7 @@ csi_ctx6_csis_int1: csi-event-info@14 {
+ 			<CSI_CSIS_INT1_CTX6_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx7_csis_int1: csi-event-info@15 {
++	csi_ctx7_csis_int1: csi-event-info-15 {
+ 		irq-reg-space = "csis-link7";
+ 		irq-src-reg = <0x0 0x1c>;
+ 		irq-reset-reg = <0x0 0x1c>;
+@@ -597,7 +597,7 @@ csi_ctx7_csis_int1: csi-event-info@15 {
+ 			<CSI_CSIS_INT1_CTX7_VRESOL_MISMATCH>;
+ 	};
+ 
+-	csi_ctx0_fs_int: csi-event-info@16 {
++	csi_ctx0_fs_int: csi-event-info-16 {
+ 		irq-reg-space = "csis-link0";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -671,7 +671,7 @@ csi_ctx0_fs_int: csi-event-info@16 {
+ 			<CSI_FS_INT_CTX0_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx1_fs_int: csi-event-info@17 {
++	csi_ctx1_fs_int: csi-event-info-17 {
+ 		irq-reg-space = "csis-link1";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -745,7 +745,7 @@ csi_ctx1_fs_int: csi-event-info@17 {
+ 			<CSI_FS_INT_CTX1_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx2_fs_int: csi-event-info@18 {
++	csi_ctx2_fs_int: csi-event-info-18 {
+ 		irq-reg-space = "csis-link2";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -819,7 +819,7 @@ csi_ctx2_fs_int: csi-event-info@18 {
+ 			<CSI_FS_INT_CTX2_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx3_fs_int: csi-event-info@19 {
++	csi_ctx3_fs_int: csi-event-info-19 {
+ 		irq-reg-space = "csis-link3";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -893,7 +893,7 @@ csi_ctx3_fs_int: csi-event-info@19 {
+ 			<CSI_FS_INT_CTX3_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx4_fs_int: csi-event-info@20 {
++	csi_ctx4_fs_int: csi-event-info-20 {
+ 		irq-reg-space = "csis-link4";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -967,7 +967,7 @@ csi_ctx4_fs_int: csi-event-info@20 {
+ 			<CSI_FS_INT_CTX4_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx5_fs_int: csi-event-info@21 {
++	csi_ctx5_fs_int: csi-event-info-21 {
+ 		irq-reg-space = "csis-link5";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -1041,7 +1041,7 @@ csi_ctx5_fs_int: csi-event-info@21 {
+ 			<CSI_FS_INT_CTX5_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx6_fs_int: csi-event-info@22 {
++	csi_ctx6_fs_int: csi-event-info-22 {
+ 		irq-reg-space = "csis-link6";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -1115,7 +1115,7 @@ csi_ctx6_fs_int: csi-event-info@22 {
+ 			<CSI_FS_INT_CTX6_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx7_fs_int: csi-event-info@23 {
++	csi_ctx7_fs_int: csi-event-info-23 {
+ 		irq-reg-space = "csis-link7";
+ 		irq-src-reg = <0x0 0x24>;
+ 		irq-reset-reg = <0x0 0x24>;
+@@ -1189,7 +1189,7 @@ csi_ctx7_fs_int: csi-event-info@23 {
+ 			<CSI_FS_INT_CTX7_FRAME_START_CH31>;
+ 	};
+ 
+-	csi_ctx0_fe_int: csi-event-info@24 {
++	csi_ctx0_fe_int: csi-event-info-24 {
+ 		irq-reg-space = "csis-link0";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1263,7 +1263,7 @@ csi_ctx0_fe_int: csi-event-info@24 {
+ 			<CSI_FE_INT_CTX0_FRAME_END_CH31>;
+ 	};
+ 
+-	csi_ctx1_fe_int: csi-event-info@25 {
++	csi_ctx1_fe_int: csi-event-info-25 {
+ 		irq-reg-space = "csis-link1";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1337,7 +1337,7 @@ csi_ctx1_fe_int: csi-event-info@25 {
+ 			<CSI_FE_INT_CTX1_FRAME_END_CH31>;
+ 	};
+ 
+-	csi_ctx2_fe_int: csi-event-info@26 {
++	csi_ctx2_fe_int: csi-event-info-26 {
+ 		irq-reg-space = "csis-link2";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1411,7 +1411,7 @@ csi_ctx2_fe_int: csi-event-info@26 {
+ 			<CSI_FE_INT_CTX2_FRAME_END_CH31>;
+ 	};
+ 
+-	csi_ctx3_fe_int: csi-event-info@27 {
++	csi_ctx3_fe_int: csi-event-info-27 {
+ 		irq-reg-space = "csis-link3";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1485,7 +1485,7 @@ csi_ctx3_fe_int: csi-event-info@27 {
+ 			<CSI_FE_INT_CTX3_FRAME_END_CH31>;
+ 	};
+ 
+-	csi_ctx4_fe_int: csi-event-info@28 {
++	csi_ctx4_fe_int: csi-event-info-28 {
+ 		irq-reg-space = "csis-link4";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1559,7 +1559,7 @@ csi_ctx4_fe_int: csi-event-info@28 {
+ 			<CSI_FE_INT_CTX4_FRAME_END_CH31>;
+ 	};
+ 
+-	csi_ctx5_fe_int: csi-event-info@29 {
++	csi_ctx5_fe_int: csi-event-info-29 {
+ 		irq-reg-space = "csis-link5";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1633,7 +1633,7 @@ csi_ctx5_fe_int: csi-event-info@29 {
+ 			<CSI_FE_INT_CTX5_FRAME_END_CH31>;
+ 		};
+ 
+-	csi_ctx6_fe_int: csi-event-info@30 {
++	csi_ctx6_fe_int: csi-event-info-30 {
+ 		irq-reg-space = "csis-link6";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1707,7 +1707,7 @@ csi_ctx6_fe_int: csi-event-info@30 {
+ 			<CSI_FE_INT_CTX6_FRAME_END_CH31>;
+ 	};
+ 
+-	csi_ctx7_fe_int: csi-event-info@31 {
++	csi_ctx7_fe_int: csi-event-info-31 {
+ 		irq-reg-space = "csis-link7";
+ 		irq-src-reg = <0x0 0x2c>;
+ 		irq-reset-reg = <0x0 0x2c>;
+@@ -1781,7 +1781,7 @@ csi_ctx7_fe_int: csi-event-info@31 {
+ 			<CSI_FE_INT_CTX7_FRAME_END_CH31>;
+ 	};
+ 
+-	csi_zsl_dma_ctx0_int: csi_zsl_dma-event-info@32 {
++	csi_zsl_dma_ctx0_int: csi_zsl_dma-event-info-32 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x1408>;
+ 		irq-reset-reg = <0x0 0x1408>;
+@@ -1851,7 +1851,7 @@ csi_zsl_dma_ctx0_int: csi_zsl_dma-event-info@32 {
+ 			<CSI_ZSL_DMA_INT_CTX0_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_zsl_dma_ctx1_int: csi_zsl_dma-event-info@33 {
++	csi_zsl_dma_ctx1_int: csi_zsl_dma-event-info-33 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x2408>;
+ 		irq-reset-reg = <0x0 0x2408>;
+@@ -1921,7 +1921,7 @@ csi_zsl_dma_ctx1_int: csi_zsl_dma-event-info@33 {
+ 			<CSI_ZSL_DMA_INT_CTX1_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_zsl_dma_ctx2_int: csi_zsl_dma-event-info@34 {
++	csi_zsl_dma_ctx2_int: csi_zsl_dma-event-info-34 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x3408>;
+ 		irq-reset-reg = <0x0 0x3408>;
+@@ -1991,7 +1991,7 @@ csi_zsl_dma_ctx2_int: csi_zsl_dma-event-info@34 {
+ 			<CSI_ZSL_DMA_INT_CTX2_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_strp_dma_ctx0_int: csi_strp_dma-event-info@35 {
++	csi_strp_dma_ctx0_int: csi_strp_dma-event-info-35 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x4408>;
+ 		irq-reset-reg = <0x0 0x4408>;
+@@ -2061,7 +2061,7 @@ csi_strp_dma_ctx0_int: csi_strp_dma-event-info@35 {
+ 			<CSI_STRP_DMA_INT_CTX0_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_strp_dma_ctx1_int: csi_strp_dma-event-info@36 {
++	csi_strp_dma_ctx1_int: csi_strp_dma-event-info-36 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x5408>;
+ 		irq-reset-reg = <0x0 0x5408>;
+@@ -2131,7 +2131,7 @@ csi_strp_dma_ctx1_int: csi_strp_dma-event-info@36 {
+ 			<CSI_STRP_DMA_INT_CTX1_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_strp_dma_ctx2_int: csi_strp_dma-event-info@37 {
++	csi_strp_dma_ctx2_int: csi_strp_dma-event-info-37 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x6408>;
+ 		irq-reset-reg = <0x0 0x6408>;
+@@ -2201,7 +2201,7 @@ csi_strp_dma_ctx2_int: csi_strp_dma-event-info@37 {
+ 			<CSI_STRP_DMA_INT_CTX2_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_csis_dma_ctx0_int: csi_csis_dma-event-info@38 {
++	csi_csis_dma_ctx0_int: csi_csis_dma-event-info-38 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x7408>;
+ 		irq-reset-reg = <0x0 0x7408>;
+@@ -2271,7 +2271,7 @@ csi_csis_dma_ctx0_int: csi_csis_dma-event-info@38 {
+ 			<CSI_CSIS_DMA_INT_CTX0_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_csis_dma_ctx1_int: csi_csis_dma-event-info@39 {
++	csi_csis_dma_ctx1_int: csi_csis_dma-event-info-39 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x8408>;
+ 		irq-reset-reg = <0x0 0x8408>;
+@@ -2341,7 +2341,7 @@ csi_csis_dma_ctx1_int: csi_csis_dma-event-info@39 {
+ 			<CSI_CSIS_DMA_INT_CTX1_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_csis_dma_ctx2_int: csi_csis_dma-event-info@40 {
++	csi_csis_dma_ctx2_int: csi_csis_dma-event-info-40 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0x9408>;
+ 		irq-reset-reg = <0x0 0x9408>;
+@@ -2411,7 +2411,7 @@ csi_csis_dma_ctx2_int: csi_csis_dma-event-info@40 {
+ 			<CSI_CSIS_DMA_INT_CTX2_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_csis_dma_ctx3_int: csi_csis_dma-event-info@41 {
++	csi_csis_dma_ctx3_int: csi_csis_dma-event-info-41 {
+ 		irq-reg-space = "csis-dma";
+ 		irq-src-reg = <0x0 0xa408>;
+ 		irq-reset-reg = <0x0 0xa408>;
+@@ -2481,7 +2481,7 @@ csi_csis_dma_ctx3_int: csi_csis_dma-event-info@41 {
+ 			<CSI_CSIS_DMA_INT_CTX3_C2COM_SLOW_RING>;
+ 	};
+ 
+-	csi_ebuf0_int: csi_ebuf-event-info@42 {
++	csi_ebuf0_int: csi_ebuf-event-info-42 {
+ 		irq-reg-space = "csis-ebuf";
+ 		irq-src-reg = <0x0 0xd0>;
+ 		irq-reset-reg = <0x0 0xd8>;
+@@ -2498,7 +2498,7 @@ csi_ebuf0_int: csi_ebuf-event-info@42 {
+ 			<CSI_EBUF_INT_EBUF0_FAKE_FRAME_DONE>;
+ 	};
+ 
+-	csi_ebuf1_int: csi_ebuf-event-info@43 {
++	csi_ebuf1_int: csi_ebuf-event-info-43 {
+ 		irq-reg-space = "csis-ebuf";
+ 		irq-src-reg = <0x0 0xd0>;
+ 		irq-reset-reg = <0x0 0xd8>;
+@@ -2515,7 +2515,7 @@ csi_ebuf1_int: csi_ebuf-event-info@43 {
+ 			<CSI_EBUF_INT_EBUF1_FAKE_FRAME_DONE>;
+ 	};
+ 
+-	csi_ebuf2_int: csi_ebuf-event-info@44 {
++	csi_ebuf2_int: csi_ebuf-event-info-44 {
+ 		irq-reg-space = "csis-ebuf";
+ 		irq-src-reg = <0x0 0xd0>;
+ 		irq-reset-reg = <0x0 0xd8>;
+@@ -2532,7 +2532,7 @@ csi_ebuf2_int: csi_ebuf-event-info@44 {
+ 			<CSI_EBUF_INT_EBUF2_FAKE_FRAME_DONE>;
+ 	};
+ 
+-	csi_ebuf3_int: csi_ebuf-event-info@45 {
++	csi_ebuf3_int: csi_ebuf-event-info-45 {
+ 		irq-reg-space = "csis-ebuf";
+ 		irq-src-reg = <0x0 0xd0>;
+ 		irq-reset-reg = <0x0 0xd8>;
+@@ -2553,7 +2553,7 @@ csi_ebuf3_int: csi_ebuf-event-info@45 {
+ 	 * G3AA Interrupt Event Definitions
+ 	 */
+ 
+-	g3aa_ctx0_interrupts: g3aa-event-info@0 {
++	g3aa_ctx0_interrupts: g3aa-event-info-0 {
+ 		irq-reg-space = "g3aa";
+ 		irq-src-reg = <0x0 0x5c>;
+ 		irq-reset-reg = <0x0 0x60>;
+@@ -2595,7 +2595,7 @@ g3aa_ctx0_interrupts: g3aa-event-info@0 {
+ 			<G3AA_INTERRUPTS_CTX0_PDAF_END_OF_FRAME>;
+ 	};
+ 
+-	g3aa_ctx1_interrupts: g3aa-event-info@1 {
++	g3aa_ctx1_interrupts: g3aa-event-info-1 {
+ 		irq-reg-space = "g3aa";
+ 		irq-src-reg = <0x0 0x6c>;
+ 		irq-reset-reg = <0x0 0x70>;
+@@ -2637,7 +2637,7 @@ g3aa_ctx1_interrupts: g3aa-event-info@1 {
+ 			<G3AA_INTERRUPTS_CTX1_PDAF_END_OF_FRAME>;
+ 	};
+ 
+-	g3aa_ctx2_interrupts: g3aa-event-info@2 {
++	g3aa_ctx2_interrupts: g3aa-event-info-2 {
+ 		irq-reg-space = "g3aa";
+ 		irq-src-reg = <0x0 0x7c>;
+ 		irq-reset-reg = <0x0 0x80>;
+@@ -2679,7 +2679,7 @@ g3aa_ctx2_interrupts: g3aa-event-info@2 {
+ 			<G3AA_INTERRUPTS_CTX2_PDAF_END_OF_FRAME>;
+ 	};
+ 
+-	g3aa_error_interrupts: g3aa-event-info@3 {
++	g3aa_error_interrupts: g3aa-event-info-3 {
+ 		irq-reg-space = "g3aa";
+ 		irq-src-reg = <0x0 0x5e>;
+ 		irq-reset-reg = <0x0 0x62>;
+@@ -2700,7 +2700,7 @@ g3aa_error_interrupts: g3aa-event-info@3 {
+ 	/*
+ 	 * GDC Interrupt Event Definitions
+ 	 */
+-	gdc_int0: gdc-event-info@0 {
++	gdc_int0: gdc-event-info-0 {
+ 		irq-reg-space = "gdc";
+ 		irq-src-reg = <0x0 0x808>;
+ 		irq-reset-reg = <0x0 0x80c>;
+@@ -2770,7 +2770,7 @@ gdc_int0: gdc-event-info@0 {
+ 			<GDC_INT0_OTF_SEQ_ID_ERROR>;
+ 	};
+ 
+-	gdc_int1: gdc-event-info@1 {
++	gdc_int1: gdc-event-info-1 {
+ 		irq-reg-space = "gdc";
+ 		irq-src-reg = <0x0 0x818>;
+ 		irq-reset-reg = <0x0 0x81c>;
+@@ -2784,7 +2784,7 @@ gdc_int1: gdc-event-info@1 {
+ 			<GDC_INT1_COMP_ERR>;
+ 	};
+ 
+-	gdc_cmdq_int: gdc-event-info@2 {
++	gdc_cmdq_int: gdc-event-info-2 {
+ 		irq-reg-space = "gdc";
+ 		irq-src-reg = <0x0 0x4f8>;
+ 		irq-reset-reg = <0x0 0x4fc>;
+@@ -2803,7 +2803,7 @@ gdc_cmdq_int: gdc-event-info@2 {
+ 	/*
+ 	 * GTNR-ALIGN Interrupt Event Definitions
+ 	 */
+-	gtnr_align_int: gtnr_align-event-info@0 {
++	gtnr_align_int: gtnr_align-event-info-0 {
+ 		irq-reg-space = "tnr_align";
+ 		irq-src-reg = <0x0 0x40>;
+ 		irq-reset-reg = <0x0 0x40>;
+@@ -2819,7 +2819,7 @@ gtnr_align_int: gtnr_align-event-info@0 {
+ 			<GTNR_ALIGN_INT_FRO_DONE>;
+ 	};
+ 
+-	gtnr_align_secu_int_mute: gtnr_align-event-info@1 {
++	gtnr_align_secu_int_mute: gtnr_align-event-info-1 {
+ 		irq-reg-space = "tnr_align";
+ 		irq-src-reg = <0x0 0xc0>;
+ 		irq-reset-reg = <0x0 0xc8>;
+@@ -2836,7 +2836,7 @@ gtnr_align_secu_int_mute: gtnr_align-event-info@1 {
+ 	/*
+ 	 * GTNR-MERGE Interrupt Event Definitions
+ 	 */
+-	gtnr_merge_int0: gtnr_merge-event-info@0 {
++	gtnr_merge_int0: gtnr_merge-event-info-0 {
+ 		irq-reg-space = "tnr";
+ 		irq-src-reg = <0x0 0x808>;
+ 		irq-reset-reg = <0x0 0x80c>;
+@@ -2906,7 +2906,7 @@ gtnr_merge_int0: gtnr_merge-event-info@0 {
+ 			<GTNR_MERGE_INT0_OTF_SEQ_ID_ERROR>;
+ 	};
+ 
+-	gtnr_merge_int1: gtnr_merge-event-info@1 {
++	gtnr_merge_int1: gtnr_merge-event-info-1 {
+ 		irq-reg-space = "tnr";
+ 		irq-src-reg = <0x0 0x818>;
+ 		irq-reset-reg = <0x0 0x81c>;
+@@ -2925,7 +2925,7 @@ gtnr_merge_int1: gtnr_merge-event-info@1 {
+ 			<GTNR_MERGE_INT1_SBWC_ERR_PRE0>,
+ 			<GTNR_MERGE_INT1_SBWC_ERR_PRE1>;
+ 	};
+-	gtnr_merge_cmdq_int: gtnr_merge-event-info@2 {
++	gtnr_merge_cmdq_int: gtnr_merge-event-info-2 {
+ 		irq-reg-space = "tnr";
+ 		irq-src-reg = <0x0 0x4f8>;
+ 		irq-reset-reg = <0x0 0x4fc>;
+@@ -2946,7 +2946,7 @@ gtnr_merge_cmdq_int: gtnr_merge-event-info@2 {
+ 	 * IPP Interrupt Event Definitions
+ 	 */
+ 
+-	ipp_ctx0_int1: ipp-event-info@0 {
++	ipp_ctx0_int1: ipp-event-info-0 {
+ 		irq-reg-space = "ipp0";
+ 		irq-src-reg = <0x0 0x20c>;
+ 		irq-reset-reg = <0x0 0x210>;
+@@ -3018,7 +3018,7 @@ ipp_ctx0_int1: ipp-event-info@0 {
+ 			<IPP_INT1_CTX0_FRAME_START_BEFORE_FRAME_END_CORRUPTED>;
+ 	};
+ 
+-	ipp_ctx1_int1: ipp-event-info@1 {
++	ipp_ctx1_int1: ipp-event-info-1 {
+ 		irq-reg-space = "ipp1";
+ 		irq-src-reg = <0x0 0x20c>;
+ 		irq-reset-reg = <0x0 0x210>;
+@@ -3090,7 +3090,7 @@ ipp_ctx1_int1: ipp-event-info@1 {
+ 			<IPP_INT1_CTX1_FRAME_START_BEFORE_FRAME_END_CORRUPTED>;
+ 	};
+ 
+-	ipp_ctx2_int1: ipp-event-info@2 {
++	ipp_ctx2_int1: ipp-event-info-2 {
+ 		irq-reg-space = "ipp2";
+ 		irq-src-reg = <0x0 0x20c>;
+ 		irq-reset-reg = <0x0 0x210>;
+@@ -3162,7 +3162,7 @@ ipp_ctx2_int1: ipp-event-info@2 {
+ 			<IPP_INT1_CTX2_FRAME_START_BEFORE_FRAME_END_CORRUPTED>;
+ 	};
+ 
+-	ipp_ctx0_int2: ipp-event-info@3 {
++	ipp_ctx0_int2: ipp-event-info-3 {
+ 		irq-reg-space = "ipp0";
+ 		irq-src-reg = <0x0 0x21c>;
+ 		irq-reset-reg = <0x0 0x220>;
+@@ -3188,7 +3188,7 @@ ipp_ctx0_int2: ipp-event-info@3 {
+ 			<IPP_INT2_CTX0_FRO_GROUP5>;
+ 	};
+ 
+-	ipp_ctx1_int2: ipp-event-info@4 {
++	ipp_ctx1_int2: ipp-event-info-4 {
+ 		irq-reg-space = "ipp1";
+ 		irq-src-reg = <0x0 0x21c>;
+ 		irq-reset-reg = <0x0 0x220>;
+@@ -3214,7 +3214,7 @@ ipp_ctx1_int2: ipp-event-info@4 {
+ 			<IPP_INT2_CTX1_FRO_GROUP5>;
+ 	};
+ 
+-	ipp_ctx2_int2: ipp-event-info@5 {
++	ipp_ctx2_int2: ipp-event-info-5 {
+ 		irq-reg-space = "ipp2";
+ 		irq-src-reg = <0x0 0x21c>;
+ 		irq-reset-reg = <0x0 0x220>;
+@@ -3240,7 +3240,7 @@ ipp_ctx2_int2: ipp-event-info@5 {
+ 			<IPP_INT2_CTX2_FRO_GROUP5>;
+ 	};
+ 
+-	ipp_fro_ctx0_int0: ipp_fro-event-info@6 {
++	ipp_fro_ctx0_int0: ipp_fro-event-info-6 {
+ 		irq-reg-space = "ipp0";
+ 		irq-src-reg = <0x0 0x3dd0>;
+ 		irq-reset-reg = <0x0 0x3dc4>;
+@@ -3312,7 +3312,7 @@ ipp_fro_ctx0_int0: ipp_fro-event-info@6 {
+ 			<IPP_FRO_INT0_CTX0_FRAME_START_BEFORE_FRAME_END_CORRUPTED>;
+ 	};
+ 
+-	ipp_fro_ctx1_int0: ipp_fro-event-info@7 {
++	ipp_fro_ctx1_int0: ipp_fro-event-info-7 {
+ 		irq-reg-space = "ipp1";
+ 		irq-src-reg = <0x0 0x3dd0>;
+ 		irq-reset-reg = <0x0 0x3dc4>;
+@@ -3384,7 +3384,7 @@ ipp_fro_ctx1_int0: ipp_fro-event-info@7 {
+ 			<IPP_FRO_INT0_CTX1_FRAME_START_BEFORE_FRAME_END_CORRUPTED>;
+ 	};
+ 
+-	ipp_fro_ctx2_int0: ipp_fro-event-info@8 {
++	ipp_fro_ctx2_int0: ipp_fro-event-info-8 {
+ 		irq-reg-space = "ipp2";
+ 		irq-src-reg = <0x0 0x3dd0>;
+ 		irq-reset-reg = <0x0 0x3dc4>;
+@@ -3456,7 +3456,7 @@ ipp_fro_ctx2_int0: ipp_fro-event-info@8 {
+ 			<IPP_FRO_INT0_CTX2_FRAME_START_BEFORE_FRAME_END_CORRUPTED>;
+ 	};
+ 
+-	ipp_fro_ctx0_int1: ipp_fro-event-info@9 {
++	ipp_fro_ctx0_int1: ipp_fro-event-info-9 {
+ 		irq-reg-space = "ipp0";
+ 		irq-src-reg = <0x0 0x3dd4>;
+ 		irq-reset-reg = <0x0 0x3dc8>;
+@@ -3482,7 +3482,7 @@ ipp_fro_ctx0_int1: ipp_fro-event-info@9 {
+ 			<IPP_FRO_INT1_CTX0_FRO_GROUP5_INT>;
+ 	};
+ 
+-	ipp_fro_ctx1_int1: ipp_fro-event-info@10 {
++	ipp_fro_ctx1_int1: ipp_fro-event-info-10 {
+ 		irq-reg-space = "ipp1";
+ 		irq-src-reg = <0x0 0x3dd4>;
+ 		irq-reset-reg = <0x0 0x3dc8>;
+@@ -3508,7 +3508,7 @@ ipp_fro_ctx1_int1: ipp_fro-event-info@10 {
+ 			<IPP_FRO_INT1_CTX1_FRO_GROUP5_INT>;
+ 	};
+ 
+-	ipp_fro_ctx2_int1: ipp_fro-event-info@11 {
++	ipp_fro_ctx2_int1: ipp_fro-event-info-11 {
+ 		irq-reg-space = "ipp2";
+ 		irq-src-reg = <0x0 0x3dd4>;
+ 		irq-reset-reg = <0x0 0x3dc8>;
+@@ -3537,7 +3537,7 @@ ipp_fro_ctx2_int1: ipp_fro-event-info@11 {
+ 	/*
+ 	 * ITP Interrupt Event Definitions
+ 	 */
+-	itp_itp_int0: itp-event-info@0 {
++	itp_itp_int0: itp-event-info-0 {
+ 		irq-reg-space = "itp";
+ 		irq-src-reg = <0x0 0x808>;
+ 		irq-reset-reg = <0x0 0x80c>;
+@@ -3595,7 +3595,7 @@ itp_itp_int0: itp-event-info@0 {
+ 			<ITP_ITP_INT0_COUTFIFO0_OVERFLOW_ERROR>;
+ 	};
+ 
+-	itp_itp_cmdq_int: itp-event-info@1 {
++	itp_itp_cmdq_int: itp-event-info-1 {
+ 		irq-reg-space = "itp";
+ 		irq-src-reg = <0x0 0x4f8>;
+ 		irq-reset-reg = <0x0 0x4fc>;
+@@ -3611,7 +3611,7 @@ itp_itp_cmdq_int: itp-event-info@1 {
+ 			<ITP_ITP_CMDQ_INT_QUE0_OVERFLOW>;
+ 	};
+ 
+-	itp_dns_int0: itp-event-info@2 {
++	itp_dns_int0: itp-event-info-2 {
+ 		irq-reg-space = "dns";
+ 		irq-src-reg = <0x0 0x808>;
+ 		irq-reset-reg = <0x0 0x80c>;
+@@ -3673,7 +3673,7 @@ itp_dns_int0: itp-event-info@2 {
+ 			<ITP_DNS_INT0_DNS0_OTF_SEQ_ID_ERROR>;
+ 	};
+ 
+-	itp_dns_int1: itp-event-info@3 {
++	itp_dns_int1: itp-event-info-3 {
+ 		irq-reg-space = "dns";
+ 		irq-src-reg = <0x0 0x818>;
+ 		irq-reset-reg = <0x0 0x81c>;
+@@ -3697,7 +3697,7 @@ itp_dns_int1: itp-event-info@3 {
+ 			<ITP_DNS_INT1_DNS1_COUTFIFO2_OVERFLOW_ERROR>;
+ 	};
+ 
+-	itp_dns_cmdq_int: itp-event-info@4 {
++	itp_dns_cmdq_int: itp-event-info-4 {
+ 		irq-reg-space = "dns";
+ 		irq-src-reg = <0x0 0x4f8>;
+ 		irq-reset-reg = <0x0 0x4fc>;
+@@ -3713,7 +3713,7 @@ itp_dns_cmdq_int: itp-event-info@4 {
+ 			<ITP_DNS_CMDQ_INT_DNS_QUE0_OVERFLOW>;
+ 	};
+ 
+-	itp_itsc_int0: itp-event-info@5 {
++	itp_itsc_int0: itp-event-info-5 {
+ 		irq-reg-space = "itsc";
+ 		irq-src-reg = <0x0 0x808>;
+ 		irq-reset-reg = <0x0 0x80c>;
+@@ -3783,7 +3783,7 @@ itp_itsc_int0: itp-event-info@5 {
+ 			<ITP_ITSC_INT0_ITSC0_OTF_SEQ_ID_ERROR>;
+ 	};
+ 
+-	itp_itsc_int1: itp-event-info@6 {
++	itp_itsc_int1: itp-event-info-6 {
+ 		irq-reg-space = "itsc";
+ 		irq-src-reg = <0x0 0x818>;
+ 		irq-reset-reg = <0x0 0x81c>;
+@@ -3795,7 +3795,7 @@ itp_itsc_int1: itp-event-info@6 {
+ 			<ITP_ITSC_INT1_ITSC1_VOTF_LOST_FLUSH>;
+ 	};
+ 
+-	itp_itsc_cmdq_int: itp-event-info@7 {
++	itp_itsc_cmdq_int: itp-event-info-7 {
+ 		irq-reg-space = "itsc";
+ 		irq-src-reg = <0x0 0x4f8>;
+ 		irq-reset-reg = <0x0 0x4fc>;
+@@ -3814,7 +3814,7 @@ itp_itsc_cmdq_int: itp-event-info@7 {
+ 	/*
+ 	 * MCSC Interrupt Event Definitions
+ 	 */
+-	mcsc_int0: mcsc-event-info@0 {
++	mcsc_int0: mcsc-event-info-0 {
+ 		irq-reg-space = "mcsc";
+ 		irq-src-reg = <0x0 0x808>;
+ 		irq-reset-reg = <0x0 0x80c>;
+@@ -3884,7 +3884,7 @@ mcsc_int0: mcsc-event-info@0 {
+ 			<MCSC_INT0_OTF_SEQ_ID_ERROR>;
+ 	};
+ 
+-	mcsc_int1: mcsc-event-info@1 {
++	mcsc_int1: mcsc-event-info-1 {
+ 		irq-reg-space = "mcsc";
+ 		irq-src-reg = <0x0 0x818>;
+ 		irq-reset-reg = <0x0 0x81c>;
+@@ -3952,7 +3952,7 @@ mcsc_int1: mcsc-event-info@1 {
+ 			<MCSC_INT1_BCHS4_FINISH>;
+ 	};
+ 
+-	mcsc_cmdq_int: mcsc-event-info@2 {
++	mcsc_cmdq_int: mcsc-event-info-2 {
+ 		irq-reg-space = "mcsc";
+ 		irq-src-reg = <0x0 0x4f8>;
+ 		irq-reset-reg = <0x0 0x4fc>;
+@@ -3972,7 +3972,7 @@ mcsc_cmdq_int: mcsc-event-info@2 {
+ 	 * PDP Interrupt Event Definitions
+ 	 */
+ 
+-	pdp_ctx0_int_src1: pdp-event-info@0 {
++	pdp_ctx0_int_src1: pdp-event-info-0 {
+ 		irq-reg-space = "pdp-core0";
+ 		irq-src-reg = <0x0 0x10c>;
+ 		irq-reset-reg = <0x0 0x110>;
+@@ -4032,7 +4032,7 @@ pdp_ctx0_int_src1: pdp-event-info@0 {
+ 			<PDP_INT_SRC1_CTX0_COUTFIFO_G3AAY_FRAME_OUT_END_INT>;
+ 	};
+ 
+-	pdp_ctx1_int_src1: pdp-event-info@1 {
++	pdp_ctx1_int_src1: pdp-event-info-1 {
+ 		irq-reg-space = "pdp-core1";
+ 		irq-src-reg = <0x0 0x10c>;
+ 		irq-reset-reg = <0x0 0x110>;
+@@ -4092,7 +4092,7 @@ pdp_ctx1_int_src1: pdp-event-info@1 {
+ 			<PDP_INT_SRC1_CTX1_COUTFIFO_G3AAY_FRAME_OUT_END_INT>;
+ 	};
+ 
+-	pdp_ctx2_int_src1: pdp-event-info@2 {
++	pdp_ctx2_int_src1: pdp-event-info-2 {
+ 		irq-reg-space = "pdp-core2";
+ 		irq-src-reg = <0x0 0x10c>;
+ 		irq-reset-reg = <0x0 0x110>;
+@@ -4152,7 +4152,7 @@ pdp_ctx2_int_src1: pdp-event-info@2 {
+ 			<PDP_INT_SRC1_CTX2_COUTFIFO_G3AAY_FRAME_OUT_END_INT>;
+ 	};
+ 
+-	pdp_ctx0_int_src2: pdp-event-info@3 {
++	pdp_ctx0_int_src2: pdp-event-info-3 {
+ 		irq-reg-space = "pdp-core0";
+ 		irq-src-reg = <0x0 0x11c>;
+ 		irq-reset-reg = <0x0 0x120>;
+@@ -4214,7 +4214,7 @@ pdp_ctx0_int_src2: pdp-event-info@3 {
+ 			<PDP_INT_SRC2_CTX0_COUTFIFO_G3AAY_OVERFLOW_ERROR>;
+ 	};
+ 
+-	pdp_ctx1_int_src2: pdp-event-info@4 {
++	pdp_ctx1_int_src2: pdp-event-info-4 {
+ 		irq-reg-space = "pdp-core1";
+ 		irq-src-reg = <0x0 0x11c>;
+ 		irq-reset-reg = <0x0 0x120>;
+@@ -4276,7 +4276,7 @@ pdp_ctx1_int_src2: pdp-event-info@4 {
+ 			<PDP_INT_SRC2_CTX1_COUTFIFO_G3AAY_OVERFLOW_ERROR>;
+ 	};
+ 
+-	pdp_ctx2_int_src2: pdp-event-info@5 {
++	pdp_ctx2_int_src2: pdp-event-info-5 {
+ 		irq-reg-space = "pdp-core2";
+ 		irq-src-reg = <0x0 0x11c>;
+ 		irq-reset-reg = <0x0 0x120>;
+@@ -4341,7 +4341,7 @@ pdp_ctx2_int_src2: pdp-event-info@5 {
+ 	/*
+ 	 * SCSC Interrupt Event Definitions
+ 	 */
+-	scsc_int0: scsc-event-info@0 {
++	scsc_int0: scsc-event-info-0 {
+ 		irq-reg-space = "scsc";
+ 		irq-src-reg = <0x0 0x808>;
+ 		irq-reset-reg = <0x0 0x80c>;
+@@ -4411,7 +4411,7 @@ scsc_int0: scsc-event-info@0 {
+ 			<SCSC_INT0_OTF_SEQ_ID_ERROR>;
+ 	};
+ 
+-	scsc_int1: scsc-event-info@1 {
++	scsc_int1: scsc-event-info-1 {
+ 		irq-reg-space = "scsc";
+ 		irq-src-reg = <0x0 0x818>;
+ 		irq-reset-reg = <0x0 0x81c>;
+@@ -4449,7 +4449,7 @@ scsc_int1: scsc-event-info@1 {
+ 			<SCSC_INT1_BCHS1_FINISH>;
+ 	};
+ 
+-	scsc_cmdq_int: scsc-event-info@2 {
++	scsc_cmdq_int: scsc-event-info-2 {
+ 		irq-reg-space = "scsc";
+ 		irq-src-reg = <0x0 0x4f8>;
+ 		irq-reset-reg = <0x0 0x4fc>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp.dtsi
+index 30c2a6b82a25..f0b3fc2843b2 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-isp.dtsi
+@@ -120,14 +120,14 @@ mipi_phy_csis7_m0s4s4s4s4s4: dcphy_m0s4s4s4s4s4_csi0@1A4F3600 {
+ 		#phy-cells = <1>;
+ 	};
+ 
+-	lwis_top: lwis_top@0 {
++	lwis_top: lwis_top {
+ 		compatible = "google,lwis-top-device";
+ 
+ 		/* Device node name */
+ 		node-name = "top";
+ 	};
+ 
+-	lwis_dpm: lwis_dpm@0 {
++	lwis_dpm: lwis_dpm {
+ 		compatible = "google,lwis-dpm-device";
+ 
+ 		/* Device node name */
+@@ -965,7 +965,7 @@ lwis_votf: lwis_votf@1A4E0000 {
+ 			<&pd_tnr>;
+ 	};
+ 
+-	lwis_slc: lwis_slc@0 {
++	lwis_slc: lwis_slc {
+ 		compatible = "google,lwis-slc-device";
+ 
+ 		/* Device node name */
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-mfc.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-mfc.dtsi
+index 992a0dd0c19d..30f1e28afece 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-mfc.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-mfc.dtsi
+@@ -200,7 +200,7 @@ mfc: mfc {
+ 		ranges;
+ 
+ 		/* MFC core device */
+-		mfc_core0: MFC-0 {
++		mfc_core0: MFC-0@1c8d0000 {
+ 			/* Basic setting */
+ 			compatible = "samsung,exynos-mfc-core";
+ 			id = <0>;
+@@ -255,15 +255,15 @@ mfc_core0: MFC-0 {
+ 			#size-cells = <1>;
+ 			ranges;
+ 
+-			iommu {
++			iommu@1c870000 {
+ 				reg = <0x0 0x1C870000 0x9000>,
+ 				    <0x0 0x1C8A0000 0x9000>;
+ 			};
+-			ssmt {
++			ssmt@1c8e4000 {
+ 				reg = <0x0 0x1C8E4000 0x100>,
+ 				    <0x0 0x1C8F4000 0x100>;
+ 			};
+-			sysreg {
++			sysreg@1c820000 {
+ 				reg = <0x0 0x1C820000 0x500>;
+ 			};
+ 
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-audio.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-audio.dtsi
+index 8df78bd1f0b7..a43626cbaf69 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-audio.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-audio.dtsi
+@@ -36,7 +36,7 @@ codec {
+ &aoc_snd_card {
+ 	clks {
+ 		sys {
+-			sys@cs35l41_l {
++			sys-cs35l41_l {
+ 				comp = <&cs35l41_l>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -49,7 +49,7 @@ sys@cs35l41_l {
+ 				out_mul = <1>;
+ 			};
+ 
+-			sys@cs35l41_r {
++			sys-cs35l41_r {
+ 				comp = <&cs35l41_r>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -179,7 +179,6 @@ cirrus,gpio-config2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio = <&gpp14 3 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+@@ -223,7 +222,6 @@ cirrus,gpio-config2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio =<&gpp22 1 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-camera.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-camera.dtsi
+index 5a2d8aa330c0..59dccda15509 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-camera.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-camera.dtsi
+@@ -198,7 +198,7 @@ fragment@lwiscamera {
+ 		target-path = "/";
+ 		__overlay__ {
+ 			/* REAR CAMERA NAGUAL */
+-			sensor0: sensor@0 {
++			sensor0: sensor-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -297,7 +297,7 @@ sensor0: sensor@0 {
+ 			};
+ 
+ 			/* FRONT CAMERA DOKKAEBI */
+-			sensor1: sensor@1 {
++			sensor1: sensor-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -381,7 +381,7 @@ sensor1: sensor@1 {
+ 			};
+ 
+ 			/* REAR ULTRA WIDE CAMERA SANDWORM */
+-			sensor2: sensor@2 {
++			sensor2: sensor-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -465,7 +465,7 @@ sensor2: sensor@2 {
+ 			};
+ 
+ 			/* EEPROM GARGOYLE for NAGUAL*/
+-			eeprom0: eeprom@0 {
++			eeprom0: eeprom-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -509,7 +509,7 @@ eeprom0: eeprom@0 {
+ 			};
+ 
+ 			/* EEPROM SMAUG for DOKKAEBI */
+-			eeprom1: eeprom@1 {
++			eeprom1: eeprom-1 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -546,7 +546,7 @@ eeprom1: eeprom@1 {
+ 			};
+ 
+ 			/* EEPROM SMAUG for SANDWORM */
+-			eeprom2: eeprom@2 {
++			eeprom2: eeprom-2 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -583,7 +583,7 @@ eeprom2: eeprom@2 {
+ 			};
+ 
+ 			/* Actuator SLENDERMAN for NAGUAL*/
+-			actuator0: actuator@0 {
++			actuator0: actuator-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -630,7 +630,7 @@ actuator0: actuator@0 {
+ 			};
+ 
+ 			/* Ois GARGOYLE for NAGUAL*/
+-			ois0: ois@0 {
++			ois0: ois-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+@@ -683,7 +683,7 @@ ois0: ois@0 {
+ 				i2c-lock-group-id = <0>;
+ 			};
+ 
+-			flash0: flash@0 {
++			flash0: flash-0 {
+ 				compatible = "google,lwis-i2c-device";
+ 
+ 				/* Device node name */
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-display.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-display.dtsi
+index fa8e38cf11b0..b9ba5ab9fe37 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-display.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-display.dtsi
+@@ -7,7 +7,7 @@
+  */
+ 
+ &drmdsim0 {
+-	sdc_s6e3fc3_p10: panel@0 {
++	sdc_s6e3fc3_p10: panel-0 {
+ 		compatible = "samsung,s6e3fc3-p10";
+ 		label = "sdc-s6e3fc3-p10";
+ 		channel = <0>;
+@@ -18,7 +18,7 @@ sdc_s6e3fc3_p10: panel@0 {
+ 		vddi-supply = <&s_bucka_reg>;
+ 		touch = <&spitouch>;
+ 	};
+-	panel@1 {
++	panel-1 {
+ 		compatible = "samsung,emul";
+ 		label = "samsung-emul";
+ 		channel = <0>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-mp.dtso b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-mp.dtso
+index 46e992b29a91..a54724d88252 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-mp.dtso
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-mp.dtso
+@@ -25,3 +25,8 @@ __overlay__ {
+ &serial_0 {
+ 	status = "okay";
+ };
++
++/* Production Panther denies non-secure access to the trace router. */
++&etr {
++	status = "disabled";
++};
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-thermal.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-thermal.dtsi
+index 482984c11285..311c25523167 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-thermal.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-thermal.dtsi
+@@ -9,7 +9,10 @@
+ #include <dt-bindings/thermal/thermal.h>
+ 
+ &acpm_mfd_bus1 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	s2mpg13mfd@2f {
++		reg = <0x2f>;
+ 		gs201_tm1: gs201_spmic_tm1 {
+ 			compatible = "google,s2mpg13-spmic-thermal";
+ 			#thermal-sensor-cells = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger-proto.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger-proto.dtsi
+index c39f399c809b..3b8be47f3957 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger-proto.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger-proto.dtsi
+@@ -6,7 +6,10 @@
+  */
+ 
+ &hsi2c_15 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	p9412@3c {
++		reg = <0x3c>;
+ 		fod = [B7 26 89 3D 89 26 A6 E1 9A F9 9D EC 19 06 01 3C];
+ 		fod_epp = [AC 51 87 6C 90 25 88 44 88 3E 8B 25 20 13 01 50];
+ 		google,q_value = <60>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger.dtsi
+index fe90d0e0b998..03f0d7c61ba9 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-panther-wcharger.dtsi
+@@ -8,7 +8,10 @@
+ #include "gs201-pantah-wcharger.dtsi"
+ 
+ &hsi2c_15 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	p9412@3c {
++		reg = <0x3c>;
+ 		fod = [B7 26 89 3D 89 26 A6 E1 9A F9 9D EC 19 06 01 3C];
+ 		fod_epp = [AC 51 87 6C 90 25 88 44 88 3E 8B 25 20 13 01 50];
+ 		fod_hpp = [FF 22 C5 00 9D E2 96 06 92 02 8E 04 20 13 01 50];
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pcie.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pcie.dtsi
+index 32cb1317d9a5..252e8338732c 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pcie.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pcie.dtsi
+@@ -29,6 +29,8 @@ pcie_0:	pcie@11920000 {
+ 			   <GIC_SPI IRQ_PCIE_GEN4A_MSI_4_HSI1 IRQ_TYPE_LEVEL_HIGH>;
+ 		interrupt-names = "msi";
+ 		#interrupt-cells = <1>;
++		interrupt-map-mask = <0 0 0 0>;
++		interrupt-map = <0 0 0 0 &gic 0 IRQ_PCIE_GEN4A_0_HSI1 0x4>;
+ 		samsung,syscon-phandle = <&pmu_system_controller>;
+ 		pinctrl-names = "active";
+ 		pinctrl-0 = <&pcie0_clkreq &pcie0_perst>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pm-domains.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pm-domains.dtsi
+index 5b995c24375c..9a7b8aa86679 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pm-domains.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pm-domains.dtsi
+@@ -256,6 +256,7 @@ pd_aur: pd-aur@18062980 {
+ 	dbgdev-pd-aoc {
+ 		compatible = "samsung,exynos-pd-dbg";
+ 		power-domains = <&pd_aoc>;
++		status = "disabled";
+ 	};
+ 
+ 	dbgdev-pd-eh {
+@@ -281,6 +282,7 @@ dbgdev-pd-hsi0 {
+ 	dbgdev-pd-hsi2 {
+ 		compatible = "samsung,exynos-pd-dbg";
+ 		power-domains = <&pd_hsi2>;
++		status = "disabled";
+ 	};
+ 
+ 	dbgdev-pd-dpu {
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pmic.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pmic.dtsi
+index 13fe9bd8e116..45379417ef4d 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pmic.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-pmic.dtsi
+@@ -125,7 +125,7 @@ s2mpg12mfd: s2mpg12mfd@1f {
+ 			0x0B 0x7D 0x32 0x3C 0x80 0x80>;
+ 
+ 		s2mpg12-keys {
+-			button@1 {
++			button-1 {
+ 				label = "pmic-keys: KEY_POWER";
+ 				linux,code = <116>;
+ 				wakeup = <1>;
+@@ -596,62 +596,62 @@ odpm {
+ 			max-refresh-time-ms = <(120 * 60 * 1000)>;
+ 
+ 			channels {
+-				ch1: channel@0 {
++				ch1: channel-0 {
+ 					rail-name = "VSEN_C1";
+ 					channel_enabled;
+ 				};
+ 
+-				ch2: channel@1 {
++				ch2: channel-1 {
+ 					rail-name = "VSEN_C2";
+ 					channel_enabled;
+ 				};
+ 
+-				ch3: channel@2 {
++				ch3: channel-2 {
+ 					rail-name = "VSEN_C3";
+ 					channel_enabled;
+ 				};
+ 
+-				ch4: channel@3 {
++				ch4: channel-3 {
+ 					rail-name = "BUCK1M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch5: channel@4 {
++				ch5: channel-4 {
+ 					rail-name = "BUCK2M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch6: channel@5 {
++				ch6: channel-5 {
+ 					rail-name = "BUCK3M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch7: channel@6 {
++				ch7: channel-6 {
+ 					rail-name = "BUCK4M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch8: channel@7 {
++				ch8: channel-7 {
+ 					rail-name = "BUCK5M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch9: channel@8 {
++				ch9: channel-8 {
+ 					rail-name = "BUCK8M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch10: channel@9 {
++				ch10: channel-9 {
+ 					rail-name = "LDO15M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch11: channel@10 {
++				ch11: channel-10 {
+ 					rail-name = "BUCK10M";
+ 					channel_enabled;
+ 				};
+ 
+-				ch12: channel@11 {
++				ch12: channel-11 {
+ 					rail-name = "BUCK6M";
+ 					channel_enabled;
+ 				};
+@@ -1258,62 +1258,62 @@ odpm {
+ 			max-refresh-time-ms = <(120 * 60 * 1000)>;
+ 
+ 			channels {
+-				ch13: channel@0 {
++				ch13: channel-0 {
+ 					rail-name = "VSEN_C4";
+ 					channel_enabled;
+ 				};
+ 
+-				ch14: channel@1 {
++				ch14: channel-1 {
+ 					rail-name = "VSEN_C5";
+ 					channel_enabled;
+ 				};
+ 
+-				ch15: channel@2 {
++				ch15: channel-2 {
+ 					rail-name = "LDO9S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch16: channel@3 {
++				ch16: channel-3 {
+ 					rail-name = "BUCK1S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch17: channel@4 {
++				ch17: channel-4 {
+ 					rail-name = "BUCK2S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch18: channel@5 {
++				ch18: channel-5 {
+ 					rail-name = "BUCK4S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch19: channel@6 {
++				ch19: channel-6 {
+ 					rail-name = "BUCK5S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch20: channel@7 {
++				ch20: channel-7 {
+ 					rail-name = "BUCK8S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch21: channel@8 {
++				ch21: channel-8 {
+ 					rail-name = "BUCK9S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch22: channel@9 {
++				ch22: channel-9 {
+ 					rail-name = "LDO7S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch23: channel@10 {
++				ch23: channel-10 {
+ 					rail-name = "LDO14S";
+ 					channel_enabled;
+ 				};
+ 
+-				ch24: channel@11 {
++				ch24: channel-11 {
+ 					rail-name = "LDO2S";
+ 					channel_enabled;
+ 				};
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-audio.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-audio.dtsi
+index d2600e020084..68d2bbf22c32 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-audio.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-audio.dtsi
+@@ -36,7 +36,7 @@ codec {
+ &aoc_snd_card {
+ 	clks {
+ 		sys {
+-			sys@cs35l41_l {
++			sys-cs35l41_l {
+ 				comp = <&cs35l41_l>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -49,7 +49,7 @@ sys@cs35l41_l {
+ 				out_mul = <1>;
+ 			};
+ 
+-			sys@cs35l41_r {
++			sys-cs35l41_r {
+ 				comp = <&cs35l41_r>;
+ 				src = "BCLK";
+ 				/* clk id */
+@@ -179,7 +179,6 @@ cirrus,gpio-config2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio = <&gpp14 3 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+@@ -223,7 +222,6 @@ cirrus,gpio-config2 {
+ 		};
+ 
+ 		controller-data {
+-			cs-gpio =<&gpp22 1 GPIO_ACTIVE_HIGH>;
+ 			samsung,spi-feedback-delay = <1>;
+ 			/* SET SPI CS CONTROL TO AUTOMATIC */
+ 			samsung,spi-chip-select-mode = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-display.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-display.dtsi
+index c328ba31f5d3..263824897191 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-display.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-display.dtsi
+@@ -9,7 +9,7 @@
+ #include "gs201-raven-display-constants.dtsi"
+ 
+ &drmdsim0 {
+-	samsung_s6e3hc3: panel@0 {
++	samsung_s6e3hc3: panel-0 {
+ 		compatible = "samsung,s6e3hc3";
+ 		label = "samsung-s6e3hc3";
+ 		channel = <0>;
+@@ -23,7 +23,7 @@ samsung_s6e3hc3: panel@0 {
+ 		vci-supply = <&m_ldo27_reg>;
+ 		vddi-supply = <&s_bucka_reg>;
+ 	};
+-	panel@1 {
++	panel-1 {
+ 		compatible = "samsung,emul";
+ 		label = "samsung-emul";
+ 		channel = <0>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-thermal.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-thermal.dtsi
+index 2287db3845b4..80e57ec62b77 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-thermal.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ravenclaw-thermal.dtsi
+@@ -9,7 +9,10 @@
+ #include <dt-bindings/thermal/thermal.h>
+ 
+ &acpm_mfd_bus1 {
++	#address-cells = <1>;
++	#size-cells = <0>;
+ 	s2mpg13mfd@2f {
++		reg = <0x2f>;
+ 		gs201_tm1: gs201_spmic_tm1 {
+ 			compatible = "google,s2mpg13-spmic-thermal";
+ 			#thermal-sensor-cells = <1>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-rmem.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-rmem.dtsi
+index 0f55db0813d1..5750723d4bcb 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-rmem.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-rmem.dtsi
+@@ -10,7 +10,7 @@
+ 
+ / {
+ 
+-	bootloader_log {
++	bootloader_log@fd800000 {
+ 		compatible = "google,bldr_log";
+ 		reg = <0x0 0xfd800000 0x80000>, <0x0 0xfd880000 0x80000>;
+ 		reg-names = "bl_log", "bl_old_log";
+@@ -22,7 +22,7 @@ reserved_memory: reserved-memory {
+ 		#size-cells = <1>;
+ 		ranges;
+ 
+-		ect_binary: ect_binary {
++		ect_binary: ect_binary@90000000 {
+ 			compatible = "exynos,ect_rmem";
+ 			reg = <0x0 0x90000000 0x0003A000>;
+ 		};
+@@ -89,73 +89,73 @@ bldr_log_reserved: bldr_log_reserved@fd800000 {
+ 			no-map;
+ 		};
+ 
+-		cp_rmem: cp_rmem {
++		cp_rmem: cp_rmem@ea400000 {
+ 			compatible = "exynos,modem_if";
+ 			reg = <0x0 0xEA400000 0x00800000>;
+ 			rmem_index = <0>;
+ 		};
+ 
+-		cp_msi_rmem: cp_msi_rmem {
++		cp_msi_rmem: cp_msi_rmem@f6200000 {
+ 			compatible = "exynos,modem_if";
+ 			reg = <0x0 0xF6200000 0x00001000>;
+ 			rmem_index = <1>;
+ 		};
+ 
+-		cp_rmem_1: cp_rmem_1 {
++		cp_rmem_1: cp_rmem_1@e8000000 {
+ 			compatible = "exynos,modem_if";
+ 			reg = <0x0 0xE8000000 0x02000000>;
+ 			rmem_index = <2>;
+ 		};
+ 
+-		cp_aoc_rmem: cp_aoc_rmem {
++		cp_aoc_rmem: cp_aoc_rmem@197fd000 {
+ 			compatible = "exynos,modem_if";
+ 			reg = <0x0 0x197FD000 0x00003000>;
+ 			rmem_index = <3>;
+ 		};
+ 
+-		header: header {
++		header: header@d8100000 {
+ 			reg = <0 DSS_HEADER_ADDR DSS_HEADER_SIZE>;
+ 			no-map;
+ 		};
+-		log_kevents: log_kevents {
++		log_kevents: log_kevents@d8110000 {
+ 			reg = <0 DSS_LOG_KEVENTS_ADDR
+ 					DSS_LOG_KEVENTS_SIZE>;
+ 			no-map;
+ 		};
+-		log_bcm: log_bcm {
++		log_bcm: log_bcm@dc210000 {
+ 			reg = <0 DSS_LOG_BCM_ADDR DSS_LOG_BCM_SIZE>;
+ 			no-map;
+ 		};
+-		log_s2d: log_s2d {
++		log_s2d: log_s2d@d8810000 {
+ 			reg = <0 DSS_LOG_S2D_ADDR DSS_LOG_S2D_SIZE>;
+ 			no-map;
+ 		};
+-		log_arrdumpreset: log_array_reset {
++		log_arrdumpreset: log_array_reset@d9d10000 {
+ 			reg = <0 DSS_LOG_ARRAYRESET_ADDR
+ 					DSS_LOG_ARRAYRESET_SIZE>;
+ 			no-map;
+ 		};
+-		log_arrdumppanic: log_array_panic {
++		log_arrdumppanic: log_array_panic@da710000 {
+ 			reg = <0 DSS_LOG_ARRAYPANIC_ADDR
+ 					DSS_LOG_ARRAYPANIC_SIZE>;
+ 			no-map;
+ 		};
+-		log_slcdump: log_slcdump {
++		log_slcdump: log_slcdump@db110000 {
+ 			reg = <0 DSS_LOG_SLCDUMP_ADDR
+ 					DSS_LOG_SLCDUMP_SIZE>;
+ 			no-map;
+ 		};
+-		log_preslcdump: log_preslcdump {
++		log_preslcdump: log_preslcdump@db990000 {
+ 			reg = <0 DSS_LOG_PRE_SLCDUMP_ADDR
+ 					DSS_LOG_SLCDUMP_SIZE>;
+ 			no-map;
+ 		};
+-		log_itmon: log_itmon {
++		log_itmon: log_itmon@dc610000 {
+ 			reg = <0 DSS_LOG_ITMON_ADDR DSS_LOG_ITMON_SIZE>;
+ 			no-map;
+ 		};
+ 
+-		seclog_mem: seclog_mem {
++		seclog_mem: seclog_mem@c3000000 {
+ 			compatible = "exynos,seclog";
+ 			reg = <0 SECLOG_LOG_BUF_BASE SECLOG_LOG_BUF_TOTAL_SIZE>;
+ 		};
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-s2mpu.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-s2mpu.dtsi
+index 8371207fbeff..d4cfd437bc78 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-s2mpu.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-s2mpu.dtsi
+@@ -270,7 +270,7 @@ s2mpu_aoc: s2mpu_aoc@1a0b0000 {
+ 		deny-all;
+ 	};
+ 
+-	s2mpu_alive: s2mpu_alive@018190000 {
++	s2mpu_alive: s2mpu_alive@18190000 {
+ 		compatible = "google,s2mpu";
+ 		reg = <0x0 0x18190000 0x10000>;
+ 		interrupts = <GIC_SPI O_INTERRUPT_S2__SYSMMU_D_APM_ALIVE IRQ_TYPE_LEVEL_HIGH>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ufs.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ufs.dtsi
+index 9d99bd6ddfca..e2a22bae8291 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ufs.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-ufs.dtsi
+@@ -108,7 +108,7 @@ ufs-perf {
+ 		};
+ 	};
+ 
+-	ufs_fixed_vcc: fixedregulator@0 {
++	ufs_fixed_vcc: fixedregulator {
+ 		       compatible = "regulator-fixed";
+ 		       regulator-name = "ufs-vcc";
+ 		       gpio = <&gpp0 1 0>;
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-usi.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-usi.dtsi
+index 1c96a5ea1700..9408b4f2838c 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-usi.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201-usi.dtsi
+@@ -164,26 +164,6 @@ hsi2c_4: hsi2c@10930000 {
+ 		reg = <0x00000000 0x10930000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	hsi2c_5: hsi2c@10940000 {
+-		compatible = "samsung,exynos5-hsi2c";
+-		samsung,check-transdone-int;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		default-clk = <200000000>;
+-		samsung,scl-clk-stretching;
+-		samsung,usi-i2c-v2;
+-		interrupts = <GIC_SPI IRQ_USI5_USI_PERIC0 ITLH>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&hsi2c5_bus>;
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI5_USI>, <&clock GATE_PERIC0_TOP0_USI5_USI>;
+-		clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
+-		gpio_scl= <&gpp10 0 0x1>;
+-		gpio_sda= <&gpp10 1 0x1>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000010>;
+-		reg = <0x00000000 0x10940000 0x00001000>;
+-		status = "disabled";
+-	};
+ 	hsi2c_6: hsi2c@10950000 {
+ 		compatible = "samsung,exynos5-hsi2c";
+ 		samsung,check-transdone-int;
+@@ -204,26 +184,6 @@ hsi2c_6: hsi2c@10950000 {
+ 		reg = <0x00000000 0x10950000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	hsi2c_7: hsi2c@10960000 {
+-		compatible = "samsung,exynos5-hsi2c";
+-		samsung,check-transdone-int;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		default-clk = <200000000>;
+-		samsung,scl-clk-stretching;
+-		samsung,usi-i2c-v2;
+-		interrupts = <GIC_SPI IRQ_USI7_USI_PERIC0 ITLH>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&hsi2c7_bus>;
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI7_USI>, <&clock GATE_PERIC0_TOP0_USI7_USI>;
+-		clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
+-		gpio_scl= <&gpp14 0 0x1>;
+-		gpio_sda= <&gpp14 1 0x1>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000018>;
+-		reg = <0x00000000 0x10960000 0x00001000>;
+-		status = "disabled";
+-	};
+ 	hsi2c_8: hsi2c@10970000 {
+ 		compatible = "samsung,exynos5-hsi2c";
+ 		samsung,check-transdone-int;
+@@ -265,66 +225,6 @@ hsi2c_14: hsi2c@10A20000 {
+ 		reg = <0x00000000 0x10a20000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	hsi2c_0: hsi2c@10D10000 {
+-		compatible = "samsung,exynos5-hsi2c";
+-		samsung,check-transdone-int;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		default-clk = <200000000>;
+-		samsung,scl-clk-stretching;
+-		samsung,usi-i2c-v2;
+-		interrupts = <GIC_SPI IRQ_USI0_USI_PERIC1 ITLH>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&hsi2c0_bus>;
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI0_USI>, <&clock GATE_PERIC1_TOP0_USI0_USI>;
+-		clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
+-		gpio_scl= <&gpp20 0 0x1>;
+-		gpio_sda= <&gpp20 1 0x1>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000000>;
+-		reg = <0x00000000 0x10d10000 0x00001000>;
+-		status = "disabled";
+-	};
+-	hsi2c_9: hsi2c@10D20000 {
+-		compatible = "samsung,exynos5-hsi2c";
+-		samsung,check-transdone-int;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		default-clk = <200000000>;
+-		samsung,scl-clk-stretching;
+-		samsung,usi-i2c-v2;
+-		interrupts = <GIC_SPI IRQ_USI9_USI_PERIC1 ITLH>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&hsi2c9_bus>;
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI9_USI>, <&clock GATE_PERIC1_TOP0_USI9_USI>;
+-		clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
+-		gpio_scl= <&gpp20 4 0x1>;
+-		gpio_sda= <&gpp20 5 0x1>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000004>;
+-		reg = <0x00000000 0x10d20000 0x00001000>;
+-		status = "disabled";
+-	};
+-	hsi2c_10: hsi2c@10D30000 {
+-		compatible = "samsung,exynos5-hsi2c";
+-		samsung,check-transdone-int;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		default-clk = <200000000>;
+-		samsung,scl-clk-stretching;
+-		samsung,usi-i2c-v2;
+-		interrupts = <GIC_SPI IRQ_USI10_USI_PERIC1 ITLH>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&hsi2c10_bus>;
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI10_USI>, <&clock GATE_PERIC1_TOP0_USI10_USI>;
+-		clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
+-		gpio_scl= <&gpp21 0 0x1>;
+-		gpio_sda= <&gpp21 1 0x1>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000008>;
+-		reg = <0x00000000 0x10d30000 0x00001000>;
+-		status = "disabled";
+-	};
+ 	hsi2c_11: hsi2c@10D40000 {
+ 		compatible = "samsung,exynos5-hsi2c";
+ 		samsung,check-transdone-int;
+@@ -406,102 +306,6 @@ hsi2c_15: hsi2c@10DA0000 {
+ 		reg = <0x00000000 0x10da0000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	hsi2c_16: hsi2c@10DB0000 {
+-		compatible = "samsung,exynos5-hsi2c";
+-		samsung,check-transdone-int;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		default-clk = <200000000>;
+-		samsung,scl-clk-stretching;
+-		samsung,usi-i2c-v2;
+-		interrupts = <GIC_SPI IRQ_USI16_USI_PERIC1 ITLH>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&hsi2c16_bus>;
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI16_USI>, <&clock GATE_PERIC1_TOP0_USI16_USI>;
+-		clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
+-		gpio_scl= <&gpp26 0 0x1>;
+-		gpio_sda= <&gpp26 1 0x1>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x0000001c>;
+-		reg = <0x00000000 0x10db0000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_1: spi@10900000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 2 &pdma0 3>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI1_USI>, <&clock GATE_PERIC0_TOP0_USI1_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi1_bus>;
+-		interrupts = <GIC_SPI IRQ_USI1_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000000>;
+-		reg = <0x00000000 0x10900000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_2: spi@10910000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 4 &pdma0 5>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI2_USI>, <&clock GATE_PERIC0_TOP0_USI2_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi2_bus>;
+-		interrupts = <GIC_SPI IRQ_USI2_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000004>;
+-		reg = <0x00000000 0x10910000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_3: spi@10920000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 6 &pdma0 7>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI3_USI>, <&clock GATE_PERIC0_TOP0_USI3_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi3_bus>;
+-		interrupts = <GIC_SPI IRQ_USI3_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000008>;
+-		reg = <0x00000000 0x10920000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_4: spi@10930000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 8 &pdma0 9>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI4_USI>, <&clock GATE_PERIC0_TOP0_USI4_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi4_bus>;
+-		interrupts = <GIC_SPI IRQ_USI4_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x0000000c>;
+-		reg = <0x00000000 0x10930000 0x00001000>;
+-		status = "disabled";
+-	};
+ 	spi_5: spi@10940000 {
+ 		compatible = "samsung,exynos-spi";
+ 		samsung,spi-fifosize = <64>;
+@@ -521,25 +325,6 @@ spi_5: spi@10940000 {
+ 		reg = <0x00000000 0x10940000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	spi_6: spi@10950000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 12 &pdma0 13>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI6_USI>, <&clock GATE_PERIC0_TOP0_USI6_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi6_bus>;
+-		interrupts = <GIC_SPI IRQ_USI6_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000014>;
+-		reg = <0x00000000 0x10950000 0x00001000>;
+-		status = "disabled";
+-	};
+ 	spi_7: spi@10960000 {
+ 		compatible = "samsung,exynos-spi";
+ 		samsung,spi-fifosize = <64>;
+@@ -559,44 +344,6 @@ spi_7: spi@10960000 {
+ 		reg = <0x00000000 0x10960000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	spi_8: spi@10970000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 16 &pdma0 17>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI8_USI>, <&clock GATE_PERIC0_TOP0_USI8_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi8_bus>;
+-		interrupts = <GIC_SPI IRQ_USI8_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x0000001c>;
+-		reg = <0x00000000 0x10970000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_14: spi@10A20000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 28 &pdma0 29>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC0_USI14_USI>, <&clock GATE_PERIC0_TOP1_USI14_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi14_bus>;
+-		interrupts = <GIC_SPI IRQ_USI14_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000028>;
+-		reg = <0x00000000 0x10a20000 0x00001000>;
+-		status = "disabled";
+-	};
+ 	spi_0: spi@10D10000 {
+ 		compatible = "samsung,exynos-spi";
+ 		samsung,spi-fifosize = <64>;
+@@ -654,426 +401,44 @@ spi_10: spi@10D30000 {
+ 		reg = <0x00000000 0x10d30000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	spi_11: spi@10D40000 {
++	spi_16: spi@10DB0000 {
+ 		compatible = "samsung,exynos-spi";
+ 		samsung,spi-fifosize = <64>;
+ 		swap-mode;
+ 		#address-cells = <0x00000001>;
+ 		#size-cells = <0x00000000>;
+ //		dma-mode;
+-//		dmas = <&pdma0 22 &pdma0 23>;
++//		dmas = <&pdma0 26 &pdma0 27>;
+ 		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI11_USI>, <&clock GATE_PERIC1_TOP0_USI11_USI>;
++		clocks = <&clock VDOUT_CLK_PERIC1_USI16_USI>, <&clock GATE_PERIC1_TOP0_USI16_USI>;
+ 		clock-names = "ipclk_spi", "gate_spi_clk";
+ 		pinctrl-names = "default";
+-		pinctrl-0 = <&spi11_bus>;
+-		interrupts = <GIC_SPI IRQ_USI11_USI_PERIC1 ITLH>;
++		pinctrl-0 = <&spi16_bus>;
++		interrupts = <GIC_SPI IRQ_USI16_USI_PERIC1 ITLH>;
+ 		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x0000000c>;
+-		reg = <0x00000000 0x10d40000 0x00001000>;
++		samsung,usi-offset = <0x0000001c>;
++		reg = <0x00000000 0x10db0000 0x00001000>;
+ 		status = "disabled";
+ 	};
+-	spi_12: spi@10D50000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
++	/* BLK_PERIC0 USI1_USI */
++	/* BLK_PERIC1 USI0_USI */
++	/* BLK_ALIVE APM_USI0_UART */
++	serial_17: serial@181A0000 {
++		compatible = "samsung,exynos-uart";
++		samsung,fifo-size = <256>;
++		reg-io-width = <4>;
++		samsung,separate-uart-clk;
++		samsung,usi-serial-v2;
+ 		#address-cells = <0x00000001>;
+ 		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 24 &pdma0 25>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI12_USI>, <&clock GATE_PERIC1_TOP0_USI12_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+ 		pinctrl-names = "default";
+-		pinctrl-0 = <&spi12_bus>;
+-		interrupts = <GIC_SPI IRQ_USI12_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000010>;
+-		reg = <0x00000000 0x10d50000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_13: spi@10D60000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma1 0 &pdma1 1>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI13_USI>, <&clock GATE_PERIC1_TOP0_USI13_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi13_bus>;
+-		interrupts = <GIC_SPI IRQ_USI13_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000014>;
+-		reg = <0x00000000 0x10d60000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_15: spi@10DA0000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma1 2 &pdma1 3>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI15_USI>, <&clock GATE_PERIC1_TOP0_USI15_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi15_bus>;
+-		interrupts = <GIC_SPI IRQ_USI15_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000018>;
+-		reg = <0x00000000 0x10da0000 0x00001000>;
+-		status = "disabled";
+-	};
+-	spi_16: spi@10DB0000 {
+-		compatible = "samsung,exynos-spi";
+-		samsung,spi-fifosize = <64>;
+-		swap-mode;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-//		dma-mode;
+-//		dmas = <&pdma0 26 &pdma0 27>;
+-		dma-names = "tx", "rx";
+-		clocks = <&clock VDOUT_CLK_PERIC1_USI16_USI>, <&clock GATE_PERIC1_TOP0_USI16_USI>;
+-		clock-names = "ipclk_spi", "gate_spi_clk";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&spi16_bus>;
+-		interrupts = <GIC_SPI IRQ_USI16_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x0000001c>;
+-		reg = <0x00000000 0x10db0000 0x00001000>;
+-		status = "disabled";
+-	};
+-	/* BLK_PERIC0 USI1_USI */
+-	serial_1: serial@10900000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart1_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI1_USI>, <&clock VDOUT_CLK_PERIC0_USI1_USI>;
+-		clock-names = "gate_uart_clk1", "ipclk_uart1";
+-		interrupts = <GIC_SPI IRQ_USI1_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000000>;
+-		reg = <0x00000000 0x10900000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_2: serial@10910000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart2_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI2_USI>, <&clock VDOUT_CLK_PERIC0_USI2_USI>;
+-		clock-names = "gate_uart_clk2", "ipclk_uart2";
+-		interrupts = <GIC_SPI IRQ_USI2_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000004>;
+-		reg = <0x00000000 0x10910000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_3: serial@10920000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart3_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI3_USI>, <&clock VDOUT_CLK_PERIC0_USI3_USI>;
+-		clock-names = "gate_uart_clk3", "ipclk_uart3";
+-		interrupts = <GIC_SPI IRQ_USI3_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000008>;
+-		reg = <0x00000000 0x10920000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_4: serial@10930000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart4_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI4_USI>, <&clock VDOUT_CLK_PERIC0_USI4_USI>;
+-		clock-names = "gate_uart_clk4", "ipclk_uart4";
+-		interrupts = <GIC_SPI IRQ_USI4_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x0000000c>;
+-		reg = <0x00000000 0x10930000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_5: serial@10940000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart5_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI5_USI>, <&clock VDOUT_CLK_PERIC0_USI5_USI>;
+-		clock-names = "gate_uart_clk5", "ipclk_uart5";
+-		interrupts = <GIC_SPI IRQ_USI5_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000010>;
+-		reg = <0x00000000 0x10940000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_6: serial@10950000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart6_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI6_USI>, <&clock VDOUT_CLK_PERIC0_USI6_USI>;
+-		clock-names = "gate_uart_clk6", "ipclk_uart6";
+-		interrupts = <GIC_SPI IRQ_USI6_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000014>;
+-		reg = <0x00000000 0x10950000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_7: serial@10960000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart7_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI7_USI>, <&clock VDOUT_CLK_PERIC0_USI7_USI>;
+-		clock-names = "gate_uart_clk7", "ipclk_uart7";
+-		interrupts = <GIC_SPI IRQ_USI7_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000018>;
+-		reg = <0x00000000 0x10960000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_8: serial@10970000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart8_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP0_USI8_USI>, <&clock VDOUT_CLK_PERIC0_USI8_USI>;
+-		clock-names = "gate_uart_clk8", "ipclk_uart8";
+-		interrupts = <GIC_SPI IRQ_USI8_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x0000001c>;
+-		reg = <0x00000000 0x10970000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_14: serial@10A20000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart14_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP1_USI14_USI>, <&clock VDOUT_CLK_PERIC0_USI14_USI>;
+-		clock-names = "gate_uart_clk14", "ipclk_uart14";
+-		interrupts = <GIC_SPI IRQ_USI14_USI_PERIC0 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric0>;
+-		samsung,usi-offset = <0x00000028>;
+-		reg = <0x00000000 0x10a20000 0x00001000>;
+-		status = "disabled";
+-	};
+-	/* BLK_PERIC1 USI0_USI */
+-	serial_usi0: serial@10D10000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart0_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC0_TOP1_USI0_UART>, <&clock VDOUT_CLK_PERIC0_USI0_UART>;
+-		clock-names = "gate_uart_clk15", "ipclk_uart15";
+-		interrupts = <GIC_SPI IRQ_USI0_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000000>;
+-		reg = <0x00000000 0x10d10000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_9: serial@10D20000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart9_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC1_TOP0_USI9_USI>, <&clock VDOUT_CLK_PERIC1_USI9_USI>;
+-		clock-names = "gate_uart_clk9", "ipclk_uart9";
+-		interrupts = <GIC_SPI IRQ_USI9_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000004>;
+-		reg = <0x00000000 0x10d20000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_10: serial@10D30000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart10_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC1_TOP0_USI10_USI>, <&clock VDOUT_CLK_PERIC1_USI10_USI>;
+-		clock-names = "gate_uart_clk10", "ipclk_uart10";
+-		interrupts = <GIC_SPI IRQ_USI10_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000008>;
+-		reg = <0x00000000 0x10d30000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_11: serial@10D40000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart11_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC1_TOP0_USI11_USI>, <&clock VDOUT_CLK_PERIC1_USI11_USI>;
+-		clock-names = "gate_uart_clk11", "ipclk_uart11";
+-		interrupts = <GIC_SPI IRQ_USI11_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x0000000c>;
+-		reg = <0x00000000 0x10d40000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_12: serial@10D50000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart12_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC1_TOP0_USI12_USI>, <&clock VDOUT_CLK_PERIC1_USI12_USI>;
+-		clock-names = "gate_uart_clk12", "ipclk_uart12";
+-		interrupts = <GIC_SPI IRQ_USI12_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000010>;
+-		reg = <0x00000000 0x10d50000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_13: serial@10D60000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart13_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC1_TOP0_USI13_USI>, <&clock VDOUT_CLK_PERIC1_USI13_USI>;
+-		clock-names = "gate_uart_clk13", "ipclk_uart13";
+-		interrupts = <GIC_SPI IRQ_USI13_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000014>;
+-		reg = <0x00000000 0x10d60000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_15: serial@10DA0000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart15_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC1_TOP0_USI15_USI>, <&clock VDOUT_CLK_PERIC1_USI15_USI>;
+-		clock-names = "gate_uart_clk15", "ipclk_uart15";
+-		interrupts = <GIC_SPI IRQ_USI15_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x00000018>;
+-		reg = <0x00000000 0x10da0000 0x00001000>;
+-		status = "disabled";
+-	};
+-	serial_16: serial@10DB0000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart16_bus_single>; /* or _bus_dual */
+-		clocks = <&clock GATE_PERIC1_TOP0_USI16_USI>, <&clock VDOUT_CLK_PERIC1_USI16_USI>;
+-		clock-names = "gate_uart_clk16", "ipclk_uart16";
+-		interrupts = <GIC_SPI IRQ_USI16_USI_PERIC1 ITLH>;
+-		samsung,usi-phandle = <&sysreg_peric1>;
+-		samsung,usi-offset = <0x0000001c>;
+-		reg = <0x00000000 0x10db0000 0x00001000>;
+-		status = "disabled";
+-	};
+-	/* BLK_ALIVE APM_USI0_UART */
+-	serial_17: serial@181A0000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <256>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart17_bus>; /* or _bus_dual */
+-		clocks = <&clock MUX_APM_FUNC>, <&clock DOUT_CLK_APM_USI0_UART>;
+-		clock-names = "gate_uart_clk17", "ipclk_uart17";
+-		interrupts = <GIC_SPI IRQ_APM_USI0_UART_ALIVE ITLH>;
+-		samsung,usi-phandle = <&sysreg_apm>;
+-		samsung,usi-offset = <0x00000000>;
+-		reg = <0x00000000 0x181a0000 0x00001000>;
++		pinctrl-0 = <&uart17_bus>; /* or _bus_dual */
++		clocks = <&clock MUX_APM_FUNC>, <&clock DOUT_CLK_APM_USI0_UART>;
++		clock-names = "gate_uart_clk17", "ipclk_uart17";
++		interrupts = <GIC_SPI IRQ_APM_USI0_UART_ALIVE ITLH>;
++		samsung,usi-phandle = <&sysreg_apm>;
++		samsung,usi-offset = <0x00000000>;
++		reg = <0x00000000 0x181a0000 0x00001000>;
+ 		status = "disabled";
+ 	};
+ 	/* BLK_ALIVE APM_USI1_UART */
+@@ -1101,24 +466,6 @@ serial_18: serial@181B0000 {
+ 		status = "disabled";
+ 	};
+ 	/* BLK_ALIVE APM_USI0_USI */
+-	serial_19: serial@181C0000 {
+-		compatible = "samsung,exynos-uart";
+-		samsung,fifo-size = <64>;
+-		reg-io-width = <4>;
+-		samsung,separate-uart-clk;
+-		samsung,usi-serial-v2;
+-		#address-cells = <0x00000001>;
+-		#size-cells = <0x00000000>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&uart19_bus>; /* or _bus_dual */
+-		clocks = <&clock MUX_APM_FUNC>, <&clock DOUT_CLK_APM_USI0_USI>;
+-		clock-names = "gate_uart_clk19", "ipclk_uart19";
+-		interrupts = <GIC_SPI IRQ_APM_USI0_USI_ALIVE ITLH>;
+-		samsung,usi-phandle = <&sysreg_apm>;
+-		samsung,usi-offset = <0x00000008>;
+-		reg = <0x00000000 0x181c0000 0x00001000>;
+-		status = "disabled";
+-	};
+ 	/* BLK_ALIVE APM_USI0_USI */
+ 	spi_17: spi@181C0000 {
+ 		compatible = "samsung,exynos-spi";
+@@ -1135,4 +482,713 @@ spi_17: spi@181C0000 {
+ 		reg = <0x00000000 0x181c0000 0x00001000>;
+ 		status = "disabled";
+ 	};
++
++	usi-i2c {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		hsi2c_5: hsi2c@10940000 {
++			compatible = "samsung,exynos5-hsi2c";
++			samsung,check-transdone-int;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			default-clk = <200000000>;
++			samsung,scl-clk-stretching;
++			samsung,usi-i2c-v2;
++			interrupts = <GIC_SPI IRQ_USI5_USI_PERIC0 ITLH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&hsi2c5_bus>;
++			clocks = <&clock VDOUT_CLK_PERIC0_USI5_USI>, <&clock GATE_PERIC0_TOP0_USI5_USI>;
++			clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
++			gpio_scl= <&gpp10 0 0x1>;
++			gpio_sda= <&gpp10 1 0x1>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000010>;
++			reg = <0x00000000 0x10940000 0x00001000>;
++			status = "disabled";
++		};
++
++		hsi2c_7: hsi2c@10960000 {
++			compatible = "samsung,exynos5-hsi2c";
++			samsung,check-transdone-int;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			default-clk = <200000000>;
++			samsung,scl-clk-stretching;
++			samsung,usi-i2c-v2;
++			interrupts = <GIC_SPI IRQ_USI7_USI_PERIC0 ITLH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&hsi2c7_bus>;
++			clocks = <&clock VDOUT_CLK_PERIC0_USI7_USI>, <&clock GATE_PERIC0_TOP0_USI7_USI>;
++			clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
++			gpio_scl= <&gpp14 0 0x1>;
++			gpio_sda= <&gpp14 1 0x1>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000018>;
++			reg = <0x00000000 0x10960000 0x00001000>;
++			status = "disabled";
++		};
++
++		hsi2c_0: hsi2c@10d10000 {
++			compatible = "samsung,exynos5-hsi2c";
++			samsung,check-transdone-int;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			default-clk = <200000000>;
++			samsung,scl-clk-stretching;
++			samsung,usi-i2c-v2;
++			interrupts = <GIC_SPI IRQ_USI0_USI_PERIC1 ITLH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&hsi2c0_bus>;
++			clocks = <&clock VDOUT_CLK_PERIC1_USI0_USI>, <&clock GATE_PERIC1_TOP0_USI0_USI>;
++			clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
++			gpio_scl= <&gpp20 0 0x1>;
++			gpio_sda= <&gpp20 1 0x1>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000000>;
++			reg = <0x00000000 0x10d10000 0x00001000>;
++			status = "disabled";
++		};
++
++		hsi2c_9: hsi2c@10d20000 {
++			compatible = "samsung,exynos5-hsi2c";
++			samsung,check-transdone-int;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			default-clk = <200000000>;
++			samsung,scl-clk-stretching;
++			samsung,usi-i2c-v2;
++			interrupts = <GIC_SPI IRQ_USI9_USI_PERIC1 ITLH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&hsi2c9_bus>;
++			clocks = <&clock VDOUT_CLK_PERIC1_USI9_USI>, <&clock GATE_PERIC1_TOP0_USI9_USI>;
++			clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
++			gpio_scl= <&gpp20 4 0x1>;
++			gpio_sda= <&gpp20 5 0x1>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000004>;
++			reg = <0x00000000 0x10d20000 0x00001000>;
++			status = "disabled";
++		};
++
++		hsi2c_10: hsi2c@10d30000 {
++			compatible = "samsung,exynos5-hsi2c";
++			samsung,check-transdone-int;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			default-clk = <200000000>;
++			samsung,scl-clk-stretching;
++			samsung,usi-i2c-v2;
++			interrupts = <GIC_SPI IRQ_USI10_USI_PERIC1 ITLH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&hsi2c10_bus>;
++			clocks = <&clock VDOUT_CLK_PERIC1_USI10_USI>, <&clock GATE_PERIC1_TOP0_USI10_USI>;
++			clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
++			gpio_scl= <&gpp21 0 0x1>;
++			gpio_sda= <&gpp21 1 0x1>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000008>;
++			reg = <0x00000000 0x10d30000 0x00001000>;
++			status = "disabled";
++		};
++
++		hsi2c_16: hsi2c@10db0000 {
++			compatible = "samsung,exynos5-hsi2c";
++			samsung,check-transdone-int;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			default-clk = <200000000>;
++			samsung,scl-clk-stretching;
++			samsung,usi-i2c-v2;
++			interrupts = <GIC_SPI IRQ_USI16_USI_PERIC1 ITLH>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&hsi2c16_bus>;
++			clocks = <&clock VDOUT_CLK_PERIC1_USI16_USI>, <&clock GATE_PERIC1_TOP0_USI16_USI>;
++			clock-names = "ipclk_hsi2c", "gate_hsi2c_clk";
++			gpio_scl= <&gpp26 0 0x1>;
++			gpio_sda= <&gpp26 1 0x1>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x0000001c>;
++			reg = <0x00000000 0x10db0000 0x00001000>;
++			status = "disabled";
++		};
++	};
++
++	usi-spi {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		spi_1: spi@10900000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 2 &pdma0 3>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC0_USI1_USI>, <&clock GATE_PERIC0_TOP0_USI1_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi1_bus>;
++			interrupts = <GIC_SPI IRQ_USI1_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000000>;
++			reg = <0x00000000 0x10900000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_2: spi@10910000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 4 &pdma0 5>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC0_USI2_USI>, <&clock GATE_PERIC0_TOP0_USI2_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi2_bus>;
++			interrupts = <GIC_SPI IRQ_USI2_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000004>;
++			reg = <0x00000000 0x10910000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_3: spi@10920000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 6 &pdma0 7>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC0_USI3_USI>, <&clock GATE_PERIC0_TOP0_USI3_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi3_bus>;
++			interrupts = <GIC_SPI IRQ_USI3_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000008>;
++			reg = <0x00000000 0x10920000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_4: spi@10930000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 8 &pdma0 9>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC0_USI4_USI>, <&clock GATE_PERIC0_TOP0_USI4_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi4_bus>;
++			interrupts = <GIC_SPI IRQ_USI4_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x0000000c>;
++			reg = <0x00000000 0x10930000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_6: spi@10950000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 12 &pdma0 13>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC0_USI6_USI>, <&clock GATE_PERIC0_TOP0_USI6_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi6_bus>;
++			interrupts = <GIC_SPI IRQ_USI6_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000014>;
++			reg = <0x00000000 0x10950000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_8: spi@10970000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 16 &pdma0 17>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC0_USI8_USI>, <&clock GATE_PERIC0_TOP0_USI8_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi8_bus>;
++			interrupts = <GIC_SPI IRQ_USI8_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x0000001c>;
++			reg = <0x00000000 0x10970000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_14: spi@10a20000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 28 &pdma0 29>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC0_USI14_USI>, <&clock GATE_PERIC0_TOP1_USI14_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi14_bus>;
++			interrupts = <GIC_SPI IRQ_USI14_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000028>;
++			reg = <0x00000000 0x10a20000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_11: spi@10d40000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 22 &pdma0 23>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC1_USI11_USI>, <&clock GATE_PERIC1_TOP0_USI11_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi11_bus>;
++			interrupts = <GIC_SPI IRQ_USI11_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x0000000c>;
++			reg = <0x00000000 0x10d40000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_12: spi@10d50000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma0 24 &pdma0 25>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC1_USI12_USI>, <&clock GATE_PERIC1_TOP0_USI12_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi12_bus>;
++			interrupts = <GIC_SPI IRQ_USI12_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000010>;
++			reg = <0x00000000 0x10d50000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_13: spi@10d60000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma1 0 &pdma1 1>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC1_USI13_USI>, <&clock GATE_PERIC1_TOP0_USI13_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi13_bus>;
++			interrupts = <GIC_SPI IRQ_USI13_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000014>;
++			reg = <0x00000000 0x10d60000 0x00001000>;
++			status = "disabled";
++		};
++
++		spi_15: spi@10da0000 {
++			compatible = "samsung,exynos-spi";
++			samsung,spi-fifosize = <64>;
++			swap-mode;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++	//		dma-mode;
++	//		dmas = <&pdma1 2 &pdma1 3>;
++			dma-names = "tx", "rx";
++			clocks = <&clock VDOUT_CLK_PERIC1_USI15_USI>, <&clock GATE_PERIC1_TOP0_USI15_USI>;
++			clock-names = "ipclk_spi", "gate_spi_clk";
++			pinctrl-names = "default";
++			pinctrl-0 = <&spi15_bus>;
++			interrupts = <GIC_SPI IRQ_USI15_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000018>;
++			reg = <0x00000000 0x10da0000 0x00001000>;
++			status = "disabled";
++		};
++	};
++
++	usi-uart {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		serial_1: serial@10900000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart1_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI1_USI>, <&clock VDOUT_CLK_PERIC0_USI1_USI>;
++			clock-names = "gate_uart_clk1", "ipclk_uart1";
++			interrupts = <GIC_SPI IRQ_USI1_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000000>;
++			reg = <0x00000000 0x10900000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_2: serial@10910000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart2_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI2_USI>, <&clock VDOUT_CLK_PERIC0_USI2_USI>;
++			clock-names = "gate_uart_clk2", "ipclk_uart2";
++			interrupts = <GIC_SPI IRQ_USI2_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000004>;
++			reg = <0x00000000 0x10910000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_3: serial@10920000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart3_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI3_USI>, <&clock VDOUT_CLK_PERIC0_USI3_USI>;
++			clock-names = "gate_uart_clk3", "ipclk_uart3";
++			interrupts = <GIC_SPI IRQ_USI3_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000008>;
++			reg = <0x00000000 0x10920000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_4: serial@10930000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart4_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI4_USI>, <&clock VDOUT_CLK_PERIC0_USI4_USI>;
++			clock-names = "gate_uart_clk4", "ipclk_uart4";
++			interrupts = <GIC_SPI IRQ_USI4_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x0000000c>;
++			reg = <0x00000000 0x10930000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_5: serial@10940000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart5_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI5_USI>, <&clock VDOUT_CLK_PERIC0_USI5_USI>;
++			clock-names = "gate_uart_clk5", "ipclk_uart5";
++			interrupts = <GIC_SPI IRQ_USI5_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000010>;
++			reg = <0x00000000 0x10940000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_6: serial@10950000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart6_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI6_USI>, <&clock VDOUT_CLK_PERIC0_USI6_USI>;
++			clock-names = "gate_uart_clk6", "ipclk_uart6";
++			interrupts = <GIC_SPI IRQ_USI6_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000014>;
++			reg = <0x00000000 0x10950000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_7: serial@10960000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart7_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI7_USI>, <&clock VDOUT_CLK_PERIC0_USI7_USI>;
++			clock-names = "gate_uart_clk7", "ipclk_uart7";
++			interrupts = <GIC_SPI IRQ_USI7_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000018>;
++			reg = <0x00000000 0x10960000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_8: serial@10970000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart8_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP0_USI8_USI>, <&clock VDOUT_CLK_PERIC0_USI8_USI>;
++			clock-names = "gate_uart_clk8", "ipclk_uart8";
++			interrupts = <GIC_SPI IRQ_USI8_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x0000001c>;
++			reg = <0x00000000 0x10970000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_14: serial@10a20000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart14_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP1_USI14_USI>, <&clock VDOUT_CLK_PERIC0_USI14_USI>;
++			clock-names = "gate_uart_clk14", "ipclk_uart14";
++			interrupts = <GIC_SPI IRQ_USI14_USI_PERIC0 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric0>;
++			samsung,usi-offset = <0x00000028>;
++			reg = <0x00000000 0x10a20000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_usi0: serial@10d10000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart0_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC0_TOP1_USI0_UART>, <&clock VDOUT_CLK_PERIC0_USI0_UART>;
++			clock-names = "gate_uart_clk15", "ipclk_uart15";
++			interrupts = <GIC_SPI IRQ_USI0_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000000>;
++			reg = <0x00000000 0x10d10000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_9: serial@10d20000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart9_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC1_TOP0_USI9_USI>, <&clock VDOUT_CLK_PERIC1_USI9_USI>;
++			clock-names = "gate_uart_clk9", "ipclk_uart9";
++			interrupts = <GIC_SPI IRQ_USI9_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000004>;
++			reg = <0x00000000 0x10d20000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_10: serial@10d30000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart10_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC1_TOP0_USI10_USI>, <&clock VDOUT_CLK_PERIC1_USI10_USI>;
++			clock-names = "gate_uart_clk10", "ipclk_uart10";
++			interrupts = <GIC_SPI IRQ_USI10_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000008>;
++			reg = <0x00000000 0x10d30000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_11: serial@10d40000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart11_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC1_TOP0_USI11_USI>, <&clock VDOUT_CLK_PERIC1_USI11_USI>;
++			clock-names = "gate_uart_clk11", "ipclk_uart11";
++			interrupts = <GIC_SPI IRQ_USI11_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x0000000c>;
++			reg = <0x00000000 0x10d40000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_12: serial@10d50000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart12_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC1_TOP0_USI12_USI>, <&clock VDOUT_CLK_PERIC1_USI12_USI>;
++			clock-names = "gate_uart_clk12", "ipclk_uart12";
++			interrupts = <GIC_SPI IRQ_USI12_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000010>;
++			reg = <0x00000000 0x10d50000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_13: serial@10d60000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart13_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC1_TOP0_USI13_USI>, <&clock VDOUT_CLK_PERIC1_USI13_USI>;
++			clock-names = "gate_uart_clk13", "ipclk_uart13";
++			interrupts = <GIC_SPI IRQ_USI13_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000014>;
++			reg = <0x00000000 0x10d60000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_15: serial@10da0000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart15_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC1_TOP0_USI15_USI>, <&clock VDOUT_CLK_PERIC1_USI15_USI>;
++			clock-names = "gate_uart_clk15", "ipclk_uart15";
++			interrupts = <GIC_SPI IRQ_USI15_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x00000018>;
++			reg = <0x00000000 0x10da0000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_16: serial@10db0000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart16_bus_single>; /* or _bus_dual */
++			clocks = <&clock GATE_PERIC1_TOP0_USI16_USI>, <&clock VDOUT_CLK_PERIC1_USI16_USI>;
++			clock-names = "gate_uart_clk16", "ipclk_uart16";
++			interrupts = <GIC_SPI IRQ_USI16_USI_PERIC1 ITLH>;
++			samsung,usi-phandle = <&sysreg_peric1>;
++			samsung,usi-offset = <0x0000001c>;
++			reg = <0x00000000 0x10db0000 0x00001000>;
++			status = "disabled";
++		};
++
++		serial_19: serial@181c0000 {
++			compatible = "samsung,exynos-uart";
++			samsung,fifo-size = <64>;
++			reg-io-width = <4>;
++			samsung,separate-uart-clk;
++			samsung,usi-serial-v2;
++			#address-cells = <0x00000001>;
++			#size-cells = <0x00000000>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&uart19_bus>; /* or _bus_dual */
++			clocks = <&clock MUX_APM_FUNC>, <&clock DOUT_CLK_APM_USI0_USI>;
++			clock-names = "gate_uart_clk19", "ipclk_uart19";
++			interrupts = <GIC_SPI IRQ_APM_USI0_USI_ALIVE ITLH>;
++			samsung,usi-phandle = <&sysreg_apm>;
++			samsung,usi-offset = <0x00000008>;
++			reg = <0x00000000 0x181c0000 0x00001000>;
++			status = "disabled";
++		};
++	};
+ };
+diff --git a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201.dtsi b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201.dtsi
+index d4bb91985df1..398fcf317dab 100644
+--- a/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201.dtsi
++++ b/google-modules/soc/gs/arch/arm64/boot/dts/google/gs201.dtsi
+@@ -379,7 +379,7 @@ arm-pmu {
+ 		interrupts = <GIC_PPI 7 (GIC_CPU_MASK_SIMPLE(8) | IRQ_TYPE_LEVEL_HIGH)>;
+ 	};
+ 
+-	exynos-pm {
++	exynos-pm@180d0000 {
+ 		compatible = "samsung,exynos-pm";
+ 		reg = <0x0 0x180D0000 0x1000>,
+ 			<0x0 0x180E0000 0x1000>,
+@@ -486,11 +486,18 @@ wakeup_stat2 {
+ 		};
+ 	};
+ 
+-	exynos-pmu {
+-		compatible = "samsung,exynos-pmu";
+-		samsung,syscon-phandle = <&pmu_system_controller>;
+-		reg = <0x0 0x18060000 0x10000>;
+-		reg-names = "pmu_alive";
++	pmu-if {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		exynos-pmu@18060000 {
++			compatible = "samsung,exynos-pmu";
++			samsung,syscon-phandle = <&pmu_system_controller>;
++			reg = <0x0 0x18060000 0x10000>;
++			reg-names = "pmu_alive";
++		};
+ 	};
+ 
+ 	pmu_system_controller: system-controller@18060000 {
+@@ -515,10 +522,17 @@ gpio_keys: gpio_keys {
+ 		compatible = "gpio-keys";
+ 	};
+ 
+-	cal_if {
+-		compatible = "samsung,exynos_cal_if";
+-		reg = <0x0 0x1e080000 0x8000>;
+-		acpm-ipc-channel = <0>;
++	cal-if-bus {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <1>;
++		ranges;
++
++		cal_if@1e080000 {
++			compatible = "samsung,exynos_cal_if";
++			reg = <0x0 0x1e080000 0x8000>;
++			acpm-ipc-channel = <0>;
++		};
+ 	};
+ 
+ 	clock: clock-controller@1e080000 {
+@@ -543,7 +557,7 @@ acpm_mbox_test: mbox {
+ 			0x11E 0x120 0x12C>;
+ 	};
+ 
+-	acpm {
++	acpm@18040000 {
+ 		compatible = "google,gs-acpm";
+ 		#address-cells = <2>;
+ 		#size-cells = <1>;
+@@ -553,7 +567,7 @@ acpm {
+ 		peritimer-cnt = <0xFFFF>;
+ 	};
+ 
+-	acpm_ipc {
++	acpm_ipc@18210000 {
+ 		compatible = "google,gs-acpm-ipc";
+ 		#address-cells = <2>;
+ 		#size-cells = <1>;
+@@ -696,12 +710,12 @@ MFC {
+ 		};
+ 	};
+ 
+-	acpm_mfd_bus0: acpm_mfd_bus@18100000 {
++	acpm_mfd_bus0: acpm_mfd_bus-0 {
+ 		compatible = "google,i2c-acpm";
+ 		status = "okay";
+ 	};
+ 
+-	acpm_mfd_bus1: acpm_mfd_bus@18110000 {
++	acpm_mfd_bus1: acpm_mfd_bus-1 {
+ 		compatible = "google,i2c-acpm";
+ 		status = "okay";
+ 	};
+@@ -746,7 +760,7 @@ udc: usb@11210000 {
+ 		usb-pm-qos-int = <200000>;
+ 		usb_host_device_timeout = <0x7ff>; /* Max value */
+ 
+-		usbdrd_dwc3: dwc3 {
++		usbdrd_dwc3: dwc3@11210000 {
+ 			compatible = "synopsys,dwc3";
+ 			clocks = <&clock GATE_USB31DRD_SLV_LINK>,
+ 				<&clock MUX_HSI0_USB20_REF>;
+@@ -1165,7 +1179,7 @@ gs_memlat_devfreq {
+ 		#size-cells = <1>;
+ 		ranges;
+ 
+-		mif_cpu0_mem_lat: devfreq_mif_cpu0_memlat@17000010 {
++		mif_cpu0_mem_lat: devfreq_mif_cpu0_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <0>;
+ 			devfreq_type = <DEVFREQ_MIF>;
+@@ -1182,7 +1196,7 @@ mif_cpu0_mem_lat: devfreq_mif_cpu0_memlat@17000010 {
+ 
+ 		 };
+ 
+-		mif_cpu1_mem_lat: devfreq_mif_cpu1_memlat@17000010 {
++		mif_cpu1_mem_lat: devfreq_mif_cpu1_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <1>;
+ 			devfreq_type = <DEVFREQ_MIF>;
+@@ -1199,7 +1213,7 @@ mif_cpu1_mem_lat: devfreq_mif_cpu1_memlat@17000010 {
+ 
+ 		 };
+ 
+-		mif_cpu2_mem_lat: devfreq_mif_cpu2_memlat@17000010 {
++		mif_cpu2_mem_lat: devfreq_mif_cpu2_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <2>;
+ 			devfreq_type = <DEVFREQ_MIF>;
+@@ -1216,7 +1230,7 @@ mif_cpu2_mem_lat: devfreq_mif_cpu2_memlat@17000010 {
+ 
+ 		 };
+ 
+-		mif_cpu3_mem_lat: devfreq_mif_cpu3_memlat@17000010 {
++		mif_cpu3_mem_lat: devfreq_mif_cpu3_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <3>;
+ 			devfreq_type = <DEVFREQ_MIF>;
+@@ -1234,7 +1248,7 @@ mif_cpu3_mem_lat: devfreq_mif_cpu3_memlat@17000010 {
+ 		 };
+ 
+ 
+-		mif_cpu4_mem_lat: devfreq_mif_cpu4_memlat@17000010 {
++		mif_cpu4_mem_lat: devfreq_mif_cpu4_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <4>;
+ 			devfreq_type = <DEVFREQ_MIF>;
+@@ -1251,7 +1265,7 @@ mif_cpu4_mem_lat: devfreq_mif_cpu4_memlat@17000010 {
+ 
+ 		 };
+ 
+-		mif_cpu5_mem_lat: devfreq_mif_cpu5_memlat@17000010 {
++		mif_cpu5_mem_lat: devfreq_mif_cpu5_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <5>;
+ 			devfreq_type = <DEVFREQ_MIF>;
+@@ -1268,7 +1282,7 @@ mif_cpu5_mem_lat: devfreq_mif_cpu5_memlat@17000010 {
+ 
+ 		 };
+ 
+-		mif_cpu6_mem_lat: devfreq_mif_cpu6_memlat@17000010 {
++		mif_cpu6_mem_lat: devfreq_mif_cpu6_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <6>;
+ 			devfreq_type = <DEVFREQ_MIF>;
+@@ -1285,7 +1299,7 @@ mif_cpu6_mem_lat: devfreq_mif_cpu6_memlat@17000010 {
+ 
+ 		 };
+ 
+-		mif_cpu7_mem_lat: devfreq_mif_cpu7_memlat@17000010 {
++		mif_cpu7_mem_lat: devfreq_mif_cpu7_memlat {
+ 			compatible = "memlat-devfreq";
+ 			cpu = <7>;
+ 			devfreq_type = <DEVFREQ_MIF>;

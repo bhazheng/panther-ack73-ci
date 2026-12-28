@@ -1,0 +1,2170 @@
+From d2dc25dc7516073d99edae6583ef46eb67c04317 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:40 +0700
+Subject: [PATCH] soc: gs: port G2D, Exynos MFC, and SMFC media drivers to 7.4
+
+Adapt Exynos G2D (DMA fences, runtime PM, system_percpu_wq), MFC
+(V4L2 queues, IOMMU, workqueue teardown), and SMFC ioctl file context
+handling to Linux 7.4.
+---
+ .../soc/gs/drivers/gpu/exynos/g2d/g2d_debug.c |   9 +-
+ .../soc/gs/drivers/gpu/exynos/g2d/g2d_drv.c   |  41 +++++--
+ .../soc/gs/drivers/gpu/exynos/g2d/g2d_fence.c |  40 ++++---
+ .../soc/gs/drivers/gpu/exynos/g2d/g2d_perf.c  |   2 +-
+ .../soc/gs/drivers/gpu/exynos/g2d/g2d_task.c  |  45 +++++--
+ .../drivers/gpu/exynos/g2d/g2d_uapi_process.c |  38 ++++--
+ .../drivers/media/platform/exynos/mfc/mfc.c   |  68 +++++++----
+ .../media/platform/exynos/mfc/mfc_core.c      |  81 ++++++++-----
+ .../platform/exynos/mfc/mfc_core_hwlock.c     |  18 +--
+ .../media/platform/exynos/mfc/mfc_core_isr.c  |  84 ++++++-------
+ .../media/platform/exynos/mfc/mfc_core_ops.c  |  16 +--
+ .../media/platform/exynos/mfc/mfc_core_otf.c  |   2 +-
+ .../media/platform/exynos/mfc/mfc_core_pm.c   |   3 +-
+ .../platform/exynos/mfc/mfc_data_struct.h     |  14 +++
+ .../platform/exynos/mfc/mfc_dec_internal.h    |   2 +-
+ .../media/platform/exynos/mfc/mfc_dec_v4l2.c  | 106 ++++++++++------
+ .../media/platform/exynos/mfc/mfc_dec_vb2.c   |  18 ---
+ .../platform/exynos/mfc/mfc_enc_internal.h    |   2 +-
+ .../media/platform/exynos/mfc/mfc_enc_v4l2.c  |  78 +++++-------
+ .../media/platform/exynos/mfc/mfc_enc_vb2.c   |  18 ---
+ .../media/platform/exynos/mfc/mfc_mem.c       |  27 +++--
+ .../media/platform/exynos/mfc/mfc_rm.c        |   2 +-
+ .../media/platform/exynos/mfc/mfc_utils.c     |   8 +-
+ .../media/platform/exynos/smfc/smfc-dev.c     |  24 ++--
+ .../platform/exynos/smfc/smfc-v4l2-ioctls.c   | 113 +++++++++++-------
+ 25 files changed, 501 insertions(+), 358 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_debug.c b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_debug.c
+index 0e62e2f34736..29331c70d395 100644
+--- a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_debug.c
++++ b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_debug.c
+@@ -6,6 +6,8 @@
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/debugfs.h>
++#include <linux/dma-fence.h>
++#include <linux/rcupdate.h>
+ #include <linux/sched/task.h>
+ 
+ #if IS_ENABLED(CONFIG_VIDEO_EXYNOS_TSMUX)
+@@ -552,8 +554,13 @@ void g2d_stamp_task(struct g2d_task *task, u32 stampid, u64 val)
+ 	if (g2d_stamp_types[stampid].type == G2D_STAMPTYPE_FENCE) {
+ 		struct dma_fence *fence = (struct dma_fence *)val;
+ 
+-		strscpy(stamp->fence.name, fence->ops->get_driver_name(fence),
++		const char __rcu *drv;
++
++		rcu_read_lock();
++		drv = dma_fence_driver_name(fence);
++		strscpy(stamp->fence.name, rcu_dereference(drv),
+ 			sizeof(stamp->fence.name));
++		rcu_read_unlock();
+ 		stamp->fence.seqno = fence->seqno;
+ 	} else {
+ 		stamp->val[0] = (u32)val;
+diff --git a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_drv.c b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_drv.c
+index cb3558580e9f..49696aa8ef78 100644
+--- a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_drv.c
++++ b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_drv.c
+@@ -40,10 +40,6 @@ static int g2d_update_priority(struct g2d_context *ctx, enum g2d_priority priori
+ 	if (ctx->priority == priority)
+ 		return 0;
+ 
+-	atomic_dec(&g2d_dev->prior_stats[ctx->priority]);
+-	atomic_inc(&g2d_dev->prior_stats[priority]);
+-	ctx->priority = priority;
+-
+ 	/*
+ 	 * check lower priority task in use, and return EBUSY
+ 	 * for higher priority to avoid waiting lower task completion
+@@ -57,6 +53,10 @@ static int g2d_update_priority(struct g2d_context *ctx, enum g2d_priority priori
+ 		}
+ 	}
+ 
++	atomic_dec(&g2d_dev->prior_stats[ctx->priority]);
++	atomic_inc(&g2d_dev->prior_stats[priority]);
++	ctx->priority = priority;
++
+ 	spin_unlock_irqrestore(&g2d_dev->lock_task, flags);
+ 
+ 	return 0;
+@@ -64,7 +64,7 @@ static int g2d_update_priority(struct g2d_context *ctx, enum g2d_priority priori
+ 
+ void g2d_hw_timeout_handler(struct timer_list *arg)
+ {
+-	struct g2d_task *task = from_timer(task, arg, hw_timer);
++	struct g2d_task *task = timer_container_of(task, arg, hw_timer);
+ 	struct g2d_device *g2d_dev = task->g2d_dev;
+ 	unsigned long flags;
+ 	u32 state;
+@@ -200,6 +200,7 @@ static __u32 get_hw_version(struct g2d_device *g2d_dev, __u32 *version)
+ 
+ 	ret = pm_runtime_get_sync(g2d_dev->dev);
+ 	if (ret < 0) {
++		pm_runtime_put_noidle(g2d_dev->dev);
+ 		perrdev(g2d_dev, "Failed to enable power (%d)", ret);
+ 		return ret;
+ 	}
+@@ -599,6 +600,8 @@ static int g2d_parse_dt(struct g2d_device *g2d_dev)
+ 	len = of_property_count_u32_elems(dev->of_node, "g2d_dvfs_table");
+ 	if (len <= 0)
+ 		g2d_dev->dvfs_table_cnt = ARRAY_SIZE(g2d_default_dvfs_table);
++	else if (len < 2 || len % 2)
++		return -EINVAL;
+ 	else
+ 		g2d_dev->dvfs_table_cnt = len / 2;
+ 
+@@ -607,12 +610,12 @@ static int g2d_parse_dt(struct g2d_device *g2d_dev)
+ 	if (!g2d_dev->dvfs_table)
+ 		return -ENOMEM;
+ 
+-	if (len < 0)
++	if (len <= 0)
+ 		memcpy(g2d_dev->dvfs_table, g2d_default_dvfs_table,
+ 		       sizeof(struct g2d_dvfs_table) * g2d_dev->dvfs_table_cnt);
+-	else
+-		of_property_read_u32_array(dev->of_node, "g2d_dvfs_table",
+-					   (unsigned int *)g2d_dev->dvfs_table, len);
++	else if (of_property_read_u32_array(dev->of_node, "g2d_dvfs_table",
++					   (unsigned int *)g2d_dev->dvfs_table, len))
++		return -EINVAL;
+ 
+ 	if (of_property_read_u32(dev->of_node, "dvfs_int", &g2d_dev->dvfs_int))
+ 		g2d_dev->dvfs_int = 0;
+@@ -657,6 +660,9 @@ int g2d_itmon_notifier(struct notifier_block *nb, unsigned long action, void *nb
+ 	static int called_count;
+ 	bool is_power_on = false, is_g2d_itmon = true;
+ 
++	if (!itmon_info)
++		return NOTIFY_DONE;
++
+ 	if (g2d_itmon_check(g2d_dev, itmon_info->port, "itmon,port"))
+ 		is_power_on = true;
+ 	else if (g2d_itmon_check(g2d_dev, itmon_info->dest, "itmon,dest"))
+@@ -831,7 +837,7 @@ static int g2d_probe(struct platform_device *pdev)
+ 		goto err_dt;
+ 
+ 	of_id = of_match_node(of_g2d_match, pdev->dev.of_node);
+-	if (of_id->data) {
++	if (of_id && of_id->data) {
+ 		const struct g2d_device_data *devdata = of_id->data;
+ 
+ 		g2d_dev->caps = devdata->caps;
+@@ -948,13 +954,24 @@ static void g2d_shutdown(struct platform_device *pdev)
+ static void g2d_remove(struct platform_device *pdev)
+ {
+ 	struct g2d_device *g2d_dev = platform_get_drvdata(pdev);
++	struct iommu_domain *domain;
+ 
+ 	g2d_destroy_debug(g2d_dev);
+ 
++	cancel_delayed_work_sync(&g2d_dev->dwork);
++#if IS_ENABLED(CONFIG_EXYNOS_ITMON)
++	itmon_notifier_chain_unregister(&g2d_dev->itmon_nb);
++#endif
++	unregister_pm_notifier(&g2d_dev->pm_notifier);
++
+ 	g2d_shutdown(pdev);
+ 
+ 	g2d_destroy_tasks(g2d_dev);
+ 
++	domain = iommu_get_domain_for_dev(&pdev->dev);
++	if (domain)
++		iommu_set_fault_handler(domain, NULL, NULL);
++
+ 	misc_deregister(&g2d_dev->misc[0]);
+ 	misc_deregister(&g2d_dev->misc[1]);
+ 
+@@ -984,7 +1001,7 @@ static int g2d_runtime_suspend(struct device *dev)
+ #endif
+ 
+ static const struct dev_pm_ops g2d_pm_ops = {
+-	SET_RUNTIME_PM_OPS(NULL, g2d_runtime_resume, g2d_runtime_suspend)
++	SET_RUNTIME_PM_OPS(g2d_runtime_suspend, g2d_runtime_resume, NULL)
+ };
+ 
+ static struct platform_driver g2d_driver = {
+@@ -1005,4 +1022,4 @@ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Cho KyongHo <pullip.cho@samsung.com>");
+ MODULE_AUTHOR("Hyesoo Yu <hyesoo.yu@samsung.com>");
+ MODULE_DESCRIPTION("Exynos FIMG2D device driver");
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_fence.c b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_fence.c
+index ddbbaa005a7c..a91d97eb1ae9 100644
+--- a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_fence.c
++++ b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_fence.c
+@@ -7,6 +7,7 @@
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/dma-fence.h>
++#include <linux/rcupdate.h>
+ #include <linux/sync_file.h>
+ 
+ #include "g2d.h"
+@@ -17,7 +18,7 @@
+ 
+ void g2d_fence_timeout_handler(struct timer_list *arg)
+ {
+-	struct g2d_task *task = from_timer(task, arg, fence_timer);
++	struct g2d_task *task = timer_container_of(task, arg, fence_timer);
+ 	struct g2d_device *g2d_dev = task->g2d_dev;
+ 	struct dma_fence *fence;
+ 	unsigned long flags;
+@@ -28,7 +29,12 @@ void g2d_fence_timeout_handler(struct timer_list *arg)
+ 	for (i = 0; i < task->num_source; i++) {
+ 		fence = task->source[i].fence;
+ 		if (fence) {
+-			strscpy(name, fence->ops->get_driver_name(fence), sizeof(name));
++			const char __rcu *drv;
++
++			rcu_read_lock();
++			drv = dma_fence_driver_name(fence);
++			strscpy(name, rcu_dereference(drv), sizeof(name));
++			rcu_read_unlock();
+ 			perrfndev(g2d_dev, " SOURCE[%d]:  %s #%llu (%s)", i, name, fence->seqno,
+ 				  dma_fence_is_signaled(fence) ? "signaled" : "active");
+ 		}
+@@ -36,7 +42,12 @@ void g2d_fence_timeout_handler(struct timer_list *arg)
+ 
+ 	fence = task->target.fence;
+ 	if (fence) {
+-		strscpy(name, fence->ops->get_driver_name(fence), sizeof(name));
++		const char __rcu *drv;
++
++		rcu_read_lock();
++		drv = dma_fence_driver_name(fence);
++		strscpy(name, rcu_dereference(drv), sizeof(name));
++		rcu_read_unlock();
+ 		perrfn(" TARGET:     %s #%llu (%s)", name, fence->seqno,
+ 		       dma_fence_is_signaled(fence) ? "signaled" : "active");
+ 	}
+@@ -123,13 +134,9 @@ static bool g2d_fence_enable_signaling(struct dma_fence *fence)
+ 
+ static void g2d_fence_release(struct dma_fence *fence)
+ {
+-	kfree(fence);
++	dma_fence_free(fence);
+ }
+ 
+-static void g2d_fence_value_str(struct dma_fence *fence, char *str, int size)
+-{
+-	snprintf(str, size, "%llu", fence->seqno);
+-}
+ 
+ static struct dma_fence_ops g2d_fence_ops = {
+ 	.get_driver_name =	g2d_fence_get_driver_name,
+@@ -137,7 +144,6 @@ static struct dma_fence_ops g2d_fence_ops = {
+ 	.enable_signaling =	g2d_fence_enable_signaling,
+ 	.wait =			dma_fence_default_wait,
+ 	.release =		g2d_fence_release,
+-	.fence_value_str =	g2d_fence_value_str,
+ };
+ 
+ struct sync_file *g2d_create_release_fence(struct g2d_device *g2d_dev,
+@@ -228,19 +234,17 @@ struct dma_fence *g2d_get_acquire_fence(struct g2d_device *g2d_dev,
+ static bool g2d_fence_has_error(struct g2d_layer *layer, int layer_idx)
+ {
+ 	struct dma_fence *fence = layer->fence;
+-	unsigned long flags;
+-	bool err = false;
+-
+-	if (fence) {
+-		spin_lock_irqsave(fence->lock, flags);
+-		err = dma_fence_get_status_locked(fence) < 0;
+-		spin_unlock_irqrestore(fence->lock, flags);
+-	}
++	bool err = fence && dma_fence_get_status(fence) < 0;
+ 
+ 	if (err) {
+ 		char name[32];
+ 
+-		strscpy(name, fence->ops->get_driver_name(fence), sizeof(name));
++		const char __rcu *drv;
++
++		rcu_read_lock();
++		drv = dma_fence_driver_name(fence);
++		strscpy(name, rcu_dereference(drv), sizeof(name));
++		rcu_read_unlock();
+ 
+ 		dev_err(layer->task->g2d_dev->dev,
+ 			"%s: Error fence of %s%d found: %s#%llu\n", __func__,
+diff --git a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_perf.c b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_perf.c
+index 45a46254eab5..70e3fabb868a 100644
+--- a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_perf.c
++++ b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_perf.c
+@@ -210,7 +210,7 @@ void g2d_update_performance(struct g2d_device *g2d_dev)
+ 	if (!qos.rbw && !qos.wbw && !qos.devfreq) {
+ 		cancel_delayed_work(&g2d_dev->dwork);
+ 	} else {
+-		mod_delayed_work(system_wq,
++		mod_delayed_work(system_percpu_wq,
+ 				 &g2d_dev->dwork, msecs_to_jiffies(50));
+ 	}
+ }
+diff --git a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_task.c b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_task.c
+index fc02346db86e..fa651f30a36b 100644
+--- a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_task.c
++++ b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_task.c
+@@ -105,7 +105,7 @@ static void g2d_finish_task(struct g2d_device *g2d_dev,
+ 
+ 	task->ktime_end = ktime_get();
+ 
+-	del_timer(&task->hw_timer);
++	timer_delete(&task->hw_timer);
+ 
+ 	g2d_stamp_task(task, G2D_STAMP_STATE_DONE,
+ 		       (int)ktime_us_delta(task->ktime_end, task->ktime_begin));
+@@ -192,7 +192,7 @@ static void g2d_schedule_task(struct g2d_task *task)
+ 	unsigned long flags;
+ 	int ret;
+ 
+-	del_timer(&task->fence_timer);
++	timer_delete(&task->fence_timer);
+ 
+ 	if (g2d_task_has_error_fence(task))
+ 		goto err_fence;
+@@ -209,6 +209,7 @@ static void g2d_schedule_task(struct g2d_task *task)
+ 	 */
+ 	ret = pm_runtime_get_sync(g2d_dev->dev);
+ 	if (ret < 0) {
++		pm_runtime_put_noidle(g2d_dev->dev);
+ 		perrfndev(g2d_dev, "Failed to enable power (%d)", ret);
+ 		goto err_pm;
+ 	}
+@@ -322,6 +323,20 @@ void g2d_show_task_status(struct g2d_device *g2d_dev)
+ 	}
+ }
+ 
++static bool g2d_task_available(struct g2d_device *g2d_dev,
++			       struct list_head *taskfree)
++{
++	unsigned long flags;
++	bool avail;
++
++	spin_lock_irqsave(&g2d_dev->lock_task, flags);
++	avail = !list_empty(taskfree) &&
++		(g2d_queued_task_count(g2d_dev) < max_queued);
++	spin_unlock_irqrestore(&g2d_dev->lock_task, flags);
++
++	return avail;
++}
++
+ struct g2d_task *g2d_get_free_task(struct g2d_device *g2d_dev,
+ 				   struct g2d_context *g2d_ctx, bool hwfc)
+ {
+@@ -363,8 +378,7 @@ struct g2d_task *g2d_get_free_task(struct g2d_device *g2d_dev,
+ 
+ 		g2d_stamp_task(NULL, G2D_STAMP_STATE_PENDING, num_queued);
+ 		wait_event(g2d_dev->queued_wait,
+-			   !list_empty(taskfree) &&
+-			   (g2d_queued_task_count(g2d_dev) < max_queued));
++			   g2d_task_available(g2d_dev, taskfree));
+ 
+ 		perrfndev(g2d_dev,
+ 			  "wait to resolve contension for %d us",
+@@ -433,15 +447,24 @@ void g2d_destroy_tasks(struct g2d_device *g2d_dev)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&g2d_dev->lock_task, flags);
+-
+ 	task = g2d_dev->tasks;
++	g2d_dev->tasks = NULL;
++	spin_unlock_irqrestore(&g2d_dev->lock_task, flags);
++
+ 	while (task) {
+ 		next = task->next;
+ 
++		timer_delete_sync(&task->hw_timer);
++		timer_delete_sync(&task->fence_timer);
++
++		spin_lock_irqsave(&g2d_dev->lock_task, flags);
+ 		list_del(&task->node);
++		spin_unlock_irqrestore(&g2d_dev->lock_task, flags);
+ 
+-		dma_unmap_page_attrs(task->g2d_dev->dev, task->cmd_addr,
+-				     G2D_CMD_LIST_SIZE, DMA_TO_DEVICE, DMA_ATTR_SKIP_CPU_SYNC);
++		if (task->cmd_addr)
++			dma_unmap_page_attrs(task->g2d_dev->dev, task->cmd_addr,
++					     G2D_CMD_LIST_SIZE, DMA_TO_DEVICE,
++					     DMA_ATTR_SKIP_CPU_SYNC);
+ 
+ 		__free_pages(task->cmd_page, get_order(G2D_CMD_LIST_SIZE));
+ 
+@@ -451,8 +474,6 @@ void g2d_destroy_tasks(struct g2d_device *g2d_dev)
+ 		task = next;
+ 	}
+ 
+-	spin_unlock_irqrestore(&g2d_dev->lock_task, flags);
+-
+ 	kthread_destroy_worker(g2d_dev->completion_workq);
+ 	kthread_destroy_worker(g2d_dev->schedule_workq);
+ }
+@@ -530,12 +551,16 @@ int g2d_create_tasks(struct g2d_device *g2d_dev)
+ 		return PTR_ERR(g2d_dev->completion_workq);
+ 
+ 	sched_setscheduler_nocheck(g2d_dev->completion_workq->task, SCHED_FIFO, &param[0]);
++	wake_up_process(g2d_dev->completion_workq->task);
+ 
+ 	g2d_dev->schedule_workq = kthread_create_worker(0, "g2d_scheduler");
+-	if (IS_ERR(g2d_dev->schedule_workq))
++	if (IS_ERR(g2d_dev->schedule_workq)) {
++		kthread_destroy_worker(g2d_dev->completion_workq);
+ 		return PTR_ERR(g2d_dev->schedule_workq);
++	}
+ 
+ 	sched_setscheduler_nocheck(g2d_dev->schedule_workq->task, SCHED_FIFO, &param[1]);
++	wake_up_process(g2d_dev->schedule_workq->task);
+ 
+ 	for (i = 0; i < G2D_MAX_JOBS; i++) {
+ 		task = g2d_create_task(g2d_dev, i);
+diff --git a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_uapi_process.c b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_uapi_process.c
+index c1120b8db31e..9efcb498f342 100644
+--- a/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_uapi_process.c
++++ b/google-modules/soc/gs/drivers/gpu/exynos/g2d/g2d_uapi_process.c
+@@ -96,7 +96,14 @@ static int g2d_prepare_buffer(struct g2d_device *g2d_dev,
+ static struct dma_buf *g2d_get_hwfc_dmabuf(struct g2d_context *ctx,
+ 					   struct g2d_task *task)
+ {
+-	struct dma_buf *dmabuf = ctx->hwfc_info->bufs[g2d_task_id(task)];
++	int idx = g2d_task_id(task);
++	struct dma_buf *dmabuf;
++
++	if (!ctx->hwfc_info || idx < 0 || idx >= ctx->hwfc_info->buffer_count ||
++	    !ctx->hwfc_info->bufs[idx])
++		return ERR_PTR(-EINVAL);
++
++	dmabuf = ctx->hwfc_info->bufs[idx];
+ 
+ 	get_dma_buf(dmabuf);
+ 
+@@ -201,16 +208,32 @@ static int g2d_get_userptr(struct g2d_task *task,
+ 			   enum dma_data_direction dir)
+ {
+ 	struct device *dev = task->g2d_dev->dev;
+-	unsigned long begin = PFN_DOWN(data->userptr);
+-	unsigned long end = PFN_UP(data->userptr + data->length);
+-	unsigned long page_off = data->userptr & ~PAGE_MASK;
+-	unsigned int nr_pages = (unsigned int)(end - begin);
++	unsigned long end_addr;
++	unsigned long begin;
++	unsigned long end;
++	unsigned long page_off;
++	unsigned int nr_pages;
+ 	unsigned int flags = FOLL_FORCE;
+ 	struct sg_table *sgt;
+ 	struct frame_vector *vec;
+ 	struct page **pages;
+ 	int ret = -ENOMEM;
+ 
++	if (!data->length ||
++	    check_add_overflow((unsigned long)data->userptr,
++			       (unsigned long)data->length, &end_addr))
++		return -EINVAL;
++
++	begin = PFN_DOWN(data->userptr);
++	end = PFN_UP(end_addr);
++	if (end <= begin)
++		return -EINVAL;
++
++	page_off = data->userptr & ~PAGE_MASK;
++	nr_pages = (unsigned int)(end - begin);
++	if (!nr_pages)
++		return -EINVAL;
++
+ 	if (dir != DMA_TO_DEVICE)
+ 		flags |= FOLL_WRITE;
+ 
+@@ -236,7 +259,8 @@ static int g2d_get_userptr(struct g2d_task *task,
+ 		goto err_nr_frames;
+ 	}
+ 
+-	ret = sg_alloc_table_from_pages(sgt, pages, nr_pages, page_off, data->length, 0);
++	ret = sg_alloc_table_from_pages(sgt, pages, nr_pages, page_off,
++					data->length, GFP_KERNEL);
+ 	if (ret)
+ 		goto userptr_fail_sgtable;
+ 
+@@ -509,7 +533,7 @@ static int g2d_get_target(struct g2d_device *g2d_dev, struct g2d_context *ctx,
+ 				ptask = ptask->next;
+ 				continue;
+ 			}
+-			if ((g2d_task_id(task) == task->bufidx) && !is_task_state_idle(ptask)) {
++			if ((g2d_task_id(ptask) == task->bufidx) && !is_task_state_idle(ptask)) {
+ 				perrfndev(g2d_dev, "The %d task is not idle", task->bufidx);
+ 
+ 				spin_unlock_irqrestore(&task->g2d_dev->lock_task, flags);
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c
+index 02f61b3eb03f..1e901ae305ef 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc.c
+@@ -221,6 +221,7 @@ static int __mfc_init_dec_ctx(struct mfc_ctx *ctx)
+ 	ctx->vq_src.ops = &mfc_dec_qops;
+ 	ctx->vq_src.mem_ops = mfc_mem_ops();
+ 	ctx->vq_src.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	ctx->vq_src.lock = &ctx->dev->mfc_mutex;
+ 	ret = vb2_queue_init(&ctx->vq_src);
+ 	if (ret) {
+ 		mfc_ctx_err("Failed to initialize videobuf2 queue(output)\n");
+@@ -234,6 +235,7 @@ static int __mfc_init_dec_ctx(struct mfc_ctx *ctx)
+ 	ctx->vq_dst.ops = &mfc_dec_qops;
+ 	ctx->vq_dst.mem_ops = mfc_mem_ops();
+ 	ctx->vq_dst.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	ctx->vq_dst.lock = &ctx->dev->mfc_mutex;
+ 	ret = vb2_queue_init(&ctx->vq_dst);
+ 	if (ret) {
+ 		mfc_ctx_err("Failed to initialize videobuf2 queue(capture)\n");
+@@ -329,6 +331,7 @@ static int __mfc_init_enc_ctx(struct mfc_ctx *ctx)
+ 	ctx->vq_src.ops = &mfc_enc_qops;
+ 	ctx->vq_src.mem_ops = mfc_mem_ops();
+ 	ctx->vq_src.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	ctx->vq_src.lock = &ctx->dev->mfc_mutex;
+ 	ret = vb2_queue_init(&ctx->vq_src);
+ 	if (ret) {
+ 		mfc_ctx_err("Failed to initialize videobuf2 queue(output)\n");
+@@ -343,6 +346,7 @@ static int __mfc_init_enc_ctx(struct mfc_ctx *ctx)
+ 	ctx->vq_dst.ops = &mfc_enc_qops;
+ 	ctx->vq_dst.mem_ops = mfc_mem_ops();
+ 	ctx->vq_dst.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	ctx->vq_dst.lock = &ctx->dev->mfc_mutex;
+ 	ret = vb2_queue_init(&ctx->vq_dst);
+ 	if (ret) {
+ 		mfc_ctx_err("Failed to initialize videobuf2 queue(capture)\n");
+@@ -353,7 +357,7 @@ static int __mfc_init_enc_ctx(struct mfc_ctx *ctx)
+ 
+ fail_enc_init:
+ 	__mfc_deinit_enc_ctx(ctx);
+-	return 0;
++	return ret;
+ }
+ 
+ /* Open an MFC node */
+@@ -416,12 +420,13 @@ static int mfc_open(struct file *file)
+ 		break;
+ 	}
+ 
+-	if (!vdev)
++	if (!vdev) {
++		ret = -ENODEV;
+ 		goto err_vdev;
++	}
+ 
+ 	v4l2_fh_init(&ctx->fh, vdev);
+-	file->private_data = &ctx->fh;
+-	v4l2_fh_add(&ctx->fh);
++	v4l2_fh_add(&ctx->fh, file);
+ 
+ 	ctx->dev = dev;
+ 
+@@ -519,7 +524,7 @@ static int mfc_open(struct file *file)
+ 	MFC_TRACE_CTX_LT("[INFO] %s %s opened (ctx:%d, total:%d)\n", ctx->is_drm ? "DRM" : "Normal",
+ 			mfc_is_decoder_node(node) ? "DEC" : "ENC", ctx->num, dev->num_inst);
+ 
+-	queue_work(dev->butler_wq, &dev->butler_work);
++	mfc_queue_work(&dev->butler_wq, &dev->butler_work);
+ 
+ 	mutex_unlock(&dev->mfc_mutex);
+ 	return ret;
+@@ -533,13 +538,16 @@ static int mfc_open(struct file *file)
+ 	call_cop(ctx, cleanup_ctx_ctrls, ctx);
+ 
+ err_ctx_ctrls:
+-	vfree(dev->regression_val);
++	if (dev->num_inst == 1 && dev->regression_val) {
++		vfree(dev->regression_val);
++		dev->regression_val = NULL;
++	}
+ 
+ err_ctx_init:
+ 	dev->ctx[ctx->num] = 0;
+ 
+ err_ctx_num:
+-	v4l2_fh_del(&ctx->fh);
++	v4l2_fh_del(&ctx->fh, file);
+ 	v4l2_fh_exit(&ctx->fh);
+ 
+ err_vdev:
+@@ -576,7 +584,7 @@ static int mfc_release(struct file *file)
+ 	MFC_TRACE_CTX_LT("[INFO] release is called (ctx:%d, total:%d)\n", ctx->num, dev->num_inst);
+ 
+ 	/* Free resources */
+-	v4l2_fh_del(&ctx->fh);
++	v4l2_fh_del(&ctx->fh, file);
+ 	v4l2_fh_exit(&ctx->fh);
+ 
+ 	/*
+@@ -610,9 +618,10 @@ static int mfc_release(struct file *file)
+ 	if (ctx->type == MFCINST_ENCODER)
+ 		mfc_meminfo_cleanup_outbuf_q(ctx);
+ 
+-	if (dev->num_inst == 0)
+-		if (dev->regression_val)
+-			vfree(dev->regression_val);
++	if (dev->num_inst == 0 && dev->regression_val) {
++		vfree(dev->regression_val);
++		dev->regression_val = NULL;
++	}
+ 
+ 	if (ctx->type == MFCINST_DECODER)
+ 		__mfc_deinit_dec_ctx(ctx);
+@@ -644,7 +653,7 @@ static int mfc_release(struct file *file)
+ 
+ 	mfc_dev_info("mfc driver release finished [%d:%d]\n", dev->num_drm_inst, dev->num_inst);
+ 
+-	queue_work(dev->butler_wq, &dev->butler_work);
++	mfc_queue_work(&dev->butler_wq, &dev->butler_work);
+ 
+ end_release:
+ 	mutex_unlock(&dev->mfc_migrate_mutex);
+@@ -982,7 +991,7 @@ static struct video_device *__mfc_video_device_register(struct mfc_dev *dev,
+ 		v4l2_err(&dev->v4l2_dev, "Failed to allocate video device\n");
+ 		return NULL;
+ 	}
+-	strncpy(vfd->name, name, sizeof(vfd->name) - 1);
++	strscpy_pad(vfd->name, name, sizeof(vfd->name));
+ 	vfd->fops = &mfc_fops;
+ 	vfd->minor = -1;
+ 	vfd->release = video_device_release;
+@@ -1020,6 +1029,7 @@ static struct video_device *__mfc_video_device_register(struct mfc_dev *dev,
+ /* MFC probe function */
+ static int mfc_probe(struct platform_device *pdev)
+ {
++	struct workqueue_struct *wq;
+ 	struct device *device = &pdev->dev;
+ 	struct device_node *np = device->of_node;
+ 	struct mfc_dev *dev;
+@@ -1119,22 +1129,26 @@ static int mfc_probe(struct platform_device *pdev)
+ 	/* end of node setting*/
+ 
+ 	/* instance migration worker */
+-	dev->migration_wq = alloc_workqueue("mfc/inst_migration", WQ_UNBOUND
++	wq = alloc_workqueue("mfc/inst_migration", WQ_UNBOUND
+ 					| WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);
+-	if (dev->migration_wq == NULL) {
++	if (wq == NULL) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for migration wq\n");
++		ret = -ENOMEM;
+ 		goto err_migration_work;
+ 	}
+ 	INIT_WORK(&dev->migration_work, mfc_rm_migration_worker);
++	smp_store_release(&dev->migration_wq, wq);
+ 
+ 	/* main butler worker */
+-	dev->butler_wq = alloc_workqueue("mfc/butler", WQ_UNBOUND
++	wq = alloc_workqueue("mfc/butler", WQ_UNBOUND
+ 					| WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);
+-	if (dev->butler_wq == NULL) {
++	if (wq == NULL) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for butler\n");
++		ret = -ENOMEM;
+ 		goto err_butler_wq;
+ 	}
+ 	INIT_WORK(&dev->butler_work, mfc_butler_worker);
++	smp_store_release(&dev->butler_wq, wq);
+ 
+ 	/* dump information call-back function */
+ 	dev->dump_ops = &mfc_dump_ops;
+@@ -1142,7 +1156,7 @@ static int mfc_probe(struct platform_device *pdev)
+ 	g_mfc_dev = dev;
+ 
+ 	mfc_init_debugfs(dev);
+-	__platform_driver_register(&mfc_core_driver, THIS_MODULE);
++	platform_driver_register(&mfc_core_driver);
+ 	of_platform_populate(np, NULL, NULL, device);
+ 
+ 	dev_info(&pdev->dev, "%s is completed\n", __func__);
+@@ -1151,7 +1165,9 @@ static int mfc_probe(struct platform_device *pdev)
+ 
+ /* Deinit MFC if probe had failed */
+ err_butler_wq:
+-	destroy_workqueue(dev->migration_wq);
++	wq = xchg(&dev->migration_wq, NULL);
++	synchronize_rcu();
++	destroy_workqueue(wq);
+ err_migration_work:
+ 	video_unregister_device(dev->vfd_enc_otf_drm);
+ alloc_vdev_enc_otf_drm:
+@@ -1177,14 +1193,17 @@ static int mfc_probe(struct platform_device *pdev)
+ /* Remove the driver */
+ static void mfc_remove(struct platform_device *pdev)
+ {
++	struct workqueue_struct *butler_wq, *migration_wq;
+ 	struct mfc_dev *dev = platform_get_drvdata(pdev);
+ 
+ 	dev_dbg(&pdev->dev, "%s++\n", __func__);
+ 	v4l2_info(&dev->v4l2_dev, "Removing %s\n", pdev->name);
+-	flush_workqueue(dev->butler_wq);
+-	destroy_workqueue(dev->butler_wq);
+-	flush_workqueue(dev->migration_wq);
+-	destroy_workqueue(dev->migration_wq);
++	butler_wq = xchg(&dev->butler_wq, NULL);
++	migration_wq = xchg(&dev->migration_wq, NULL);
++	synchronize_rcu();
++	destroy_workqueue(butler_wq);
++	destroy_workqueue(migration_wq);
++
+ 	mfc_deinit_debugfs(dev);
+ 	video_unregister_device(dev->vfd_enc);
+ 	video_unregister_device(dev->vfd_dec);
+@@ -1364,6 +1383,7 @@ static struct platform_driver mfc_driver = {
+ module_platform_driver(mfc_driver);
+ MODULE_SOFTDEP("pre: samsung_dma_heap");
+ 
++MODULE_DESCRIPTION("Exynos multi-format video codec");
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Kamil Debski <k.debski@samsung.com>");
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c
+index 5f8dc2a83921..2b3ad1a431a1 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core.c
+@@ -69,7 +69,6 @@ static void mfc_core_sscd_release(struct device *dev)
+ 
+ static struct platform_device mfc_core_sscd_dev = {
+ 	.name            = MFC_CORE_NAME,
+-	.driver_override = SSCD_NAME,
+ 	.id              = -1,
+ 	.dev             = {
+ 		.platform_data = &mfc_core_sscd_platdata,
+@@ -564,8 +563,31 @@ static int __mfc_core_sysevent_desc_init(struct platform_device *pdev, struct mf
+ #endif
+ 
+ /* MFC probe function */
++static void mfc_core_stop_queues(struct mfc_core *core)
++{
++	struct workqueue_struct *meerkat_wq, *mfc_idle_wq, *butler_wq;
++
++	meerkat_wq = xchg(&core->meerkat_wq, NULL);
++	mfc_idle_wq = xchg(&core->mfc_idle_wq, NULL);
++	butler_wq = xchg(&core->butler_wq, NULL);
++	if (meerkat_wq)
++		timer_shutdown_sync(&core->meerkat_timer);
++	if (mfc_idle_wq)
++		timer_shutdown_sync(&core->mfc_idle_timer);
++
++	/* Wait for submitters that read a queue before detachment. */
++	synchronize_rcu();
++	if (meerkat_wq)
++		destroy_workqueue(meerkat_wq);
++	if (mfc_idle_wq)
++		destroy_workqueue(mfc_idle_wq);
++	if (butler_wq)
++		destroy_workqueue(butler_wq);
++}
++
+ static int mfc_core_probe(struct platform_device *pdev)
+ {
++	struct workqueue_struct *wq;
+ 	struct iommu_domain *domain;
+ 	struct mfc_core *core;
+ 	struct mfc_dev *dev;
+@@ -629,37 +651,43 @@ static int mfc_core_probe(struct platform_device *pdev)
+ 	mfc_create_bits(&core->work_bits);
+ 
+ 	/* MFC meerkat timer */
+-	core->meerkat_wq = create_singlethread_workqueue("mfc_core/meerkat");
+-	if (!core->meerkat_wq) {
++	wq = create_singlethread_workqueue("mfc_core/meerkat");
++	if (!wq) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for meerkat\n");
++		ret = -ENOMEM;
+ 		goto err_wq_meerkat;
+ 	}
+ 	INIT_WORK(&core->meerkat_work, mfc_core_meerkat_worker);
++	smp_store_release(&core->meerkat_wq, wq);
+ 	atomic_set(&core->meerkat_tick_running, 0);
+ 	atomic_set(&core->meerkat_tick_cnt, 0);
+ 	atomic_set(&core->meerkat_run, 0);
+ 	timer_setup(&core->meerkat_timer, mfc_core_meerkat_tick, 0);
+ 
+ 	/* MFC timer for HW idle checking */
+-	core->mfc_idle_wq = create_singlethread_workqueue("mfc_core/idle");
+-	if (!core->mfc_idle_wq) {
++	wq = create_singlethread_workqueue("mfc_core/idle");
++	if (!wq) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for MFC QoS idle\n");
++		ret = -ENOMEM;
+ 		goto err_wq_idle;
+ 	}
+ 	INIT_WORK(&core->mfc_idle_work, mfc_core_qos_idle_worker);
++	smp_store_release(&core->mfc_idle_wq, wq);
+ 	timer_setup(&core->mfc_idle_timer, mfc_core_idle_checker, 0);
+ 	mutex_init(&core->idle_qos_mutex);
+ 
+ 	INIT_LIST_HEAD(&core->qos_queue);
+ 
+ 	/* core butler worker */
+-	core->butler_wq = alloc_workqueue("mfc_core/butler", WQ_UNBOUND
++	wq = alloc_workqueue("mfc_core/butler", WQ_UNBOUND
+ 					| WQ_MEM_RECLAIM | WQ_HIGHPRI, 1);
+-	if (core->butler_wq == NULL) {
++	if (wq == NULL) {
+ 		dev_err(&pdev->dev, "failed to create workqueue for butler\n");
+-		goto err_butler_wq;
++		ret = -ENOMEM;
++		goto err_wq_idle;
+ 	}
+ 	INIT_WORK(&core->butler_work, mfc_core_butler_worker);
++	smp_store_release(&core->butler_wq, wq);
+ 
+ 	/* dump information call-back function */
+ 	core->dump_ops = &mfc_core_dump_ops;
+@@ -738,7 +766,10 @@ static int mfc_core_probe(struct platform_device *pdev)
+ #endif
+ 
+ #ifdef CONFIG_MFC_USE_COREDUMP
+-	if (platform_device_register(&mfc_core_sscd_dev)) {
++	device_initialize(&mfc_core_sscd_dev.dev);
++	if (device_set_driver_override(&mfc_core_sscd_dev.dev, SSCD_NAME) ||
++	    platform_device_add(&mfc_core_sscd_dev)) {
++		put_device(&mfc_core_sscd_dev.dev);
+ 		dev_err(&pdev->dev, "failed to register sscd_dev\n");
+ 	} else {
+ 		core->sscd_dev = &mfc_core_sscd_dev;
+@@ -755,24 +786,23 @@ static int mfc_core_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_alloc_debug:
++	mfc_core_stop_queues(core);
+ #if IS_ENABLED(CONFIG_EXYNOS_CONTENT_PATH_PROTECTION)
+ 	mfc_mem_special_buf_free(dev, &core->drm_fw_buf);
+ #endif
+-	destroy_workqueue(core->butler_wq);
+-err_butler_wq:
+-	if (timer_pending(&core->mfc_idle_timer))
+-		del_timer(&core->mfc_idle_timer);
+-	destroy_workqueue(core->mfc_idle_wq);
++	goto err_wq_meerkat;
+ err_wq_idle:
+-	if (timer_pending(&core->meerkat_timer))
+-		del_timer(&core->meerkat_timer);
+-	destroy_workqueue(core->meerkat_wq);
++	mfc_core_stop_queues(core);
+ err_wq_meerkat:
+ 	mfc_core_deinit_memlog(core);
+ #if IS_ENABLED(CONFIG_EXYNOS_IMGLOADER)
+ 	imgloader_desc_release(&core->mfc_imgloader_desc);
+ #endif
+ 	free_irq(core->irq, core);
++	if (core->votf_base)
++		iounmap(core->votf_base);
++	if (core->hwfc_base)
++		iounmap(core->hwfc_base);
+ 	if (core->sysreg_base)
+ 		iounmap(core->sysreg_base);
+ 	if (core->ssmt0_base)
+@@ -801,24 +831,19 @@ static void mfc_core_remove(struct platform_device *pdev)
+ 
+ 	dev_dbg(&pdev->dev, "%s++\n", __func__);
+ 
++	mfc_core_stop_queues(core);
+ 	if (core->dbg_info.addr)
+ 		vfree(core->dbg_info.addr);
+ #ifdef CONFIG_MFC_USE_COREDUMP
+ 	platform_device_unregister(&mfc_core_sscd_dev);
+ #endif
+-	if (timer_pending(&core->meerkat_timer))
+-		del_timer(&core->meerkat_timer);
+-	flush_workqueue(core->meerkat_wq);
+-	destroy_workqueue(core->meerkat_wq);
+-	if (timer_pending(&core->mfc_idle_timer))
+-		del_timer(&core->mfc_idle_timer);
+-	flush_workqueue(core->mfc_idle_wq);
+-	destroy_workqueue(core->mfc_idle_wq);
+-	flush_workqueue(core->butler_wq);
+-	destroy_workqueue(core->butler_wq);
+ 	mfc_core_destroy_listable_wq_core(core);
+ 	mfc_core_run_deinit_hw(core);
+ 	free_irq(core->irq, core);
++	if (core->votf_base)
++		iounmap(core->votf_base);
++	if (core->hwfc_base)
++		iounmap(core->hwfc_base);
+ 	if (core->sysreg_base)
+ 		iounmap(core->sysreg_base);
+ 	if (core->ssmt0_base)
+@@ -913,6 +938,7 @@ static int mfc_core_suspend(struct device *device)
+ 	ret = mfc_core_run_sleep(core);
+ 	if (ret) {
+ 		mfc_core_err("Failed core_run_sleep\n");
++		mfc_core_release_hwlock_dev(core);
+ 		return -EFAULT;
+ 	}
+ 
+@@ -973,6 +999,7 @@ static int mfc_core_resume(struct device *device)
+ 	ret = mfc_core_run_wakeup(core);
+ 	if (ret) {
+ 		mfc_core_err("Failed core_run_wakeup\n");
++		mfc_core_release_hwlock_dev(core);
+ 		return -EFAULT;
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c
+index 9f87867aede3..4e0056aebb99 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_hwlock.c
+@@ -483,7 +483,7 @@ static inline void __mfc_yield_hwlock(struct mfc_core *core,
+ 
+ 	/* Trigger again if other instance's work is waiting */
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ }
+ 
+ /*
+@@ -711,7 +711,7 @@ static int __mfc_nal_q_just_run(struct mfc_core *core, struct mfc_core_ctx *core
+ 			mfc_core_release_hwlock_ctx(core_ctx);
+ 
+ 			if (mfc_core_is_work_to_do(core))
+-				queue_work(core->butler_wq, &core->butler_work);
++				mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 			ret = 0;
+ 		}
+@@ -741,7 +741,7 @@ static int __mfc_nal_q_just_run(struct mfc_core *core, struct mfc_core_ctx *core
+ 				mfc_core_release_hwlock_ctx(core_ctx);
+ 
+ 				if (mfc_core_is_work_to_do(core))
+-					queue_work(core->butler_wq, &core->butler_work);
++					mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 				ret = 0;
+ 			} else {
+ 				ret = 1;
+@@ -763,7 +763,7 @@ static int __mfc_nal_q_just_run(struct mfc_core *core, struct mfc_core_ctx *core
+ 			mfc_core_release_hwlock_ctx(core_ctx);
+ 
+ 			if (mfc_core_is_work_to_do(core))
+-				queue_work(core->butler_wq, &core->butler_work);
++				mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 			ret = 0;
+ 		}
+ 		break;
+@@ -1058,7 +1058,7 @@ void mfc_core_hwlock_handler_irq(struct mfc_core *core, struct mfc_ctx *ctx,
+ 
+ 			mfc_wake_up_core_ctx(core_ctx, reason, err);
+ 			mfc_core_release_hwlock_ctx(core_ctx);
+-			queue_work(core->butler_wq, &core->butler_work);
++			mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 		} else {
+ 			mfc_debug(2, "No preempt_ctx and no waiting module\n");
+ 			new_ctx_index = mfc_core_get_new_ctx(core);
+@@ -1072,7 +1072,7 @@ void mfc_core_hwlock_handler_irq(struct mfc_core *core, struct mfc_ctx *ctx,
+ 
+ 				mfc_wake_up_core_ctx(core_ctx, reason, err);
+ 				mfc_core_release_hwlock_ctx(core_ctx);
+-				queue_work(core->butler_wq, &core->butler_work);
++				mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 			} else {
+ 				mfc_debug(2, "There is a ctx to run\n");
+ 				core->continue_clock_on = true;
+@@ -1089,7 +1089,7 @@ void mfc_core_hwlock_handler_irq(struct mfc_core *core, struct mfc_ctx *ctx,
+ 					spin_unlock_irqrestore(&core->hwlock.lock, flags);
+ 
+ 					mfc_core_release_hwlock_ctx(core_ctx);
+-					queue_work(core->butler_wq, &core->butler_work);
++					mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 				} else {
+ 					mfc_debug(2, "Work to do successively (next ctx: %d)\n", new_ctx_index);
+ 					__mfc_transfer_hwlock_ctx_protected(core, new_ctx_index);
+@@ -1109,13 +1109,13 @@ void mfc_core_hwlock_handler_irq(struct mfc_core *core, struct mfc_ctx *ctx,
+ 		core->continue_clock_on = false;
+ 		mfc_core_pm_clock_off(core);
+ 		mfc_wake_up_core_ctx(core_ctx, reason, err);
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 		spin_unlock_irqrestore(&core->hwlock.lock, flags);
+ 	}
+ 
+ 	if (need_butler)
+-		queue_work(core->dev->butler_wq, &core->dev->butler_work);
++		mfc_queue_work(&core->dev->butler_wq, &core->dev->butler_work);
+ 
+ 	__mfc_print_hwlock(core);
+ }
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c
+index 0276c4d06c5a..6ac47c08c664 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_isr.c
+@@ -581,49 +581,51 @@ static void __mfc_handle_released_buf(struct mfc_core *core, struct mfc_ctx *ctx
+ 			prev_flag, dec->dynamic_used, released_flag, dec->queued_dpb);
+ 
+ 	flag = dec->dynamic_used | released_flag;
+-	for (i = __ffs(flag); i < MFC_MAX_DPBS;) {
+-		if (dec->dynamic_used & (1UL << i)) {
+-			dec->dpb[i].ref = 1;
+-			if (dec->dpb[i].mapcnt == 0) {
+-				snprintf(core->crash_info, MFC_CRASH_INFO_LEN,
+-					"[DPB] %d index is no dpb table\n", i);
+-				mfc_ctx_err("%s", core->crash_info);
+-				call_dop(core, dump_and_stop_debug_mode, core);
++	if (flag) {
++		for (i = __ffs(flag); i < MFC_MAX_DPBS;) {
++			if (dec->dynamic_used & (1UL << i)) {
++				dec->dpb[i].ref = 1;
++				if (dec->dpb[i].mapcnt == 0) {
++					snprintf(core->crash_info, MFC_CRASH_INFO_LEN,
++						"[DPB] %d index is no dpb table\n", i);
++					mfc_ctx_err("%s", core->crash_info);
++					call_dop(core, dump_and_stop_debug_mode, core);
++				}
+ 			}
+-		}
+-		if (released_flag & (1UL << i)) {
+-			dec->dpb[i].ref = 0;
+-			if (dec->dpb[i].queued && (dec->dpb[i].new_fd != -1)) {
+-				dec->ref_buf[dec->refcnt].fd[0] = dec->dpb[i].fd[0];
+-				if (dec->refcnt < MFC_MAX_BUFFERS - 1)
+-					dec->refcnt++;
+-				mfc_debug(3, "[REFINFO] Queued DPB[%d] released fd: %d\n",
+-						i, dec->dpb[i].fd[0]);
+-				dec->dpb[i].fd[0] = dec->dpb[i].new_fd;
+-				dec->dpb[i].new_fd = -1;
+-				mfc_debug(3, "[REFINFO] Queued DPB[%d] reuse fd: %d\n",
+-						i, dec->dpb[i].fd[0]);
+-			} else if (!dec->dpb[i].queued) {
+-				dec->ref_buf[dec->refcnt].fd[0] = dec->dpb[i].fd[0];
+-				if (dec->refcnt < MFC_MAX_BUFFERS - 1)
+-					dec->refcnt++;
+-				mfc_debug(3, "[REFINFO] Dqueued DPB[%d] released fd: %d\n",
+-						i, dec->dpb[i].fd[0]);
+-				/*
+-				 * Except queued buffer,
+-				 * the released DPB is deleted from dpb_table
+-				 */
+-				dec->dpb_table_used &= ~(1UL << i);
+-				mfc_put_iovmm(ctx, dec->dpb, ctx->dst_fmt->mem_planes, i);
+-			} else {
+-				mfc_debug(3, "[REFINFO] Queued DPB[%d] reuse fd: %d\n",
+-						i, dec->dpb[i].fd[0]);
++			if (released_flag & (1UL << i)) {
++				dec->dpb[i].ref = 0;
++				if (dec->dpb[i].queued && (dec->dpb[i].new_fd != -1)) {
++					dec->ref_buf[dec->refcnt].fd[0] = dec->dpb[i].fd[0];
++					if (dec->refcnt < MFC_MAX_BUFFERS - 1)
++						dec->refcnt++;
++					mfc_debug(3, "[REFINFO] Queued DPB[%d] released fd: %d\n",
++							i, dec->dpb[i].fd[0]);
++					dec->dpb[i].fd[0] = dec->dpb[i].new_fd;
++					dec->dpb[i].new_fd = -1;
++					mfc_debug(3, "[REFINFO] Queued DPB[%d] reuse fd: %d\n",
++							i, dec->dpb[i].fd[0]);
++				} else if (!dec->dpb[i].queued) {
++					dec->ref_buf[dec->refcnt].fd[0] = dec->dpb[i].fd[0];
++					if (dec->refcnt < MFC_MAX_BUFFERS - 1)
++						dec->refcnt++;
++					mfc_debug(3, "[REFINFO] Dqueued DPB[%d] released fd: %d\n",
++							i, dec->dpb[i].fd[0]);
++					/*
++					 * Except queued buffer,
++					 * the released DPB is deleted from dpb_table
++					 */
++					dec->dpb_table_used &= ~(1UL << i);
++					mfc_put_iovmm(ctx, dec->dpb, ctx->dst_fmt->mem_planes, i);
++				} else {
++					mfc_debug(3, "[REFINFO] Queued DPB[%d] reuse fd: %d\n",
++							i, dec->dpb[i].fd[0]);
++				}
+ 			}
++			flag &= ~(1UL << i);
++			if (flag == 0)
++				break;
++			i = __ffs(flag);
+ 		}
+-		flag &= ~(1UL << i);
+-		if (flag == 0)
+-			break;
+-		i = __ffs(flag);
+ 	}
+ 
+ 	/* The displayed and not referenced buffer must be freed from dpb_table */
+@@ -1868,7 +1870,7 @@ static inline int __mfc_nal_q_irq(struct mfc_core *core,
+ 	}
+ 
+ 	if (ret == 0)
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return ret;
+ }
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c
+index ccd61a7edc87..5b8b63b17b6e 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_ops.c
+@@ -281,8 +281,8 @@ static int __mfc_core_deinit(struct mfc_core *core, struct mfc_ctx *ctx)
+ 		if (perf_boost_mode)
+ 			mfc_core_perf_boost_disable(core);
+ 
+-		del_timer(&core->meerkat_timer);
+-		del_timer(&core->mfc_idle_timer);
++		timer_delete(&core->meerkat_timer);
++		timer_delete(&core->mfc_idle_timer);
+ 
+ 		flush_workqueue(core->butler_wq);
+ 
+@@ -714,7 +714,7 @@ int mfc_core_instance_open(struct mfc_core *core, struct mfc_ctx *ctx)
+ 	if (ctx->otf_handle)
+ 		mfc_core_otf_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return ret;
+ 
+@@ -912,7 +912,7 @@ void mfc_core_instance_dpb_flush(struct mfc_core *core, struct mfc_ctx *ctx)
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return;
+ 
+@@ -1043,7 +1043,7 @@ void mfc_core_instance_csd_parsing(struct mfc_core *core, struct mfc_ctx *ctx)
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	return;
+ 
+@@ -1115,7 +1115,7 @@ void mfc_core_instance_q_flush(struct mfc_core *core, struct mfc_ctx *ctx)
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ }
+ 
+ void mfc_core_instance_finishing(struct mfc_core *core, struct mfc_ctx *ctx)
+@@ -1188,7 +1188,7 @@ void mfc_core_instance_finishing(struct mfc_core *core, struct mfc_ctx *ctx)
+ 
+ 	mfc_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ }
+ 
+ int mfc_core_request_work(struct mfc_core *core, enum mfc_request_work work,
+@@ -1198,7 +1198,7 @@ int mfc_core_request_work(struct mfc_core *core, enum mfc_request_work work,
+ 	case MFC_WORK_BUTLER:
+ 		mfc_core_debug(3, "request_work: butler\n");
+ 		if (mfc_core_is_work_to_do(core))
+-			queue_work(core->butler_wq, &core->butler_work);
++			mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 		break;
+ 	case MFC_WORK_TRY:
+ 		mfc_core_debug(3, "request_work: try_run\n");
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c
+index 98a7d4a80f9d..c3cc581be51b 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_otf.c
+@@ -873,7 +873,7 @@ int mfc_hwfc_encode(int buf_index, int job_id,
+ 
+ 	mfc_core_otf_ctx_ready_set_bit(core_ctx, &core->work_bits);
+ 	if (mfc_core_is_work_to_do(core))
+-		queue_work(core->butler_wq, &core->butler_work);
++		mfc_queue_work(&core->butler_wq, &core->butler_work);
+ 
+ 	mfc_dev_debug_leave();
+ 
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_pm.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_pm.c
+index 36f1f7999098..c4c9608e7a33 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_pm.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_core_pm.c
+@@ -216,7 +216,7 @@ int mfc_core_pm_power_on(struct mfc_core *core)
+ 	int ret;
+ 
+ 	MFC_TRACE_CORE("++ Power on\n");
+-	ret = pm_runtime_get_sync(core->pm.device);
++	ret = pm_runtime_resume_and_get(core->pm.device);
+ 	if (ret < 0) {
+ 		snprintf(core->crash_info, MFC_CRASH_INFO_LEN,
+ 			"Failed to get power: ret(%d)\n", ret);
+@@ -243,6 +243,7 @@ int mfc_core_pm_power_on(struct mfc_core *core)
+ 		if (ret) {
+ 			mfc_core_err("clk_prepare() failed: ret(%d)\n", ret);
+ 			clk_put(core->pm.clock);
++			core->pm.clock = ERR_PTR(ret);
+ 		}
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h
+index a0bf644344ec..73fc7f11582d 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_data_struct.h
+@@ -33,6 +33,8 @@
+ #ifdef CONFIG_MFC_USE_BTS
+ #include <soc/google/bts.h>
+ #endif
++#include <linux/rcupdate.h>
++#include <linux/workqueue.h>
+ #include <linux/videodev2.h>
+ #if IS_ENABLED(CONFIG_EXYNOS_ITMON)
+ #include <soc/google/exynos-itmon.h>
+@@ -1188,6 +1190,18 @@ struct mfc_core_memlog {
+ 	unsigned int sfr_enable;
+ };
+ 
++/* Removal waits for readers after it clears the queue pointers. */
++static inline void mfc_queue_work(struct workqueue_struct **slot, struct work_struct *work)
++{
++	struct workqueue_struct *wq;
++
++	rcu_read_lock();
++	wq = smp_load_acquire(slot);
++	if (wq)
++		queue_work(wq, work);
++	rcu_read_unlock();
++}
++
+ /**
+  * struct mfc_dev - The struct containing driver internal parameters.
+  */
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_internal.h b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_internal.h
+index 7a304f09f1db..319fe18a4c73 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_internal.h
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_internal.h
+@@ -364,7 +364,7 @@ struct mfc_fmt dec_formats[] = {
+ 
+ #define NUM_FORMATS ARRAY_SIZE(dec_formats)
+ 
+-static struct v4l2_queryctrl controls[] = {
++static struct v4l2_query_ext_ctrl controls[] = {
+ 	{
+ 		.id = V4L2_CID_MPEG_MFC51_VIDEO_DECODER_H264_DISPLAY_DELAY,
+ 		.type = V4L2_CTRL_TYPE_INTEGER,
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_v4l2.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_v4l2.c
+index 39113adede59..d37030ffffe6 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_v4l2.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_v4l2.c
+@@ -65,7 +65,7 @@ static struct mfc_fmt *__mfc_dec_find_format(struct mfc_ctx *ctx,
+ 	return fmt;
+ }
+ 
+-static struct v4l2_queryctrl *__mfc_dec_get_ctrl(int id)
++static struct v4l2_query_ext_ctrl *__mfc_dec_get_ctrl(int id)
+ {
+ 	unsigned long i;
+ 
+@@ -79,7 +79,7 @@ static struct v4l2_queryctrl *__mfc_dec_get_ctrl(int id)
+ /* Check whether a ctrl value if correct */
+ static int __mfc_dec_check_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl)
+ {
+-	struct v4l2_queryctrl *c;
++	struct v4l2_query_ext_ctrl *c;
+ 
+ 	c = __mfc_dec_get_ctrl(ctrl->id);
+ 	if (!c) {
+@@ -100,8 +100,8 @@ static int __mfc_dec_check_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ct
+ static int mfc_dec_querycap(struct file *file, void *priv,
+ 			   struct v4l2_capability *cap)
+ {
+-	strncpy(cap->driver, "MFC", sizeof(cap->driver) - 1);
+-	strncpy(cap->card, "decoder", sizeof(cap->card) - 1);
++	strscpy_pad(cap->driver, "MFC", sizeof(cap->driver));
++	strscpy_pad(cap->card, "decoder", sizeof(cap->card));
+ 
+ 	return 0;
+ }
+@@ -1154,11 +1154,11 @@ static int mfc_dec_streamoff(struct file *file, void *priv,
+ }
+ 
+ /* Query a ctrl */
+-static int mfc_dec_queryctrl(struct file *file, void *priv,
+-			    struct v4l2_queryctrl *qc)
++static int mfc_dec_query_ext_ctrl(struct file *file, void *priv,
++				  struct v4l2_query_ext_ctrl *qc)
+ {
+ 	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
+-	struct v4l2_queryctrl *c;
++	struct v4l2_query_ext_ctrl *c;
+ 
+ 	c = __mfc_dec_get_ctrl(qc->id);
+ 	if (!c) {
+@@ -1167,6 +1167,18 @@ static int mfc_dec_queryctrl(struct file *file, void *priv,
+ 	}
+ 
+ 	*qc = *c;
++	qc->elems = 1;
++	switch (qc->type) {
++	case V4L2_CTRL_TYPE_INTEGER64:
++		qc->elem_size = sizeof(s64);
++		break;
++	case V4L2_CTRL_TYPE_STRING:
++		qc->elem_size = qc->maximum + 1;
++		break;
++	default:
++		qc->elem_size = sizeof(s32);
++		break;
++	}
+ 	return 0;
+ }
+ 
+@@ -1351,36 +1363,12 @@ static int __mfc_dec_get_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl
+ 	return 0;
+ }
+ 
+-/* Get a ctrl */
+-static int mfc_dec_g_ctrl(struct file *file, void *priv,
+-			struct v4l2_control *ctrl)
+-{
+-	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
+-	int ret = 0;
+-
+-	mfc_debug_enter();
+-	ret = __mfc_dec_get_ctrl_val(ctx, ctrl);
+-	mfc_debug_leave();
+-
+-	return ret;
+-}
+-
+-/* Set a ctrl */
+-static int mfc_dec_s_ctrl(struct file *file, void *priv,
+-			 struct v4l2_control *ctrl)
++static int __mfc_dec_set_param(struct mfc_ctx *ctx, struct v4l2_control *ctrl)
+ {
+-	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
+ 	struct mfc_dec *dec = ctx->dec_priv;
+ 	struct mfc_ctx_ctrl *ctx_ctrl;
+-	int ret = 0;
+ 	int found = 0;
+ 
+-	mfc_debug_enter();
+-
+-	ret = __mfc_dec_check_ctrl_val(ctx, ctrl);
+-	if (ret)
+-		return ret;
+-
+ 	mfc_debug(5, "[CTRLS] set id: %#x, value: %d (%#x)\n",
+ 			ctrl->id, ctrl->value, ctrl->value);
+ 
+@@ -1506,8 +1494,6 @@ static int mfc_dec_s_ctrl(struct file *file, void *priv,
+ 		break;
+ 	}
+ 
+-	mfc_debug_leave();
+-
+ 	return 0;
+ }
+ 
+@@ -1583,7 +1569,9 @@ static int mfc_dec_g_ext_ctrls(struct file *file, void *priv,
+ 	int i;
+ 	int ret = 0;
+ 
+-	if (f->which != V4L2_CTRL_CLASS_CODEC)
++	if (f->which != V4L2_CTRL_CLASS_CODEC &&
++	    f->which != V4L2_CTRL_CLASS_USER &&
++	    f->which != V4L2_CTRL_WHICH_CUR_VAL)
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < f->count; i++) {
+@@ -1606,6 +1594,49 @@ static int mfc_dec_g_ext_ctrls(struct file *file, void *priv,
+ 	return ret;
+ }
+ 
++static int mfc_dec_s_ext_ctrls(struct file *file, void *priv,
++				struct v4l2_ext_controls *f)
++{
++	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
++	struct v4l2_ext_control *ext_ctrl;
++	struct v4l2_control ctrl;
++	int i;
++	int ret = 0;
++
++	mfc_debug_enter();
++
++	if (f->which != V4L2_CTRL_CLASS_CODEC &&
++	    f->which != V4L2_CTRL_CLASS_USER &&
++	    f->which != V4L2_CTRL_WHICH_CUR_VAL)
++		return -EINVAL;
++
++	for (i = 0; i < f->count; i++) {
++		ext_ctrl = (f->controls + i);
++
++		ctrl.id = ext_ctrl->id;
++		ctrl.value = ext_ctrl->value;
++
++		ret = __mfc_dec_check_ctrl_val(ctx, &ctrl);
++		if (ret != 0) {
++			f->error_idx = i;
++			break;
++		}
++
++		ret = __mfc_dec_set_param(ctx, &ctrl);
++		if (ret != 0) {
++			f->error_idx = i;
++			break;
++		}
++
++		mfc_debug(5, "[CTRLS][%d] id: %#x, value: %d\n",
++				i, ext_ctrl->id, ext_ctrl->value);
++	}
++
++	mfc_debug_leave();
++
++	return ret;
++}
++
+ /* v4l2_ioctl_ops */
+ static const struct v4l2_ioctl_ops mfc_dec_ioctl_ops = {
+ 	.vidioc_querycap		= mfc_dec_querycap,
+@@ -1623,11 +1654,10 @@ static const struct v4l2_ioctl_ops mfc_dec_ioctl_ops = {
+ 	.vidioc_dqbuf			= mfc_dec_dqbuf,
+ 	.vidioc_streamon		= mfc_dec_streamon,
+ 	.vidioc_streamoff		= mfc_dec_streamoff,
+-	.vidioc_queryctrl		= mfc_dec_queryctrl,
+-	.vidioc_g_ctrl			= mfc_dec_g_ctrl,
+-	.vidioc_s_ctrl			= mfc_dec_s_ctrl,
++	.vidioc_query_ext_ctrl		= mfc_dec_query_ext_ctrl,
+ 	.vidioc_g_selection		= mfc_dec_g_selection,
+ 	.vidioc_g_ext_ctrls		= mfc_dec_g_ext_ctrls,
++	.vidioc_s_ext_ctrls		= mfc_dec_s_ext_ctrls,
+ };
+ 
+ const struct v4l2_ioctl_ops *mfc_get_dec_v4l2_ioctl_ops(void)
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_vb2.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_vb2.c
+index 909a9144425d..7fbc349603a0 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_vb2.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_dec_vb2.c
+@@ -97,22 +97,6 @@ static int mfc_dec_queue_setup(struct vb2_queue *vq,
+ 	return 0;
+ }
+ 
+-static void mfc_dec_unlock(struct vb2_queue *q)
+-{
+-	struct mfc_ctx *ctx = q->drv_priv;
+-	struct mfc_dev *dev = ctx->dev;
+-
+-	mutex_unlock(&dev->mfc_mutex);
+-}
+-
+-static void mfc_dec_lock(struct vb2_queue *q)
+-{
+-	struct mfc_ctx *ctx = q->drv_priv;
+-	struct mfc_dev *dev = ctx->dev;
+-
+-	mutex_lock(&dev->mfc_mutex);
+-}
+-
+ static int mfc_dec_buf_init(struct vb2_buffer *vb)
+ {
+ 	struct vb2_queue *vq = vb->vb2_queue;
+@@ -371,8 +355,6 @@ static void mfc_dec_buf_queue(struct vb2_buffer *vb)
+ 
+ struct vb2_ops mfc_dec_qops = {
+ 	.queue_setup		= mfc_dec_queue_setup,
+-	.wait_prepare		= mfc_dec_unlock,
+-	.wait_finish		= mfc_dec_lock,
+ 	.buf_init		= mfc_dec_buf_init,
+ 	.buf_prepare		= mfc_dec_buf_prepare,
+ 	.buf_finish		= mfc_dec_buf_finish,
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_internal.h b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_internal.h
+index ff16a633668d..a6447bfafc8c 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_internal.h
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_internal.h
+@@ -349,7 +349,7 @@ struct mfc_fmt enc_formats[] = {
+ 
+ #define NUM_FORMATS ARRAY_SIZE(enc_formats)
+ 
+-static struct v4l2_queryctrl controls[] = {
++static struct v4l2_query_ext_ctrl controls[] = {
+ 	{
+ 		.id = V4L2_CID_CACHEABLE,
+ 		.type = V4L2_CTRL_TYPE_INTEGER,
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_v4l2.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_v4l2.c
+index 201609e53f83..736606c27ef7 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_v4l2.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_v4l2.c
+@@ -77,7 +77,7 @@ static void __mfc_enc_uncomp_format(struct mfc_ctx *ctx)
+ 	}
+ }
+ 
+-static struct v4l2_queryctrl *__mfc_enc_get_ctrl(int id)
++static struct v4l2_query_ext_ctrl *__mfc_enc_get_ctrl(int id)
+ {
+ 	unsigned long i;
+ 
+@@ -89,7 +89,7 @@ static struct v4l2_queryctrl *__mfc_enc_get_ctrl(int id)
+ 
+ static int __mfc_enc_check_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl)
+ {
+-	struct v4l2_queryctrl *c;
++	struct v4l2_query_ext_ctrl *c;
+ 
+ 	c = __mfc_enc_get_ctrl(ctrl->id);
+ 	if (!c) {
+@@ -99,7 +99,7 @@ static int __mfc_enc_check_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ct
+ 
+ 	if (ctrl->id == V4L2_CID_MPEG_VIDEO_GOP_SIZE
+ 	    && ctrl->value > c->maximum) {
+-		mfc_ctx_info("GOP_SIZE is changed to max(%d -> %d)\n",
++		mfc_ctx_info("GOP_SIZE is changed to max(%d -> %lld)\n",
+                                 ctrl->value, c->maximum);
+ 		ctrl->value = c->maximum;
+ 	}
+@@ -156,8 +156,8 @@ static inline int __mfc_enc_h264_profile(struct mfc_ctx *ctx, int profile)
+ static int mfc_enc_querycap(struct file *file, void *priv,
+ 			   struct v4l2_capability *cap)
+ {
+-	strncpy(cap->driver, "MFC", sizeof(cap->driver) - 1);
+-	strncpy(cap->card, "encoder", sizeof(cap->card) - 1);
++	strscpy_pad(cap->driver, "MFC", sizeof(cap->driver));
++	strscpy_pad(cap->card, "encoder", sizeof(cap->card));
+ 
+ 	return 0;
+ }
+@@ -1001,11 +1001,11 @@ static int mfc_enc_streamoff(struct file *file, void *priv,
+ }
+ 
+ /* Query a ctrl */
+-static int mfc_enc_queryctrl(struct file *file, void *priv,
+-			    struct v4l2_queryctrl *qc)
++static int mfc_enc_query_ext_ctrl(struct file *file, void *priv,
++				  struct v4l2_query_ext_ctrl *qc)
+ {
+ 	struct mfc_dev *dev = video_drvdata(file);
+-	struct v4l2_queryctrl *c;
++	struct v4l2_query_ext_ctrl *c;
+ 
+ 	c = __mfc_enc_get_ctrl(qc->id);
+ 	if (!c) {
+@@ -1014,6 +1014,18 @@ static int mfc_enc_queryctrl(struct file *file, void *priv,
+ 	}
+ 
+ 	*qc = *c;
++	qc->elems = 1;
++	switch (qc->type) {
++	case V4L2_CTRL_TYPE_INTEGER64:
++		qc->elem_size = sizeof(s64);
++		break;
++	case V4L2_CTRL_TYPE_STRING:
++		qc->elem_size = qc->maximum + 1;
++		break;
++	default:
++		qc->elem_size = sizeof(s32);
++		break;
++	}
+ 	return 0;
+ }
+ 
+@@ -1157,19 +1169,6 @@ static int __mfc_enc_get_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl
+ 	return ret;
+ }
+ 
+-static int mfc_enc_g_ctrl(struct file *file, void *priv,
+-			 struct v4l2_control *ctrl)
+-{
+-	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
+-	int ret = 0;
+-
+-	mfc_debug_enter();
+-	ret = __mfc_enc_get_ctrl_val(ctx, ctrl);
+-	mfc_debug_leave();
+-
+-	return ret;
+-}
+-
+ static inline int __mfc_enc_h264_level(enum v4l2_mpeg_video_h264_level lvl)
+ {
+ 	static unsigned int t[V4L2_MPEG_VIDEO_H264_LEVEL_5_2 + 1] = {
+@@ -2186,25 +2185,6 @@ static int __mfc_enc_set_ctrl_val(struct mfc_ctx *ctx, struct v4l2_control *ctrl
+ 	return ret;
+ }
+ 
+-static int mfc_enc_s_ctrl(struct file *file, void *priv,
+-			 struct v4l2_control *ctrl)
+-{
+-	struct mfc_ctx *ctx = fh_to_mfc_ctx(file->private_data);
+-	int ret = 0;
+-
+-	mfc_debug_enter();
+-
+-	ret = __mfc_enc_check_ctrl_val(ctx, ctrl);
+-	if (ret != 0)
+-		return ret;
+-
+-	ret = __mfc_enc_set_ctrl_val(ctx, ctrl);
+-
+-	mfc_debug_leave();
+-
+-	return ret;
+-}
+-
+ static int mfc_enc_g_ext_ctrls(struct file *file, void *priv,
+ 			      struct v4l2_ext_controls *f)
+ {
+@@ -2214,7 +2194,9 @@ static int mfc_enc_g_ext_ctrls(struct file *file, void *priv,
+ 	int i;
+ 	int ret = 0;
+ 
+-	if (f->which != V4L2_CTRL_CLASS_CODEC)
++	if (f->which != V4L2_CTRL_CLASS_CODEC &&
++	    f->which != V4L2_CTRL_CLASS_USER &&
++	    f->which != V4L2_CTRL_WHICH_CUR_VAL)
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < f->count; i++) {
+@@ -2246,7 +2228,9 @@ static int mfc_enc_s_ext_ctrls(struct file *file, void *priv,
+ 	int i;
+ 	int ret = 0;
+ 
+-	if (f->which != V4L2_CTRL_CLASS_CODEC)
++	if (f->which != V4L2_CTRL_CLASS_CODEC &&
++	    f->which != V4L2_CTRL_CLASS_USER &&
++	    f->which != V4L2_CTRL_WHICH_CUR_VAL)
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < f->count; i++) {
+@@ -2261,7 +2245,7 @@ static int mfc_enc_s_ext_ctrls(struct file *file, void *priv,
+ 			break;
+ 		}
+ 
+-		ret = __mfc_enc_set_param(ctx, &ctrl);
++		ret = __mfc_enc_set_ctrl_val(ctx, &ctrl);
+ 		if (ret != 0) {
+ 			f->error_idx = i;
+ 			break;
+@@ -2283,7 +2267,9 @@ static int mfc_enc_try_ext_ctrls(struct file *file, void *priv,
+ 	int i;
+ 	int ret = 0;
+ 
+-	if (f->which != V4L2_CTRL_CLASS_CODEC)
++	if (f->which != V4L2_CTRL_CLASS_CODEC &&
++	    f->which != V4L2_CTRL_CLASS_USER &&
++	    f->which != V4L2_CTRL_WHICH_CUR_VAL)
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < f->count; i++) {
+@@ -2322,9 +2308,7 @@ static const struct v4l2_ioctl_ops mfc_enc_ioctl_ops = {
+ 	.vidioc_dqbuf			= mfc_enc_dqbuf,
+ 	.vidioc_streamon		= mfc_enc_streamon,
+ 	.vidioc_streamoff		= mfc_enc_streamoff,
+-	.vidioc_queryctrl		= mfc_enc_queryctrl,
+-	.vidioc_g_ctrl			= mfc_enc_g_ctrl,
+-	.vidioc_s_ctrl			= mfc_enc_s_ctrl,
++	.vidioc_query_ext_ctrl		= mfc_enc_query_ext_ctrl,
+ 	.vidioc_g_ext_ctrls		= mfc_enc_g_ext_ctrls,
+ 	.vidioc_s_ext_ctrls		= mfc_enc_s_ext_ctrls,
+ 	.vidioc_try_ext_ctrls		= mfc_enc_try_ext_ctrls,
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_vb2.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_vb2.c
+index 6890213f28dc..471c46a5d99a 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_vb2.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_enc_vb2.c
+@@ -105,22 +105,6 @@ static int mfc_enc_queue_setup(struct vb2_queue *vq,
+ 	return 0;
+ }
+ 
+-static void mfc_enc_unlock(struct vb2_queue *q)
+-{
+-	struct mfc_ctx *ctx = q->drv_priv;
+-	struct mfc_dev *dev = ctx->dev;
+-
+-	mutex_unlock(&dev->mfc_mutex);
+-}
+-
+-static void mfc_enc_lock(struct vb2_queue *q)
+-{
+-	struct mfc_ctx *ctx = q->drv_priv;
+-	struct mfc_dev *dev = ctx->dev;
+-
+-	mutex_lock(&dev->mfc_mutex);
+-}
+-
+ static int mfc_enc_buf_init(struct vb2_buffer *vb)
+ {
+ 	struct vb2_queue *vq = vb->vb2_queue;
+@@ -430,8 +414,6 @@ static void mfc_enc_buf_queue(struct vb2_buffer *vb)
+ 
+ struct vb2_ops mfc_enc_qops = {
+ 	.queue_setup		= mfc_enc_queue_setup,
+-	.wait_prepare		= mfc_enc_unlock,
+-	.wait_finish		= mfc_enc_lock,
+ 	.buf_init		= mfc_enc_buf_init,
+ 	.buf_prepare		= mfc_enc_buf_prepare,
+ 	.buf_finish		= mfc_enc_buf_finish,
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_mem.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_mem.c
+index 2b4705d9dba5..f6aefa857533 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_mem.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_mem.c
+@@ -132,7 +132,7 @@ static int mfc_mem_dma_heap_alloc(struct mfc_dev *dev,
+ 	}
+ 
+ 	special_buf->daddr = sg_dma_address(special_buf->sgt->sgl);
+-	if (IS_ERR_VALUE(special_buf->daddr)) {
++	if (dma_mapping_error(dev->device, special_buf->daddr)) {
+ 		mfc_dev_err("Failed to get iova (err 0x%p)\n",
+ 				&special_buf->daddr);
+ 		goto err_daddr;
+@@ -283,31 +283,31 @@ int mfc_bufcon_get_daddr(struct mfc_ctx *ctx, struct mfc_buf *mfc_buf,
+ 		}
+ 
+ 		mfc_buf->dmabufs[j][plane] = dmabuf_container_get_buffer(bufcon_dmabuf, i);
+-		if (IS_ERR(mfc_buf->dmabufs[i][plane])) {
++		if (IS_ERR(mfc_buf->dmabufs[j][plane])) {
+ 			snprintf(dev->dev_crash_info, MFC_CRASH_INFO_LEN,
+ 				"[BUFCON] Failed to get dma_buf (err %ld)",
+-				PTR_ERR(mfc_buf->dmabufs[i][plane]));
++				PTR_ERR(mfc_buf->dmabufs[j][plane]));
+ 			mfc_ctx_err("%s", dev->dev_crash_info);
+ 			call_dop(dev, dump_and_stop_debug_mode, dev);
+ 			goto err_get_daddr;
+ 		}
+ 
+-		mfc_buf->attachments[j][plane] = dma_buf_attach(mfc_buf->dmabufs[i][plane], dev->device);
+-		if (IS_ERR(mfc_buf->attachments[i][plane])) {
++		mfc_buf->attachments[j][plane] = dma_buf_attach(mfc_buf->dmabufs[j][plane], dev->device);
++		if (IS_ERR(mfc_buf->attachments[j][plane])) {
+ 			snprintf(dev->dev_crash_info, MFC_CRASH_INFO_LEN,
+ 				"[BUFCON] Failed to get dma_buf_attach (err %ld)",
+-				PTR_ERR(mfc_buf->attachments[i][plane]));
++				PTR_ERR(mfc_buf->attachments[j][plane]));
+ 			mfc_ctx_err("%s", dev->dev_crash_info);
+ 			call_dop(dev, dump_and_stop_debug_mode, dev);
+ 			goto err_get_daddr;
+ 		}
+ 
+-		mfc_buf->addr[j][plane] = ion_iovmm_map(mfc_buf->attachments[i][plane], 0,
++		mfc_buf->addr[j][plane] = ion_iovmm_map(mfc_buf->attachments[j][plane], 0,
+ 				raw->plane_size[plane], DMA_BIDIRECTIONAL, 0);
+-		if (IS_ERR_VALUE(mfc_buf->addr[i][plane])) {
++		if (IS_ERR_VALUE(mfc_buf->addr[j][plane])) {
+ 			snprintf(dev->dev_crash_info, MFC_CRASH_INFO_LEN,
+ 				"[BUFCON] Failed to allocate iova (err %pa)",
+-				&mfc_buf->addr[i][plane]);
++				&mfc_buf->addr[j][plane]);
+ 			mfc_ctx_err("%s", dev->dev_crash_info);
+ 			call_dop(dev, dump_and_stop_debug_mode, dev);
+ 			goto err_get_daddr;
+@@ -360,6 +360,7 @@ void mfc_put_iovmm(struct mfc_ctx *ctx, struct dpb_table *dpb, int num_planes, i
+ 		dpb[index].addr[i] = 0;
+ 		dpb[index].attach[i] = NULL;
+ 		dpb[index].dmabufs[i] = NULL;
++		dpb[index].sgt[i] = NULL;
+ 	}
+ 
+ 	dpb[index].new_fd = -1;
+@@ -532,6 +533,7 @@ int mfc_iommu_map_firmware(struct mfc_core *core, struct mfc_special_buf *fw_buf
+ 	struct device_node *node = core->device->of_node;
+ 	dma_addr_t reserved_base;
+ 	const __be32 *prop;
++	ssize_t mapped;
+ 
+ 	prop = of_get_property(node, "samsung,iommu-reserved-map", NULL);
+ 	if (!prop) {
+@@ -541,16 +543,17 @@ int mfc_iommu_map_firmware(struct mfc_core *core, struct mfc_special_buf *fw_buf
+ 
+ 	reserved_base = of_read_number(prop, of_n_addr_cells(node));
+ 
+-	fw_buf->map_size = iommu_map_sg(core->domain, reserved_base,
++	mapped = iommu_map_sg(core->domain, reserved_base,
+ 			fw_buf->sgt->sgl,
+ 			fw_buf->sgt->orig_nents,
+ 			IOMMU_READ|IOMMU_WRITE,
+ 			GFP_KERNEL);
+-	if (!fw_buf->map_size) {
++	if (mapped <= 0) {
+ 		mfc_core_err("Failed to map iova (err VA: %pad, PA: %pap)\n",
+ 				&reserved_base, &fw_buf->paddr);
+-		return -ENOMEM;
++		return mapped ? (int)mapped : -ENOMEM;
+ 	}
++	fw_buf->map_size = mapped;
+ 
+ 	fw_buf->daddr = reserved_base;
+ 
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c
+index b2125c0c0f79..54f734bc2991 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_rm.c
+@@ -937,7 +937,7 @@ void mfc_rm_load_balancing(struct mfc_ctx *ctx, int load_add)
+ 	spin_unlock_irqrestore(&dev->ctx_list_lock, flags);
+ 
+ 	if (dev->move_ctx_cnt)
+-		queue_work(dev->migration_wq, &dev->migration_work);
++		mfc_queue_work(&dev->migration_wq, &dev->migration_work);
+ 
+ 	return;
+ }
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c
+index eb70c71009ed..91489eac547f 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/mfc/mfc_utils.c
+@@ -685,7 +685,7 @@ void mfc_calc_base_addr(struct mfc_ctx *ctx, struct vb2_buffer *vb,
+ 
+ void mfc_core_meerkat_tick(struct timer_list *t)
+ {
+-	struct mfc_core *core = from_timer(core, t, meerkat_timer);
++	struct mfc_core *core = timer_container_of(core, t, meerkat_timer);
+ 
+ 	mfc_core_debug(5, "meerkat is ticking!\n");
+ 
+@@ -709,7 +709,7 @@ void mfc_core_meerkat_tick(struct timer_list *t)
+ 		 * reset the MFC. */
+ 		mfc_core_err("[%d] Time out during waiting for HW\n",
+ 				atomic_read(&core->meerkat_tick_cnt));
+-		queue_work(core->meerkat_wq, &core->meerkat_work);
++		mfc_queue_work(&core->meerkat_wq, &core->meerkat_work);
+ 	}
+ 
+ 	mod_timer(&core->meerkat_timer, jiffies + msecs_to_jiffies(MEERKAT_TICK_INTERVAL));
+@@ -751,7 +751,7 @@ void mfc_core_meerkat_reset_tick(struct mfc_core *core)
+ 
+ void mfc_core_idle_checker(struct timer_list *t)
+ {
+-	struct mfc_core *core = from_timer(core, t, mfc_idle_timer);
++	struct mfc_core *core = timer_container_of(core, t, mfc_idle_timer);
+ 	struct mfc_dev *dev = core->dev;
+ 
+ 	mfc_core_debug(5, "[MFCIDLE] MFC HW idle checker is ticking!\n");
+@@ -785,6 +785,6 @@ void mfc_core_idle_checker(struct timer_list *t)
+ 
+ #ifdef CONFIG_MFC_USE_BUS_DEVFREQ
+ 	mfc_core_change_idle_mode(core, MFC_IDLE_MODE_RUNNING);
+-	queue_work(core->mfc_idle_wq, &core->mfc_idle_work);
++	mfc_queue_work(&core->mfc_idle_wq, &core->mfc_idle_work);
+ #endif
+ }
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-dev.c b/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-dev.c
+index e9b0eb2d6e73..04c2fcbe797a 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-dev.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-dev.c
+@@ -86,7 +86,7 @@ static irqreturn_t exynos_smfc_irq_handler(int irq, void *priv)
+ 
+ 	suspending = !!(smfc->flags & SMFC_DEV_SUSPENDING);
+ 	if (!!(smfc->flags & SMFC_DEV_OTF_EMUMODE))
+-		del_timer(&smfc->timer);
++		timer_delete(&smfc->timer);
+ 	smfc->flags &= ~(SMFC_DEV_RUNNING | SMFC_DEV_OTF_EMUMODE);
+ 
+ 	spin_unlock(&smfc->flag_lock);
+@@ -149,7 +149,7 @@ static irqreturn_t exynos_smfc_irq_handler(int irq, void *priv)
+ 
+ static void smfc_timedout_handler(struct timer_list *arg)
+ {
+-	struct smfc_dev *smfc = from_timer(smfc, arg, timer);
++	struct smfc_dev *smfc = timer_container_of(smfc, arg, timer);
+ 	struct smfc_ctx *ctx;
+ 	unsigned long flags;
+ 	bool suspending;
+@@ -436,8 +436,6 @@ static struct vb2_ops smfc_vb2_ops = {
+ 	.buf_finish	= smfc_vb2_buf_finish,
+ 	.buf_cleanup	= smfc_vb2_buf_cleanup,
+ 	.buf_queue	= smfc_vb2_buf_queue,
+-	.wait_finish	= vb2_ops_wait_finish,
+-	.wait_prepare	= vb2_ops_wait_prepare,
+ 	.stop_streaming	= smfc_vb2_stop_streaming,
+ };
+ 
+@@ -501,9 +499,7 @@ static int exynos_smfc_open(struct file *filp)
+ 		goto err_m2m_ctx_init;
+ 	}
+ 
+-	v4l2_fh_add(&ctx->fh);
+-
+-	filp->private_data = &ctx->fh;
++	v4l2_fh_add(&ctx->fh, filp);
+ 
+ 	if (!IS_ERR(smfc->clk_gate)) {
+ 		ret = clk_prepare(smfc->clk_gate);
+@@ -543,7 +539,7 @@ static int exynos_smfc_open(struct file *filp)
+ err_m2m_ctx_init:
+ 	v4l2_ctrl_handler_free(&ctx->v4l2_ctrlhdlr);
+ err_control:
+-	v4l2_fh_del(&ctx->fh);
++	v4l2_fh_del(&ctx->fh, filp);
+ 	v4l2_fh_exit(&ctx->fh);
+ 	kfree(ctx);
+ 	return ret;
+@@ -555,7 +551,7 @@ static int exynos_smfc_release(struct file *filp)
+ 
+ 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+ 	v4l2_ctrl_handler_free(&ctx->v4l2_ctrlhdlr);
+-	v4l2_fh_del(&ctx->fh);
++	v4l2_fh_del(&ctx->fh, filp);
+ 	v4l2_fh_exit(&ctx->fh);
+ 
+ 	if (!IS_ERR(ctx->smfc->clk_gate)) {
+@@ -614,7 +610,7 @@ static void smfc_m2m_device_run(void *priv)
+ 	unsigned char thumb_quality_factor = ctx->thumb_quality_factor;
+ 	unsigned char enable_hwfc = ctx->enable_hwfc;
+ 
+-	ret = in_irq() ? pm_runtime_get(ctx->smfc->dev) : pm_runtime_get_sync(ctx->smfc->dev);
++	ret = in_hardirq() ? pm_runtime_get(ctx->smfc->dev) : pm_runtime_get_sync(ctx->smfc->dev);
+ 	if (ret < 0) {
+ 		pr_err("Failed to enable power\n");
+ 		goto err_pm;
+@@ -714,8 +710,8 @@ static int smfc_init_v4l2(struct device *dev, struct smfc_dev *smfc)
+ 	int ret;
+ 	size_t str_len;
+ 
+-	strncpy(smfc->v4l2_dev.name, "exynos-hwjpeg",
+-		sizeof(smfc->v4l2_dev.name) - 1);
++	strscpy_pad(smfc->v4l2_dev.name, "exynos-hwjpeg",
++		sizeof(smfc->v4l2_dev.name));
+ 	smfc->v4l2_dev.name[sizeof(smfc->v4l2_dev.name) - 1] = '\0';
+ 
+ 	ret = v4l2_device_register(dev, &smfc->v4l2_dev);
+@@ -733,7 +729,7 @@ static int smfc_init_v4l2(struct device *dev, struct smfc_dev *smfc)
+ 
+ 	str_len = sizeof(smfc->videodev->name);
+ 	if (smfc->device_id < 0) {
+-		strncpy(smfc->videodev->name, MODULE_NAME, str_len);
++		strscpy_pad(smfc->videodev->name, MODULE_NAME, str_len);
+ 		smfc->videodev->name[str_len - 1] = '\0';
+ 	} else {
+ 		scnprintf(smfc->videodev->name, str_len,
+@@ -1152,5 +1148,5 @@ MODULE_SOFTDEP("pre: exynos_devfreq");
+ 
+ MODULE_AUTHOR("Cho KyongHo <pullip.cho@samsung.com>");
+ MODULE_DESCRIPTION("Exynos Still MFC(JPEG) V4L2 Driver");
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_LICENSE("GPL");
+diff --git a/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c b/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c
+index 4be5d828bff9..64502df8823e 100644
+--- a/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c
++++ b/google-modules/soc/gs/drivers/media/platform/exynos/smfc/smfc-v4l2-ioctls.c
+@@ -241,7 +241,9 @@ const struct smfc_image_format smfc_image_formats[] = {
+ 	}
+ };
+ 
+-static const struct smfc_image_format *smfc_find_format(struct smfc_dev *smfc, __u32 v4l2_pixfmt)
++static const struct smfc_image_format *smfc_find_format(struct smfc_dev *smfc,
++							__u32 v4l2_pixfmt,
++							enum v4l2_buf_type type)
+ {
+ 	size_t i;
+ 
+@@ -251,13 +253,13 @@ static const struct smfc_image_format *smfc_find_format(struct smfc_dev *smfc, _
+ 
+ 	dev_warn(smfc->dev, "Pixel format '%08X' not found, YUYV is forced.\n", v4l2_pixfmt);
+ 
+-	return V4L2_TYPE_IS_OUTPUT(v4l2_pixfmt) ? SMFC_DEFAULT_OUTPUT_FORMAT
+-						: SMFC_DEFAULT_CAPTURE_FORMAT;
++	return V4L2_TYPE_IS_OUTPUT(type) ? SMFC_DEFAULT_OUTPUT_FORMAT
++					 : SMFC_DEFAULT_CAPTURE_FORMAT;
+ }
+ 
+ static const char *buf_type_name(__u32 type)
+ {
+-	return V4L2_TYPE_IS_OUTPUT(type) ? "capture" : "output";
++	return V4L2_TYPE_IS_OUTPUT(type) ? "output" : "capture";
+ }
+ 
+ static int smfc_s_ctrl(struct v4l2_ctrl *ctrl)
+@@ -398,7 +400,7 @@ int smfc_init_controls(struct smfc_dev *smfc, struct v4l2_ctrl_handler *hdlr)
+ 	ctrlcfg.step = 1;
+ 	ctrlcfg.def = 50;
+ 	if (!v4l2_ctrl_new_custom(hdlr, &ctrlcfg, NULL)) {
+-		msg = "secondary quality factor";
++		msg = "HWFC enable";
+ 		goto err;
+ 	}
+ 
+@@ -412,7 +414,7 @@ int smfc_init_controls(struct smfc_dev *smfc, struct v4l2_ctrl_handler *hdlr)
+ 	ctrlcfg.step = 1;
+ 	ctrlcfg.def = 0;
+ 	if (!v4l2_ctrl_new_custom(hdlr, &ctrlcfg, NULL)) {
+-		msg = "secondary quality factor";
++		msg = "HWFC enable";
+ 		goto err;
+ 	}
+ 
+@@ -471,10 +473,10 @@ int smfc_init_controls(struct smfc_dev *smfc, struct v4l2_ctrl_handler *hdlr)
+ 
+ static int smfc_v4l2_querycap(struct file *filp, void *fh, struct v4l2_capability *cap)
+ {
+-	struct smfc_dev *smfc = v4l2_fh_to_smfc_ctx(fh)->smfc;
++	struct smfc_dev *smfc = video_drvdata(filp);
+ 
+-	strncpy(cap->driver, MODULE_NAME, sizeof(cap->driver));
+-	strncpy(cap->bus_info, dev_name(smfc->dev), sizeof(cap->bus_info));
++	strscpy_pad(cap->driver, MODULE_NAME, sizeof(cap->driver));
++	strscpy_pad(cap->bus_info, dev_name(smfc->dev), sizeof(cap->bus_info));
+ 	scnprintf(cap->card, sizeof(cap->card), "Still MFC %02x.%02x.%04x",
+ 		  (smfc->hwver >> 24) & 0xFF, (smfc->hwver >> 16) & 0xFF, smfc->hwver & 0xFFFF);
+ 
+@@ -496,7 +498,7 @@ static int smfc_v4l2_enum_fmt(struct file *filp, void *fh, struct v4l2_fmtdesc *
+ 		return -EINVAL;
+ 
+ 	fmt = &smfc_image_formats[f->index];
+-	strncpy(f->description, fmt->description, sizeof(f->description));
++	strscpy_pad(f->description, fmt->description, sizeof(f->description));
+ 	f->description[sizeof(f->description) - 1] = '\0';
+ 	f->pixelformat = fmt->v4l2_pixfmt;
+ 	if (fmt->bpp_buf[0] == 0)
+@@ -508,7 +510,7 @@ static int smfc_v4l2_enum_fmt(struct file *filp, void *fh, struct v4l2_fmtdesc *
+ static int smfc_v4l2_g_fmt_mplane(struct file *filp, void *fh,
+ 				  struct v4l2_format *f)
+ {
+-	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(fh);
++	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(filp->private_data);
+ 
+ 	f->fmt.pix_mp.width = ctx->width;
+ 	f->fmt.pix_mp.height = ctx->height;
+@@ -540,7 +542,7 @@ static int smfc_v4l2_g_fmt_mplane(struct file *filp, void *fh,
+ 
+ static int smfc_v4l2_g_fmt(struct file *filp, void *fh, struct v4l2_format *f)
+ {
+-	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(fh);
++	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(filp->private_data);
+ 
+ 	f->fmt.pix.width = ctx->width;
+ 	f->fmt.pix.height = ctx->height;
+@@ -716,9 +718,10 @@ static bool smfc_v4l2_init_fmt_mplane(const struct smfc_ctx *ctx,
+ 
+ static int smfc_v4l2_try_fmt_mplane(struct file *filp, void *fh, struct v4l2_format *f)
+ {
+-	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(fh);
++	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(filp->private_data);
+ 	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
+-								    f->fmt.pix_mp.pixelformat);
++								    f->fmt.pix_mp.pixelformat,
++								    f->type);
+ 
+ 	return smfc_v4l2_init_fmt_mplane(ctx, smfc_fmt, f->type, &f->fmt.pix_mp) ? 0 : -EINVAL;
+ }
+@@ -763,9 +766,14 @@ static __u32 v4l2_to_multiplane_type(__u32 type)
+ 
+ static int smfc_v4l2_s_fmt_mplane(struct file *filp, void *fh, struct v4l2_format *f)
+ {
+-	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(fh);
++	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(filp->private_data);
+ 	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
+-								    f->fmt.pix_mp.pixelformat);
++								    f->fmt.pix_mp.pixelformat,
++								    f->type);
++	u32 width = ctx->width;
++	u32 height = ctx->height;
++	u32 thumb_width = ctx->thumb_width;
++	u32 thumb_height = ctx->thumb_height;
+ 	int ret = smfc_v4l2_prepare_s_fmt(ctx, smfc_fmt, f->type);
+ 
+ 	if (ret)
+@@ -775,10 +783,24 @@ static int smfc_v4l2_s_fmt_mplane(struct file *filp, void *fh, struct v4l2_forma
+ 		return -EINVAL;
+ 
+ 	if (!is_jpeg(smfc_fmt)) {
+-		ctx->width = SMFC_FMT_MAIN_SIZE(f->fmt.pix_mp.width);
+-		ctx->height = SMFC_FMT_MAIN_SIZE(f->fmt.pix_mp.height);
+-		ctx->thumb_width = SMFC_FMT_SEC_SIZE(f->fmt.pix_mp.width);
+-		ctx->thumb_height = SMFC_FMT_SEC_SIZE(f->fmt.pix_mp.height);
++		width = SMFC_FMT_MAIN_SIZE(f->fmt.pix_mp.width);
++		height = SMFC_FMT_MAIN_SIZE(f->fmt.pix_mp.height);
++		thumb_width = SMFC_FMT_SEC_SIZE(f->fmt.pix_mp.width);
++		thumb_height = SMFC_FMT_SEC_SIZE(f->fmt.pix_mp.height);
++	}
++
++	if (thumb_width && thumb_height &&
++	    !smfc_is_capable(ctx->smfc, V4L2_CAP_EXYNOS_JPEG_B2B_COMPRESSION)) {
++		dev_err(ctx->smfc->dev, "back-to-back mode not supported (ver.%08X)",
++			ctx->smfc->hwver);
++		return -EINVAL;
++	}
++
++	if (!is_jpeg(smfc_fmt)) {
++		ctx->width = width;
++		ctx->height = height;
++		ctx->thumb_width = thumb_width;
++		ctx->thumb_height = thumb_height;
+ 
+ 		memset(&ctx->crop, 0, sizeof(ctx->crop));
+ 
+@@ -786,16 +808,10 @@ static int smfc_v4l2_s_fmt_mplane(struct file *filp, void *fh, struct v4l2_forma
+ 		ctx->crop.height = ctx->height;
+ 	}
+ 
+-	if (ctx->thumb_width && ctx->thumb_height) {
+-		if (!smfc_is_capable(ctx->smfc, V4L2_CAP_EXYNOS_JPEG_B2B_COMPRESSION)) {
+-			dev_err(ctx->smfc->dev, "back-to-back mode not supported (ver.%08X)",
+-				ctx->smfc->hwver);
+-			return -EINVAL;
+-		}
++	if (ctx->thumb_width && ctx->thumb_height)
+ 		ctx->flags |= SMFC_CTX_B2B_COMPRESS;
+-	} else {
++	else
+ 		ctx->flags &= ~SMFC_CTX_B2B_COMPRESS;
+-	}
+ 
+ 	if (f->fmt.pix_mp.pixelformat != V4L2_PIX_FMT_JPEG)
+ 		ctx->img_fmt = smfc_fmt;
+@@ -842,18 +858,20 @@ static bool smfc_v4l2_init_fmt(const struct smfc_ctx *ctx,
+ 
+ static int smfc_v4l2_try_fmt(struct file *filp, void *fh, struct v4l2_format *f)
+ {
+-	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(fh);
++	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(filp->private_data);
+ 	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
+-								    f->fmt.pix.pixelformat);
++								    f->fmt.pix.pixelformat,
++								    f->type);
+ 
+ 	return smfc_v4l2_init_fmt(ctx, smfc_fmt, f->type, &f->fmt.pix) ? 0 : -EINVAL;
+ }
+ 
+ static int smfc_v4l2_s_fmt(struct file *filp, void *fh, struct v4l2_format *f)
+ {
+-	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(fh);
++	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(filp->private_data);
+ 	const struct smfc_image_format *smfc_fmt = smfc_find_format(ctx->smfc,
+-								    f->fmt.pix.pixelformat);
++								    f->fmt.pix.pixelformat,
++								    f->type);
+ 	int ret = smfc_v4l2_prepare_s_fmt(ctx, smfc_fmt, f->type);
+ 
+ 	if (ret)
+@@ -883,7 +901,7 @@ static int smfc_v4l2_s_fmt(struct file *filp, void *fh, struct v4l2_format *f)
+ 
+ static int smfc_v4l2_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
+ {
+-	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(fh);
++	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(file->private_data);
+ 	unsigned int i;
+ 	int ret = 0;
+ 
+@@ -922,23 +940,30 @@ static int v4l2_smfc_qbuf(struct file *file, void *priv, struct v4l2_buffer *buf
+ {
+ 	struct smfc_ctx *ctx = v4l2_fh_to_smfc_ctx(file->private_data);
+ 	struct vb2_queue *vq;
+-	unsigned int index;
++	struct vb2_v4l2_buffer *vbuf;
++	struct v4l2_m2m_buffer *mbuf;
++	struct vb2_smfc_buffer *sbuf;
++	unsigned int plane;
+ 
+ 	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, buf->type);
++	if (!vq)
++		return -EINVAL;
+ 
+-	if (vb2_get_num_buffers(vq) > SMFC_MAX_PLANES) {
++	if (buf->index >= vb2_get_num_buffers(vq) || !vq->bufs[buf->index])
+ 		return -EINVAL;
+-	}
+ 
+-	for (index = 0; index < vb2_get_num_buffers(vq); index++) {
+-		struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vq->bufs[index]);
+-		struct v4l2_m2m_buffer *mbuf = container_of(vbuf, typeof(*mbuf), vb);
+-		struct vb2_smfc_buffer *sbuf = container_of(mbuf, typeof(*sbuf), mb);
++	vbuf = to_vb2_v4l2_buffer(vq->bufs[buf->index]);
++	mbuf = container_of(vbuf, typeof(*mbuf), vb);
++	sbuf = container_of(mbuf, typeof(*sbuf), mb);
++
++	memset(sbuf->offset, 0, sizeof(sbuf->offset));
++
++	if (!V4L2_TYPE_IS_OUTPUT(buf->type) && V4L2_TYPE_IS_MULTIPLANAR(buf->type)) {
++		if (!buf->m.planes || buf->length > SMFC_MAX_PLANES)
++			return -EINVAL;
+ 
+-		if (!V4L2_TYPE_IS_OUTPUT(buf->type) && V4L2_TYPE_IS_MULTIPLANAR(buf->type))
+-			sbuf->offset[index] = buf->m.planes[index].data_offset;
+-		else
+-			sbuf->offset[index] = 0;
++		for (plane = 0; plane < buf->length; plane++)
++			sbuf->offset[plane] = buf->m.planes[plane].data_offset;
+ 	}
+ 
+ 	return v4l2_m2m_qbuf(file, ctx->fh.m2m_ctx, buf);

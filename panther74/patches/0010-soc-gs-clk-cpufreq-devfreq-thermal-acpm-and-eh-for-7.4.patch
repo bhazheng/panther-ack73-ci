@@ -1,0 +1,3698 @@
+From fd4df66630141c99e6b67b62a6a6c9fa37567109 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:39 +0700
+Subject: [PATCH] soc: gs: port clock, cpufreq, devfreq, thermal, ACPM, and EH
+ to 7.4
+
+Port GS201 clock, MCT, Exynos ACME cpufreq, devfreq, memlat monitors,
+GS ACPM thermal plugin separation, BTS, SLC PT, and Emerald Hill on-demand
+power control to Linux 7.4.
+---
+ .../soc/gs/drivers/bts/exynos-bts.c           | 116 +++--
+ .../soc/gs/drivers/clk/gs/composite.c         |  47 +-
+ .../soc/gs/drivers/clocksource/exynos_mct.c   |  37 +-
+ .../soc/gs/drivers/cpufreq/exynos-acme.c      |  75 +++-
+ .../drivers/devfreq/google/arm-memlat-mon.c   | 148 +++++--
+ .../drivers/devfreq/google/governor_memlat.c  |  73 ++--
+ .../drivers/devfreq/google/governor_memlat.h  |   2 +
+ .../google/governor_simpleinteractive.c       |  35 +-
+ .../gs/drivers/devfreq/google/gs-devfreq.c    | 272 +++++++-----
+ .../drivers/devfreq/google/memlat-devfreq.c   |  82 +++-
+ .../soc/gs/drivers/soc/google/acpm/acpm.c     |  15 +-
+ .../soc/gs/drivers/soc/google/acpm/acpm_ipc.c |  80 ++--
+ .../gs/drivers/soc/google/eh/eh_internal.h    |   6 +
+ .../soc/gs/drivers/soc/google/eh/eh_main.c    | 410 +++++++++++-------
+ .../soc/gs/drivers/soc/google/pt/pt.c         |  39 +-
+ .../soc/gs/drivers/soc/google/pt/slc_acpm.c   |  28 +-
+ .../soc/gs/drivers/soc/google/pt/slc_pmon.c   |  11 +-
+ .../thermal/google/gs101_spmic_thermal.c      |  42 +-
+ .../thermal/google/s2mpg13_spmic_thermal.c    |  10 +-
+ .../soc/gs/drivers/thermal/samsung/Kconfig    |   2 +-
+ .../thermal/samsung/exynos_cpu_cooling.c      |  35 +-
+ .../gs/drivers/thermal/samsung/gpu_cooling.c  |  15 +-
+ .../gs/drivers/thermal/samsung/gs_tmu_v2.c    |  16 +-
+ .../gs/drivers/thermal/samsung/isp_cooling.c  |   1 +
+ 24 files changed, 1052 insertions(+), 545 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/bts/exynos-bts.c b/google-modules/soc/gs/drivers/bts/exynos-bts.c
+index 6f0090bfce63..effbf906d3ce 100644
+--- a/google-modules/soc/gs/drivers/bts/exynos-bts.c
++++ b/google-modules/soc/gs/drivers/bts/exynos-bts.c
+@@ -53,6 +53,7 @@ static struct pm_qos_request exynos_int_qos;
+ #endif
+ 
+ static struct bts_device *btsdev;
++static struct dentry *bts_debugfs_dir;
+ 
+ static unsigned int bus1_to_int_freq(unsigned int freq)
+ {
+@@ -184,7 +185,7 @@ static void bts_set(unsigned int scen, unsigned int index)
+ 	struct bts_info *info = btsdev->bts_list;
+ 	int ret;
+ 
+-	if (!info[index].ops->set_bts || !info[index].pd_on)
++	if (!info[index].ops->set_bts || !info[index].pd_on || !info[index].stat)
+ 		return;
+ 
+ 	/* Check scenario set exists */
+@@ -231,7 +232,7 @@ int bts_get_bwindex(const char *name)
+ 
+ 	spin_lock(&btsdev->lock);
+ 
+-	for (index = 0; bw[index].name && (index < btsdev->num_bts);
++	for (index = 0; (index < btsdev->num_bts) && bw[index].name;
+ 	     index++) {
+ 		if (!strcmp(bw[index].name, name)) {
+ 			ret = index;
+@@ -428,7 +429,7 @@ EXPORT_SYMBOL_GPL(bts_del_scenario);
+ static int exynos_bts_hwstatus_open_show(struct seq_file *buf, void *d)
+ {
+ 	struct bts_info info;
+-	struct bts_stat stat;
++	struct bts_stat stat = {};
+ 	int ret, i;
+ 
+ 	/* Check BTS setting */
+@@ -439,8 +440,10 @@ static int exynos_bts_hwstatus_open_show(struct seq_file *buf, void *d)
+ 			continue;
+ 		if (!info.pd_on)
+ 			continue;
+-		if (info.type == SCI_BTS)
++		if (info.type == SCI_BTS && info.stat)
+ 			stat = *info.stat;
++		else
++			memset(&stat, 0, sizeof(stat));
+ 
+ 		if (!info.ops->get_bts)
+ 			continue;
+@@ -486,8 +489,8 @@ static int exynos_bts_bw_open_show(struct seq_file *buf, void *d)
+ 	int i;
+ 
+ 	rt_mutex_lock(&btsdev->mutex_lock);
+-	for (i = 0; (btsdev->bts_bw[i].name != NULL) &&
+-		(i < btsdev->num_bts); i++) {
++	for (i = 0; (i < btsdev->num_bts) &&
++		(btsdev->bts_bw[i].name != NULL); i++) {
+ 		seq_printf(
+ 			buf,
+ 			"%s:\tRead: %.8u Write: %.8u Peak %.8u RT %.8u\n",
+@@ -518,8 +521,8 @@ static int exynos_bts_bw_hist_open_show(struct seq_file *buf, void *d)
+ 			bw_trip[i]);
+ 	}
+ 	seq_printf(buf, ">%u\n", bw_trip[i - 1]);
+-	for (i = 0; (btsdev->bts_bw[i].name != NULL) &&
+-		(i < btsdev->num_bts); i++) {
++	for (i = 0; (i < btsdev->num_bts) &&
++		(btsdev->bts_bw[i].name != NULL); i++) {
+ 		seq_printf(
+ 			buf,
+ 			"%s:\t",
+@@ -541,8 +544,8 @@ static int exynos_bts_bw_hist_open_show(struct seq_file *buf, void *d)
+ 	}
+ 	seq_printf(buf, ">%u\n", bw_trip[i - 1]);
+ 
+-	for (i = 0; (btsdev->bts_bw[i].name != NULL) &&
+-		(i < btsdev->num_bts); i++) {
++	for (i = 0; (i < btsdev->num_bts) &&
++		(btsdev->bts_bw[i].name != NULL); i++) {
+ 		seq_printf(
+ 			buf,
+ 			"%s:\t",
+@@ -564,8 +567,8 @@ static int exynos_bts_bw_hist_open_show(struct seq_file *buf, void *d)
+ 			bw_trip[i]);
+ 	}
+ 	seq_printf(buf, ">%u\n", bw_trip[i - 1]);
+-	for (i = 0; (btsdev->bts_bw[i].name != NULL) &&
+-		(i < btsdev->num_bts); i++) {
++	for (i = 0; (i < btsdev->num_bts) &&
++		(btsdev->bts_bw[i].name != NULL); i++) {
+ 		seq_printf(
+ 			buf,
+ 			"%s:\t",
+@@ -587,8 +590,8 @@ static int exynos_bts_bw_hist_open_show(struct seq_file *buf, void *d)
+ 	}
+ 	seq_printf(buf, ">%u\n", bw_trip[i - 1]);
+ 
+-	for (i = 0; (btsdev->bts_bw[i].name != NULL) &&
+-		(i < btsdev->num_bts); i++) {
++	for (i = 0; (i < btsdev->num_bts) &&
++		(btsdev->bts_bw[i].name != NULL); i++) {
+ 		seq_printf(
+ 			buf,
+ 			"%s:\t",
+@@ -629,8 +632,8 @@ static ssize_t bts_stats_show(struct device *dev, struct device_attribute *attr,
+ 	}
+ 	ret += scnprintf(buf + ret, PAGE_SIZE - ret, ">%u\n", bw_trip[i - 1]);
+ 
+-	for (i = 0; (btsdev->bts_bw[i].name != NULL) &&
+-		(i < btsdev->num_bts); i++) {
++	for (i = 0; (i < btsdev->num_bts) &&
++		(btsdev->bts_bw[i].name != NULL); i++) {
+ 		ret += scnprintf(
+ 			buf + ret,
+ 			PAGE_SIZE - ret,
+@@ -657,8 +660,8 @@ static ssize_t bts_stats_show(struct device *dev, struct device_attribute *attr,
+ 	}
+ 	ret += scnprintf(buf + ret, PAGE_SIZE - ret, ">%u\n", bw_trip[i - 1]);
+ 
+-	for (i = 0; (btsdev->bts_bw[i].name != NULL) &&
+-		(i < btsdev->num_bts); i++) {
++	for (i = 0; (i < btsdev->num_bts) &&
++		(btsdev->bts_bw[i].name != NULL); i++) {
+ 		ret += scnprintf(
+ 			buf + ret,
+ 			PAGE_SIZE - ret,
+@@ -728,7 +731,7 @@ static ssize_t exynos_bts_scenario_write(struct file *file,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (scen >= btsdev->num_scen) {
++	if (scen < 0 || scen >= btsdev->num_scen) {
+ 		pr_err("%s: Index should be in range of (0 ~ %d). input=(%d)\n",
+ 		       __func__, btsdev->num_scen - 1, scen);
+ 		return -EINVAL;
+@@ -745,7 +748,7 @@ static ssize_t exynos_bts_scenario_write(struct file *file,
+ static int exynos_bts_qos_open_show(struct seq_file *buf, void *d)
+ {
+ 	struct bts_info *info = btsdev->bts_list;
+-	struct bts_stat stat;
++	struct bts_stat stat = {};
+ 	int ret, i;
+ 
+ 	for (i = 0; i < btsdev->num_bts; i++) {
+@@ -755,8 +758,10 @@ static int exynos_bts_qos_open_show(struct seq_file *buf, void *d)
+ 		spin_lock(&btsdev->lock);
+ 
+ 		if (info[i].pd_on) {
+-			if (info[i].type == SCI_BTS)
++			if (info[i].type == SCI_BTS && info[i].stat)
+ 				stat = *info[i].stat;
++			else
++				memset(&stat, 0, sizeof(stat));
+ 
+ 			ret = info[i].ops->get_qos(info[i].va_base, &stat);
+ 			if (!stat.bypass)
+@@ -788,7 +793,7 @@ static ssize_t exynos_bts_qos_write(struct file *file,
+ 	ssize_t buf_size;
+ 
+ 	struct bts_info *info = btsdev->bts_list;
+-	struct bts_stat stat;
++	struct bts_stat stat = {};
+ 	int ret, index, bypass, ar, aw;
+ 
+ 	buf_size = simple_write_to_buffer(buf, sizeof(buf) - 1, ppos, user_buf,
+@@ -805,13 +810,13 @@ static ssize_t exynos_bts_qos_write(struct file *file,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (index >= btsdev->num_bts) {
++	if (index < 0 || index >= btsdev->num_bts) {
+ 		pr_err("%s: IP index should be in range of (0~%d). input=(%d)\n",
+ 		       __func__, btsdev->num_bts - 1, index);
+ 		return -EINVAL;
+ 	}
+ 
+-	if (info[index].type == SCI_BTS)
++	if (info[index].type == SCI_BTS && info[index].stat)
+ 		stat = *info[index].stat;
+ 
+ 	if (bypass == 0)
+@@ -878,7 +883,7 @@ static ssize_t exynos_bts_mo_write(struct file *file,
+ 	ssize_t buf_size;
+ 
+ 	struct bts_info *info = btsdev->bts_list;
+-	struct bts_stat stat;
++	struct bts_stat stat = {};
+ 	int ret, index, rmo, wmo;
+ 
+ 	buf_size = simple_write_to_buffer(buf, sizeof(buf) - 1, ppos, user_buf,
+@@ -895,7 +900,7 @@ static ssize_t exynos_bts_mo_write(struct file *file,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (index >= btsdev->num_bts) {
++	if (index < 0 || index >= btsdev->num_bts) {
+ 		pr_err("%s: IP index should be in range of (0 ~ %d). input=(%d)\n",
+ 		       __func__, btsdev->num_bts - 1, index);
+ 		return -EINVAL;
+@@ -962,7 +967,7 @@ static ssize_t exynos_bts_urgent_write(struct file *file,
+ 	ssize_t buf_size;
+ 
+ 	struct bts_info *info = btsdev->bts_list;
+-	struct bts_stat stat;
++	struct bts_stat stat = {};
+ 	int ret, index, on, th_r, th_w, ex_on;
+ 
+ 	buf_size = simple_write_to_buffer(buf, sizeof(buf) - 1, ppos, user_buf,
+@@ -979,7 +984,7 @@ static ssize_t exynos_bts_urgent_write(struct file *file,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (index >= btsdev->num_bts) {
++	if (index < 0 || index >= btsdev->num_bts) {
+ 		pr_err("%s: IP index should be in range of (0 ~ %d). input=(%d)\n",
+ 		       __func__, btsdev->num_bts - 1, index);
+ 		return -EINVAL;
+@@ -1056,7 +1061,7 @@ static ssize_t exynos_bts_blocking_write(struct file *file,
+ 	ssize_t buf_size;
+ 
+ 	struct bts_info *info = btsdev->bts_list;
+-	struct bts_stat stat;
++	struct bts_stat stat = {};
+ 	int ret, index, on, full_r, full_w, busy_r, busy_w, max0_r, max0_w,
+ 		max1_r, max1_w;
+ 
+@@ -1077,7 +1082,7 @@ static ssize_t exynos_bts_blocking_write(struct file *file,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (index >= btsdev->num_bts) {
++	if (index < 0 || index >= btsdev->num_bts) {
+ 		pr_err("%s: IP index should be in range of (0 ~ %d). input=(%d)\n",
+ 		       __func__, btsdev->num_bts - 1, index);
+ 		return -EINVAL;
+@@ -1223,14 +1228,14 @@ static ssize_t exynos_bts_vc_write(struct file *file,
+ 			continue;
+ 		if (!info.ops->set_vc)
+ 			continue;
+-		if (cnt == vc_num)
+-			break;
++		if (cnt == vc_num) {
++			info.ops->set_vc(info.va_base, value);
++			return buf_size;
++		}
+ 		cnt++;
+ 	}
+ 
+-	info.ops->set_vc(info.va_base, value);
+-
+-	return buf_size;
++	return -EINVAL;
+ }
+ 
+ static const struct file_operations debug_bts_hwstatus_fops = {
+@@ -1318,6 +1323,8 @@ int exynos_bts_debugfs_init(void)
+ 	if (IS_ERR(den))
+ 		return -ENOMEM;
+ 
++	bts_debugfs_dir = den;
++
+ 	debugfs_create_file("status", 0440, den, NULL,
+ 			    &debug_bts_hwstatus_fops);
+ 	debugfs_create_file("scenario", 0440, den, NULL,
+@@ -1335,12 +1342,12 @@ int exynos_bts_debugfs_init(void)
+ 	return 0;
+ }
+ 
+-static int exynos_bts_syscore_suspend(void)
++static int exynos_bts_syscore_suspend(void *data)
+ {
+ 	return 0;
+ }
+ 
+-static void exynos_bts_syscore_resume(void)
++static void exynos_bts_syscore_resume(void *data)
+ {
+ 	struct bts_info *info = btsdev->bts_list;
+ 	unsigned int i;
+@@ -1355,11 +1362,15 @@ static void exynos_bts_syscore_resume(void)
+ }
+ 
+ /* Syscore operation */
+-static struct syscore_ops exynos_bts_syscore_ops = {
++static const struct syscore_ops exynos_bts_syscore_ops = {
+ 	.suspend = exynos_bts_syscore_suspend,
+ 	.resume = exynos_bts_syscore_resume,
+ };
+ 
++static struct syscore exynos_bts_syscore = {
++	.ops = &exynos_bts_syscore_ops,
++};
++
+ /* BTS Initialize */
+ static int bts_initialize(struct bts_device *data)
+ {
+@@ -1473,7 +1484,7 @@ static int bts_parse_data(struct device_node *np, struct bts_device *data)
+ 
+ 	map_cnt = of_property_count_elems_of_size(np, "bus1_int_map",
+ 						    sizeof(u32));
+-	if (map_cnt <= 0 || map_cnt % NUM_COLS) {
++	if (map_cnt <= 0 || map_cnt % NUM_COLS || map_cnt > OF_DATA_NUM_MAX) {
+ 		ret = -ENODEV;
+ 		goto err;
+ 	}
+@@ -1594,7 +1605,8 @@ static int bts_parse_data(struct device_node *np, struct bts_device *data)
+ 			if (IS_ERR(info[i].va_base)) {
+ 				dev_err(data->dev,
+ 					"failed to ioremap register\n");
+-				ret = -ENOMEM;
++				ret = PTR_ERR(info[i].va_base);
++				goto err;
+ 			}
+ 			ret = of_address_to_resource(child_np, 1, &res);
+ 			if (!ret) {
+@@ -1604,7 +1616,8 @@ static int bts_parse_data(struct device_node *np, struct bts_device *data)
+ 				if (IS_ERR(info[i].stat->qos_va_base)) {
+ 					dev_err(data->dev,
+ 						"failed to ioremap register\n");
+-					ret = -ENOMEM;
++					ret = PTR_ERR(info[i].stat->qos_va_base);
++					goto err;
+ 				}
+ 			}
+ 		}
+@@ -1702,6 +1715,8 @@ static int bts_probe(struct platform_device *pdev)
+ 	if (strcmp(pdev->name, "exynos-bts")) {
+ 		dev_err(btsdev->dev,
+ 			"failed to get bts data from device tree\n");
++		devm_kfree(&pdev->dev, btsdev);
++		btsdev = NULL;
+ 		return -ENOENT;
+ 	}
+ 
+@@ -1709,7 +1724,8 @@ static int bts_probe(struct platform_device *pdev)
+ 	if (ret) {
+ 		dev_err(btsdev->dev, "failed to parse data (err=%d)\n",
+ 			ret);
+-		devm_kfree(btsdev->dev, btsdev);
++		devm_kfree(&pdev->dev, btsdev);
++		btsdev = NULL;
+ 		return ret;
+ 	}
+ 	spin_lock_init(&btsdev->lock);
+@@ -1720,7 +1736,8 @@ static int bts_probe(struct platform_device *pdev)
+ 	if (ret) {
+ 		dev_err(btsdev->dev, "failed to initialize (err=%d)\n",
+ 			ret);
+-		devm_kfree(btsdev->dev, btsdev);
++		devm_kfree(&pdev->dev, btsdev);
++		btsdev = NULL;
+ 		return ret;
+ 	}
+ 
+@@ -1736,7 +1753,7 @@ static int bts_probe(struct platform_device *pdev)
+ 	if (exynos_bts_debugfs_init())
+ 		dev_err(btsdev->dev, "exynos_bts_debugfs_init failed\n");
+ 
+-	register_syscore_ops(&exynos_bts_syscore_ops);
++	register_syscore(&exynos_bts_syscore);
+ 
+ 	pr_info("%s successfully done.\n", __func__);
+ 
+@@ -1745,7 +1762,18 @@ static int bts_probe(struct platform_device *pdev)
+ 
+ static void bts_remove(struct platform_device *pdev)
+ {
++	unregister_syscore(&exynos_bts_syscore);
++	debugfs_remove_recursive(bts_debugfs_dir);
++	bts_debugfs_dir = NULL;
++#if IS_ENABLED(CONFIG_EXYNOS_PM_QOS)
++	exynos_pm_qos_remove_request(&exynos_mif_qos);
++	exynos_pm_qos_remove_request(&exynos_int_qos);
++#else
++	pm_qos_remove_request(&exynos_mif_qos);
++	pm_qos_remove_request(&exynos_int_qos);
++#endif
+ 	devm_kfree(&pdev->dev, btsdev);
++	btsdev = NULL;
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 
+diff --git a/google-modules/soc/gs/drivers/clk/gs/composite.c b/google-modules/soc/gs/drivers/clk/gs/composite.c
+index 2b6d6d133bd6..6953a5143b66 100644
+--- a/google-modules/soc/gs/drivers/clk/gs/composite.c
++++ b/google-modules/soc/gs/drivers/clk/gs/composite.c
+@@ -222,6 +222,16 @@ static long samsung_pll_round_rate(struct clk_hw *hw,
+ 	return rate_table[i - 1].rate;
+ }
+ 
++static int samsung_pll_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	long rate = samsung_pll_round_rate(hw, req->rate, &req->best_parent_rate);
++
++	if (rate < 0)
++		return rate;
++	req->rate = rate;
++	return 0;
++}
++
+ static int samsung_composite_pll_is_enabled(struct clk_hw *hw)
+ {
+ 	struct samsung_composite_pll *pll = to_comp_pll(hw);
+@@ -462,7 +472,7 @@ static int samsung_pll1460x_set_rate(struct clk_hw *hw, unsigned long drate,
+ static const struct clk_ops samsung_pll145xx_clk_ops = {
+ 	.recalc_rate = samsung_pll145xx_recalc_rate,
+ 	.set_rate = samsung_pll145xx_set_rate,
+-	.round_rate = samsung_pll_round_rate,
++	.determine_rate = samsung_pll_determine_rate,
+ 	.enable = samsung_composite_pll_enable,
+ 	.disable = samsung_composite_pll_disable,
+ 	.is_enabled = samsung_composite_pll_is_enabled,
+@@ -471,7 +481,7 @@ static const struct clk_ops samsung_pll145xx_clk_ops = {
+ static const struct clk_ops samsung_pll1460x_clk_ops = {
+ 	.recalc_rate = samsung_pll1460x_recalc_rate,
+ 	.set_rate = samsung_pll1460x_set_rate,
+-	.round_rate = samsung_pll_round_rate,
++	.determine_rate = samsung_pll_determine_rate,
+ 	.enable = samsung_composite_pll_enable,
+ 	.disable = samsung_composite_pll_disable,
+ 	.is_enabled = samsung_composite_pll_is_enabled,
+@@ -615,7 +625,7 @@ static int samsung_pll255xx_set_rate(struct clk_hw *hw, unsigned long drate,
+ static const struct clk_ops samsung_pll255xx_clk_ops = {
+ 	.recalc_rate = samsung_pll255xx_recalc_rate,
+ 	.set_rate = samsung_pll255xx_set_rate,
+-	.round_rate = samsung_pll_round_rate,
++	.determine_rate = samsung_pll_determine_rate,
+ 	.enable = samsung_composite_pll_enable_onchange,
+ 	.disable = samsung_composite_pll_disable_onchange,
+ 	.is_enabled = samsung_composite_pll_is_enabled,
+@@ -717,7 +727,7 @@ static int samsung_pll2650x_set_rate(struct clk_hw *hw, unsigned long drate,
+ static const struct clk_ops samsung_pll2650x_clk_ops = {
+ 	.recalc_rate = samsung_pll2650x_recalc_rate,
+ 	.set_rate = samsung_pll2650x_set_rate,
+-	.round_rate = samsung_pll_round_rate,
++	.determine_rate = samsung_pll_determine_rate,
+ 	.enable = samsung_composite_pll_enable_onchange,
+ 	.disable = samsung_composite_pll_disable_onchange,
+ 	.is_enabled = samsung_composite_pll_is_enabled,
+@@ -905,6 +915,16 @@ static long samsung_divider_round_rate(struct clk_hw *hw, unsigned long rate,
+ 	return *prate / div;
+ }
+ 
++static int samsung_divider_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	long rate = samsung_divider_round_rate(hw, req->rate, &req->best_parent_rate);
++
++	if (rate < 0)
++		return rate;
++	req->rate = rate;
++	return 0;
++}
++
+ static int samsung_divider_set_rate(struct clk_hw *hw, unsigned long rate,
+ 				unsigned long parent_rate)
+ {
+@@ -954,7 +974,7 @@ static int samsung_divider_set_rate(struct clk_hw *hw, unsigned long rate,
+ 
+ static const struct clk_ops samsung_composite_divider_ops = {
+ 	.recalc_rate = samsung_divider_recalc_rate,
+-	.round_rate = samsung_divider_round_rate,
++	.determine_rate = samsung_divider_determine_rate,
+ 	.set_rate = samsung_divider_set_rate,
+ };
+ 
+@@ -1369,6 +1389,16 @@ long cal_vclk_round_rate(struct clk_hw *hw, unsigned long rate,
+ 	return (long)rate;
+ }
+ 
++static int cal_vclk_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	long rate = cal_vclk_round_rate(hw, req->rate, &req->best_parent_rate);
++
++	if (rate < 0)
++		return rate;
++	req->rate = rate;
++	return 0;
++}
++
+ int cal_vclk_set_rate(struct clk_hw *hw, unsigned long rate,
+ 		unsigned long prate)
+ {
+@@ -1570,19 +1600,19 @@ static const struct clk_ops samsung_vclk_ops = {
+ 	.disable = cal_vclk_disable,
+ 	.is_enabled = cal_vclk_is_enabled,
+ 	.recalc_rate = cal_vclk_recalc_rate,
+-	.round_rate = cal_vclk_round_rate,
++	.determine_rate = cal_vclk_determine_rate,
+ 	.set_rate = cal_vclk_set_rate,
+ };
+ 
+ static const struct clk_ops samsung_vclk_dfs_ops = {
+ 	.recalc_rate = cal_vclk_dfs_recalc_rate,
+-	.round_rate = cal_vclk_round_rate,
++	.determine_rate = cal_vclk_determine_rate,
+ 	.set_rate = cal_vclk_dfs_set_rate,
+ };
+ 
+ static const struct clk_ops samsung_vclk_dfs_sw_ops = {
+ 	.recalc_rate = cal_vclk_dfs_sw_recalc_rate,
+-	.round_rate = cal_vclk_round_rate,
++	.determine_rate = cal_vclk_determine_rate,
+ 	.set_rate = cal_vclk_dfs_set_rate_switch,
+ };
+ 
+@@ -1671,4 +1701,5 @@ void samsung_register_vclk(struct samsung_clk_provider *ctx,
+ 	}
+ }
+ 
++MODULE_DESCRIPTION("Google GS SoC clock controller");
+ MODULE_LICENSE("GPL");
+diff --git a/google-modules/soc/gs/drivers/clocksource/exynos_mct.c b/google-modules/soc/gs/drivers/clocksource/exynos_mct.c
+index 834e2517a38f..e8481ee90a7f 100644
+--- a/google-modules/soc/gs/drivers/clocksource/exynos_mct.c
++++ b/google-modules/soc/gs/drivers/clocksource/exynos_mct.c
+@@ -317,20 +317,26 @@ static irqreturn_t exynos4_mct_comp_isr(int irq, void *dev_id)
+ 
+ 	exynos4_mct_write(0x1, EXYNOS4_MCT_G_INT_CSTAT);
+ 
+-	evt->event_handler(evt);
++	if (evt->event_handler)
++		evt->event_handler(evt);
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
+ static int exynos4_clockevent_init(void)
+ {
++	int ret;
++
+ 	mct_comp_device.cpumask = cpumask_of(0);
+ 	clockevents_config_and_register(&mct_comp_device, clk_rate,
+ 					0xf, 0xffffffff);
+-	if (request_irq(mct_irqs[MCT_G0_IRQ], exynos4_mct_comp_isr,
+-			IRQF_TIMER | IRQF_IRQPOLL, "mct_comp_irq",
+-			&mct_comp_device))
+-		pr_err("%s: request_irq() failed\n", "mct_comp_irq");
++	ret = request_irq(mct_irqs[MCT_G0_IRQ], exynos4_mct_comp_isr,
++			  IRQF_TIMER | IRQF_IRQPOLL, "mct_comp_irq",
++			  &mct_comp_device);
++	if (ret) {
++		pr_err("%s: request_irq() failed (%d)\n", "mct_comp_irq", ret);
++		return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -422,7 +428,8 @@ static irqreturn_t exynos4_mct_tick_isr(int irq, void *dev_id)
+ 	struct clock_event_device *evt = &mevt->evt;
+ 
+ 	exynos4_mct_tick_stop(mevt, 0);
+-	evt->event_handler(evt);
++	if (evt->event_handler)
++		evt->event_handler(evt);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -515,10 +522,15 @@ static int exynos4_timer_resources(struct device_node *np, void __iomem *base)
+ 		     mct_irqs[MCT_L0_IRQ], err);
+ 	} else {
+ 		for_each_possible_cpu(cpu) {
+-			int mct_irq = mct_irqs[MCT_L0_IRQ + cpu];
++			int mct_irq;
+ 			struct mct_clock_event_device *pcpu_mevt =
+ 				per_cpu_ptr(&percpu_mct_tick, cpu);
+ 
++			if (MCT_L0_IRQ + cpu >= MCT_NR_IRQS) {
++				err = -EINVAL;
++				goto out_irq;
++			}
++			mct_irq = mct_irqs[MCT_L0_IRQ + cpu];
+ 			pcpu_mevt->evt.irq = -1;
+ 
+ 			irq_set_status_flags(mct_irq, IRQ_NOAUTOEN);
+@@ -560,6 +572,9 @@ static int exynos4_timer_resources(struct device_node *np, void __iomem *base)
+ 			}
+ 		}
+ 	}
++	clk_disable_unprepare(mct_clk);
++	clk_put(mct_clk);
++	clk_put(tick_clk);
+ 	return err;
+ }
+ 
+@@ -579,8 +594,13 @@ static int mct_init_dt(struct device_node *np, unsigned int int_type)
+ 	 * timer irqs are specified after the four global timer
+ 	 * irqs are specified.
+ 	 */
+-	while (of_irq_parse_one(np, nr_irqs, &irq) == 0)
++	while (of_irq_parse_one(np, nr_irqs, &irq) == 0) {
++		of_node_put(irq.np);
+ 		nr_irqs++;
++	}
++
++	if (nr_irqs > MCT_NR_IRQS)
++		nr_irqs = MCT_NR_IRQS;
+ 
+ 	for (i = MCT_L0_IRQ; i < nr_irqs; i++)
+ 		mct_irqs[i] = irq_of_parse_and_map(np, i);
+@@ -638,4 +658,5 @@ module_platform_driver(exynos4_mct_driver);
+ TIMER_OF_DECLARE(exynos4210, "samsung,exynos4210-mct", mct_init_spi);
+ TIMER_OF_DECLARE(exynos4412, "samsung,exynos4412-mct", mct_init_ppi);
+ #endif
++MODULE_DESCRIPTION("Exynos multi-core timer");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c b/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c
+index e23b0528c8e5..481a9e99a792 100644
+--- a/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c
++++ b/google-modules/soc/gs/drivers/cpufreq/exynos-acme.c
+@@ -286,7 +286,7 @@ static int exynos_cpufreq_verify(struct cpufreq_policy_data *new_policy)
+ 				 domain->min_freq_qos,
+ 				 domain->max_freq_qos);
+ 
+-	ret = cpufreq_frequency_table_verify(new_policy, domain->freq_table);
++	ret = cpufreq_frequency_table_verify(new_policy);
+ 	if (!ret)
+ 		arch_update_hw_pressure(&domain->cpus, new_policy->max);
+ 	return ret;
+@@ -335,10 +335,12 @@ static int exynos_cpufreq_target_index(struct cpufreq_policy *policy,
+ 	int ret = 0;
+ 
+ 	ATRACE_BEGIN(__func__);
+-	if (!domain || !domain->enabled) {
++	if (!domain) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
++	if (!domain->enabled)
++		goto out;
+ 
+ 	target_freq = policy->freq_table[index].frequency;
+ 
+@@ -380,8 +382,8 @@ static int __exynos_cpufreq_suspend(struct cpufreq_policy *policy,
+ 
+ 	freq = domain->resume_freq;
+ 
+-	freq_qos_update_request(policy->min_freq_req, freq);
+-	freq_qos_update_request(policy->max_freq_req, freq);
++	freq_qos_update_request(&policy->min_freq_req, freq);
++	freq_qos_update_request(&policy->max_freq_req, freq);
+ 
+ 	flush_work(update_work);
+ 
+@@ -399,8 +401,8 @@ static int __exynos_cpufreq_resume(struct cpufreq_policy *policy,
+ 	if (!domain)
+ 		return -EINVAL;
+ 
+-	freq_qos_update_request(policy->max_freq_req, domain->max_freq);
+-	freq_qos_update_request(policy->min_freq_req, domain->min_freq);
++	freq_qos_update_request(&policy->max_freq_req, domain->max_freq);
++	freq_qos_update_request(&policy->min_freq_req, domain->min_freq);
+ 
+ 	return 0;
+ }
+@@ -419,19 +421,27 @@ static int exynos_cpufreq_pm_notifier(struct notifier_block *notifier,
+ 	switch (pm_event) {
+ 	case PM_SUSPEND_PREPARE:
+ 		list_for_each_entry_reverse(domain, &domains, list) {
++			int ret;
++
+ 			policy = cpufreq_cpu_get(cpumask_any(&domain->cpus));
+ 			if (!policy)
+ 				continue;
+-			if (__exynos_cpufreq_suspend(policy, domain))
++			ret = __exynos_cpufreq_suspend(policy, domain);
++			cpufreq_cpu_put(policy);
++			if (ret)
+ 				return NOTIFY_BAD;
+ 		}
+ 		break;
+ 	case PM_POST_SUSPEND:
+ 		list_for_each_entry(domain, &domains, list) {
++			int ret;
++
+ 			policy = cpufreq_cpu_get(cpumask_any(&domain->cpus));
+ 			if (!policy)
+ 				continue;
+-			if (__exynos_cpufreq_resume(policy, domain))
++			ret = __exynos_cpufreq_resume(policy, domain);
++			cpufreq_cpu_put(policy);
++			if (ret)
+ 				return NOTIFY_BAD;
+ 		}
+ 		break;
+@@ -456,7 +466,6 @@ static struct cpufreq_driver exynos_driver = {
+ 	.offline	= exynos_cpufreq_offline,
+ 	.suspend	= exynos_cpufreq_suspend,
+ 	.resume		= exynos_cpufreq_resume,
+-	.attr		= cpufreq_generic_attr,
+ };
+ 
+ /*********************************************************************
+@@ -469,9 +478,9 @@ static ssize_t freq_qos_min_show(struct device *dev,
+ 	struct exynos_cpufreq_domain *domain;
+ 
+ 	list_for_each_entry(domain, &domains, list)
+-		count += snprintf(buf + count, 30, "cpu%d: qos_min: %d\n",
+-				  cpumask_first(&domain->cpus),
+-				  domain->user_min_qos_req.pnode.prio);
++		count += sysfs_emit_at(buf, count, "cpu%d: qos_min: %d\n",
++				       cpumask_first(&domain->cpus),
++				       domain->user_min_qos_req.pnode.prio);
+ 	return count;
+ }
+ 
+@@ -483,7 +492,7 @@ static ssize_t freq_qos_min_store(struct device *dev,
+ 	struct exynos_cpufreq_domain *domain;
+ 
+ 	ret = sscanf(buf, "%d %8d", &cpu, &freq);
+-	if (!ret)
++	if (ret != 2)
+ 		return -EINVAL;
+ 
+ 	if (cpu < 0 || cpu >= num_possible_cpus() || freq < 0)
+@@ -505,9 +514,9 @@ static ssize_t freq_qos_max_show(struct device *dev,
+ 	struct exynos_cpufreq_domain *domain;
+ 
+ 	list_for_each_entry(domain, &domains, list)
+-		count += snprintf(buf + count, 30, "cpu%d: qos_max: %d\n",
+-				  cpumask_first(&domain->cpus),
+-				  domain->user_max_qos_req.pnode.prio);
++		count += sysfs_emit_at(buf, count, "cpu%d: qos_max: %d\n",
++				       cpumask_first(&domain->cpus),
++				       domain->user_max_qos_req.pnode.prio);
+ 	return count;
+ }
+ 
+@@ -519,7 +528,7 @@ static ssize_t freq_qos_max_store(struct device *dev,
+ 	struct exynos_cpufreq_domain *domain;
+ 
+ 	ret = sscanf(buf, "%d %8d", &cpu, &freq);
+-	if (!ret)
++	if (ret != 2)
+ 		return -EINVAL;
+ 
+ 	if (cpu < 0 || cpu >= num_possible_cpus() || freq < 0)
+@@ -632,8 +641,11 @@ static int cpufreq_fops_open(struct inode *inode, struct file *filp)
+ 	ret = freq_qos_add_request(fops->freq_constraints, req,
+ 				   fops->req_type,
+ 				   fops->default_value);
+-	if (ret)
++	if (ret) {
++		kfree(req);
++		filp->private_data = NULL;
+ 		return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -724,8 +736,12 @@ static int init_constraint_table_dt(struct exynos_cpufreq_dm *dm,
+ 	size = of_property_count_u32_elems(dn, "table");
+ 	if (size < 0)
+ 		return size;
++	if (size == 0 || (size & 1))
++		return -EINVAL;
+ 
+ 	table_size = size / 2;
++	if (table_size <= 0)
++		return -EINVAL;
+ 	table = kcalloc(table_size, sizeof(*table), GFP_KERNEL);
+ 	if (!table)
+ 		return -ENOMEM;
+@@ -777,7 +793,13 @@ static int dm_scaler(int dm_type, void *devdata, unsigned int target_freq,
+ 		return -ENODEV;
+ 	}
+ 
+-	target_index = cpufreq_frequency_table_target(policy, target_freq, relation);
++	target_index = cpufreq_frequency_table_target(policy, target_freq,
++						      policy->min, policy->max,
++						      relation);
++	if (target_index < 0) {
++		cpufreq_cpu_put(policy);
++		return target_index;
++	}
+ 	target_freq = policy->freq_table[target_index].frequency;
+ 	ret = __exynos_cpufreq_target(policy, target_freq);
+ 
+@@ -1018,8 +1040,12 @@ init_fops(struct exynos_cpufreq_domain *domain, struct cpufreq_policy *policy)
+ 	}
+ 
+ 	node_name_buffer = kzalloc(buffer_size, GFP_KERNEL);
+-	if (!node_name_buffer)
++	if (!node_name_buffer) {
++		misc_deregister(&domain->min_qos_fops.miscdev);
++		kfree(domain->min_qos_fops.miscdev.name);
++		domain->min_qos_fops.miscdev.name = NULL;
+ 		return -ENOMEM;
++	}
+ 
+ 	snprintf(node_name_buffer, buffer_size,
+ 		 "cluster%d_freq_max", domain->id);
+@@ -1042,6 +1068,9 @@ init_fops(struct exynos_cpufreq_domain *domain, struct cpufreq_policy *policy)
+ 	if (ret) {
+ 		pr_err("CPUFREQ couldn't register misc device max for domain %d", domain->id);
+ 		kfree(node_name_buffer);
++		misc_deregister(&domain->min_qos_fops.miscdev);
++		kfree(domain->min_qos_fops.miscdev.name);
++		domain->min_qos_fops.miscdev.name = NULL;
+ 		return ret;
+ 	}
+ 
+@@ -1117,7 +1146,8 @@ static int init_domain(struct exynos_cpufreq_domain *domain,
+ 			if (volt_table[index] <= val)
+ 				break;
+ 		}
+-		domain->max_freq = min(domain->max_freq, (unsigned int)freq_table[index]);
++		if (index < orig_table_size)
++			domain->max_freq = min(domain->max_freq, (unsigned int)freq_table[index]);
+ 		domain->max_freq_qos = domain->max_freq;
+ 	}
+ 
+@@ -1146,6 +1176,7 @@ static int init_domain(struct exynos_cpufreq_domain *domain,
+ 				     GFP_KERNEL);
+ 	if (!domain->freq_table) {
+ 		kfree(freq_table);
++		kfree(volt_table);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -1177,12 +1208,14 @@ static int init_domain(struct exynos_cpufreq_domain *domain,
+ 	ret = of_property_read_string(dn, "sibling-cpus", &buf);
+ 	if (ret) {
+ 		kfree(freq_table);
++		kfree(volt_table);
+ 		return ret;
+ 	}
+ 	cpulist_parse(buf, &domain->cpus);
+ 	cpumask_and(&domain->cpus, &domain->cpus, cpu_possible_mask);
+ 	if (cpumask_weight(&domain->cpus) == 0) {
+ 		kfree(freq_table);
++		kfree(volt_table);
+ 		return -ENODEV;
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c b/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c
+index 8fbb5dbfff00..a12062a909a0 100644
+--- a/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/arm-memlat-mon.c
+@@ -30,7 +30,7 @@
+ #include <linux/spinlock.h>
+ 
+ // Note: This header comes from $KERNEL_SRC/drivers/devfreq
+-#include <governor.h>
++#include <linux/devfreq-governor.h>
+ #include "governor_memlat.h"
+ 
+ static DEFINE_PER_CPU(bool, is_idle);
+@@ -116,6 +116,7 @@ struct memlat_mon_spec {
+ 
+ static struct workqueue_struct *memlat_wq;
+ static LIST_HEAD(cpu_grp_list);
++static DEFINE_MUTEX(cpu_grp_list_lock);
+ static DEFINE_PER_CPU(struct memlat_cpu_grp*, cpu_grp_p);
+ 
+ #define MAX_COUNT_LIM 0xFFFFFFFFFFFFFFFF
+@@ -125,8 +126,14 @@ int get_ev_data(int cpu, int inst_ev, int cyc_ev, int stall_ev, int cachemiss_ev
+ 				      unsigned long *stall, unsigned long *cachemiss)
+ {
+ 	struct memlat_cpu_grp *cpu_grp = per_cpu(cpu_grp_p, cpu);
+-	struct memlat_mon *mons = cpu_grp->mons;
+-	struct cpu_data *cpu_data = to_cpu_data(cpu_grp, cpu);
++	struct memlat_mon *mons;
++	struct cpu_data *cpu_data;
++
++	if (!cpu_grp || !cpu_grp->mons)
++		return -ENODEV;
++
++	mons = cpu_grp->mons;
++	cpu_data = to_cpu_data(cpu_grp, cpu);
+ 
+ 	if (cpu_grp->common_ev_ids[INST_IDX] != inst_ev ||
+ 	    cpu_grp->common_ev_ids[CYC_IDX] != cyc_ev ||
+@@ -156,9 +163,10 @@ static inline void read_event(struct event_data *event)
+ 	if (!per_cpu(is_on, event->pevent->cpu))
+ 		return;
+ 
+-	total = per_cpu(is_idle, event->pevent->cpu) ?
+-		 event->total : perf_event_read_value(event->pevent, &enabled, &running);
+-	ev_count = total - event->prev_count;
++	total = smp_load_acquire(per_cpu_ptr(&is_idle, event->pevent->cpu)) ?
++		READ_ONCE(event->total) :
++		perf_event_read_value(event->pevent, &enabled, &running);
++	ev_count = total >= event->prev_count ? total - event->prev_count : 0;
+ 	event->prev_count = total;
+ 	event->last_delta = ev_count;
+ }
+@@ -183,7 +191,31 @@ static inline void read_event_local(struct event_data *event)
+ 	if (ret)
+ 		pr_err("read event fail %d\n", ret);
+ 	else
+-		event->total = total;
++		WRITE_ONCE(event->total, total);
++}
++
++static void read_events_local_cpu(unsigned int cpu)
++{
++	struct memlat_cpu_grp *cpu_grp = per_cpu(cpu_grp_p, cpu);
++	struct cpu_data *cpu_data;
++	struct memlat_mon *mon;
++	unsigned int i, mon_idx;
++
++	if (!cpu_grp || !cpumask_test_cpu(cpu, &cpu_grp->cpus))
++		return;
++
++	cpu_data = to_cpu_data(cpu_grp, cpu);
++	for (i = 0; i < NUM_COMMON_EVS; i++)
++		read_event_local(&cpu_data->common_evs[i]);
++
++	for (i = 0; i < cpu_grp->num_mons; i++) {
++		mon = &cpu_grp->mons[i];
++		if (!mon->is_active || !mon->miss_ev ||
++		    !cpumask_test_cpu(cpu, &mon->cpus))
++			continue;
++		mon_idx = cpu - cpumask_first(&mon->cpus);
++		read_event_local(&mon->miss_ev[mon_idx]);
++	}
+ }
+ 
+ static void vendor_update_event_cpu_idle_enter(void *data, int *state, struct cpuidle_device *dev)
+@@ -191,8 +223,10 @@ static void vendor_update_event_cpu_idle_enter(void *data, int *state, struct cp
+ 	if (!__this_cpu_read(is_on))
+ 		return;
+ 
+-	__this_cpu_write(is_idle, true);
++	/* Snapshot hardware counters before this CPU stops counting in idle. */
++	read_events_local_cpu(raw_smp_processor_id());
+ 	__this_cpu_write(cpu_idle_state, *state);
++	smp_store_release(this_cpu_ptr(&is_idle), true);
+ }
+ 
+ static void vendor_update_event_cpu_idle_exit(void *data, int state, struct cpuidle_device *dev)
+@@ -232,10 +266,10 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
+ 			common_evs[STALL_IDX].last_delta =
+ 				common_evs[CYC_IDX].last_delta;
+ 
+-		cpu_data->freq = common_evs[CYC_IDX].last_delta / delta;
+-		cpu_data->stall_pct = mult_frac(100,
+-				common_evs[STALL_IDX].last_delta,
+-				common_evs[CYC_IDX].last_delta);
++		cpu_data->freq = delta ? common_evs[CYC_IDX].last_delta / delta : 0;
++		cpu_data->stall_pct = common_evs[CYC_IDX].last_delta ?
++			mult_frac(100, common_evs[STALL_IDX].last_delta,
++				  common_evs[CYC_IDX].last_delta) : 0;
+ 	}
+ 
+ 	for (i = 0; i < cpu_grp->num_mons; i++) {
+@@ -250,12 +284,27 @@ static void update_counts(struct memlat_cpu_grp *cpu_grp)
+ 		}
+ 	}
+ 
+-	spin_lock(&cpu_data->pmu_lock);
+-	cpu_data->inst = common_evs[INST_IDX].last_delta;
+-	cpu_data->cyc = common_evs[CYC_IDX].last_delta;
+-	cpu_data->stall = common_evs[STALL_IDX].last_delta;
+-	cpu_data->cachemiss = mon->miss_ev[mon_idx].last_delta;
+-	spin_unlock(&cpu_data->pmu_lock);
++	for_each_cpu(cpu, &cpu_grp->cpus) {
++		unsigned long cachemiss = 0;
++
++		cpu_data = to_cpu_data(cpu_grp, cpu);
++		common_evs = cpu_data->common_evs;
++		if (cpu_grp->num_mons > 0) {
++			mon = &cpu_grp->mons[0];
++			if (mon->is_active && mon->miss_ev &&
++			    cpumask_test_cpu(cpu, &mon->cpus)) {
++				mon_idx = cpu - cpumask_first(&mon->cpus);
++				cachemiss = mon->miss_ev[mon_idx].last_delta;
++			}
++		}
++
++		spin_lock(&cpu_data->pmu_lock);
++		cpu_data->inst = common_evs[INST_IDX].last_delta;
++		cpu_data->cyc = common_evs[CYC_IDX].last_delta;
++		cpu_data->stall = common_evs[STALL_IDX].last_delta;
++		cpu_data->cachemiss = cachemiss;
++		spin_unlock(&cpu_data->pmu_lock);
++	}
+ }
+ 
+ static unsigned long get_cnt(struct memlat_hwmon *hw)
+@@ -334,7 +383,7 @@ static int memlat_cpuhp_up(unsigned int cpu)
+ {
+ 	int ret = 0;
+ 	unsigned int i, mon_idx;
+-	struct memlat_cpu_grp *cpu_grp;
++	struct memlat_cpu_grp *cpu_grp = NULL, *iter;
+ 	struct memlat_mon *mon;
+ 	struct cpu_data *cpu_data;
+ 	struct event_data *common_evs;
+@@ -343,13 +392,17 @@ static int memlat_cpuhp_up(unsigned int cpu)
+ 	if (!attr)
+ 		return -ENOMEM;
+ 
+-	list_for_each_entry(cpu_grp, &cpu_grp_list, node) {
+-		if (!cpu_grp->initialized)
++	mutex_lock(&cpu_grp_list_lock);
++	list_for_each_entry(iter, &cpu_grp_list, node) {
++		if (!iter->initialized)
+ 			continue;
+ 
+-		if (cpumask_test_cpu(cpu, &cpu_grp->cpus))
++		if (cpumask_test_cpu(cpu, &iter->cpus)) {
++			cpu_grp = iter;
+ 			break;
++		}
+ 	}
++	mutex_unlock(&cpu_grp_list_lock);
+ 
+ 	if (!cpu_grp) {
+ 		kfree(attr);
+@@ -400,17 +453,21 @@ static int memlat_cpuhp_down(unsigned int cpu)
+ {
+ 	int ret = 0;
+ 	unsigned int i, mon_idx;
+-	struct memlat_cpu_grp *cpu_grp;
++	struct memlat_cpu_grp *cpu_grp = NULL, *iter;
+ 	struct memlat_mon *mon;
+ 	struct cpu_data *cpu_data;
+ 	struct event_data *common_evs;
+ 
+-	list_for_each_entry(cpu_grp, &cpu_grp_list, node) {
+-		if (!cpu_grp->initialized)
++	mutex_lock(&cpu_grp_list_lock);
++	list_for_each_entry(iter, &cpu_grp_list, node) {
++		if (!iter->initialized)
+ 			continue;
+-		if (cpumask_test_cpu(cpu, &cpu_grp->cpus))
++		if (cpumask_test_cpu(cpu, &iter->cpus)) {
++			cpu_grp = iter;
+ 			break;
++		}
+ 	}
++	mutex_unlock(&cpu_grp_list_lock);
+ 
+ 	if (!cpu_grp)
+ 		return -EINVAL;
+@@ -455,6 +512,8 @@ static int init_memlat_cpuhp(void)
+ }
+ 
+ 
++static void free_common_evs(struct memlat_cpu_grp *cpu_grp);
++
+ static int init_common_evs(struct memlat_cpu_grp *cpu_grp,
+ 			   struct perf_event_attr *attr)
+ {
+@@ -469,11 +528,15 @@ static int init_common_evs(struct memlat_cpu_grp *cpu_grp,
+ 			ret = set_event(&common_evs[i], cpu,
+ 					cpu_grp->common_ev_ids[i], attr);
+ 			if (ret)
+-				break;
++				goto err_out;
+ 		}
+ 	}
+ 	cpu_grp->initialized = true;
+ 
++	return 0;
++
++err_out:
++	free_common_evs(cpu_grp);
+ 	return ret;
+ }
+ 
+@@ -550,10 +613,12 @@ static int start_hwmon(struct memlat_hwmon *hw)
+ 	if (should_init_cpu_grp) {
+ 		ret = init_common_evs(cpu_grp, attr);
+ 		if (ret)
+-			goto unlock_out;
++			goto err_dec;
+ 
+ 		INIT_LIST_HEAD(&cpu_grp->node);
++		mutex_lock(&cpu_grp_list_lock);
+ 		list_add(&cpu_grp->node, &cpu_grp_list);
++		mutex_unlock(&cpu_grp_list_lock);
+ 		INIT_DEFERRABLE_WORK(&cpu_grp->work, &memlat_monitor_work);
+ 	}
+ 
+@@ -564,7 +629,7 @@ static int start_hwmon(struct memlat_hwmon *hw)
+ 			ret = set_event(&mon->miss_ev[idx], cpu,
+ 					mon->miss_ev_id, attr);
+ 			if (ret)
+-				goto unlock_out;
++				goto err_miss_ev;
+ 		}
+ 	}
+ 
+@@ -573,8 +638,26 @@ static int start_hwmon(struct memlat_hwmon *hw)
+ 	if (should_init_cpu_grp)
+ 		queue_cpugrp_work(cpu_grp);
+ 
++	mutex_unlock(&cpu_grp->mons_lock);
++	kfree(attr);
+ 
+-unlock_out:
++	return 0;
++
++err_miss_ev:
++	for_each_cpu(cpu, &mon->cpus) {
++		unsigned int idx = cpu - cpumask_first(&mon->cpus);
++
++		delete_event(&mon->miss_ev[idx]);
++	}
++	if (should_init_cpu_grp) {
++		mutex_lock(&cpu_grp_list_lock);
++		list_del(&cpu_grp->node);
++		mutex_unlock(&cpu_grp_list_lock);
++		free_common_evs(cpu_grp);
++		cpu_grp->initialized = false;
++	}
++err_dec:
++	cpu_grp->num_active_mons--;
+ 	mutex_unlock(&cpu_grp->mons_lock);
+ 	kfree(attr);
+ 
+@@ -607,7 +690,9 @@ static void stop_hwmon(struct memlat_hwmon *hw)
+ 		cancel_delayed_work(&cpu_grp->work);
+ 		free_common_evs(cpu_grp);
+ 		cpu_grp->initialized=false;
++		mutex_lock(&cpu_grp_list_lock);
+ 		list_del(&cpu_grp->node);
++		mutex_unlock(&cpu_grp_list_lock);
+ 	}
+ 	mutex_unlock(&cpu_grp->mons_lock);
+ }
+@@ -768,7 +853,7 @@ static int memlat_mon_probe(struct platform_device *pdev)
+ 
+ 	if (!memlat_wq)
+ 		memlat_wq = alloc_workqueue("memlat_wq",
+-		  __WQ_LEGACY | WQ_FREEZABLE | WQ_MEM_RECLAIM, 1);
++		  __WQ_LEGACY | WQ_FREEZABLE | WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
+ 
+ 	if (!memlat_wq) {
+ 		dev_err(dev, "Couldn't create memlat workqueue.\n");
+@@ -952,4 +1037,5 @@ static struct platform_driver arm_memlat_mon_driver = {
+ };
+ 
+ module_platform_driver(arm_memlat_mon_driver);
++MODULE_DESCRIPTION("Arm memory latency monitor");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c
+index 2fd4e5e6ff08..3da7872bd5c7 100644
+--- a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.c
+@@ -26,7 +26,7 @@
+ #include <trace/events/power.h>
+ 
+ // Note: this header comes from $KERNEL_SRC/drivers/devfreq
+-#include <governor.h>
++#include <linux/devfreq-governor.h>
+ #include "governor_memlat.h"
+ 
+ #define CREATE_TRACE_POINTS
+@@ -96,7 +96,7 @@ static unsigned long core_to_dev_freq(struct memlat_node *node,
+ 	struct core_dev_map *map = hw->freq_map;
+ 	unsigned long freq = 0;
+ 
+-	if (!map)
++	if (!map || !map->core_mhz)
+ 		goto out;
+ 
+ 	while (map->core_mhz && map->core_mhz < coref)
+@@ -245,40 +245,35 @@ static void gov_stop(struct devfreq *df)
+ 	hw->df = NULL;
+ }
+ 
+-static int devfreq_memlat_set_idle_cpu_freq(struct devfreq *df)
++static void devfreq_memlat_set_idle_cpu_freq(struct devfreq *df)
+ {
+-	int *memlat_cpuidle_state_aware = get_memlat_cpuidle_state_aware();
+-	struct device  **memlat_dev_array = get_memlat_dev_array();
+-	struct exynos_pm_qos_request **memlat_cpu_qos_array =
+-					get_memlat_cpu_qos_array();
++	int *modes = get_memlat_cpuidle_state_aware();
+ 	struct memlat_node *node = df->data;
+ 	struct memlat_hwmon *hw = node->hw;
+ 	struct memlat_mon *mon = to_mon(hw);
+-	unsigned int active_cpu, cpu;
+-	unsigned int min_freq, max_freq;
++	unsigned int active_cpu = cpumask_first(&mon->cpus);
++	unsigned int cpu, min_freq, max_freq;
++	bool have_boundary = false;
+ 
+-	active_cpu = cpumask_first(&mon->cpus);
++	for_each_online_cpu(cpu) {
++		int mode, state;
+ 
+-	/* get minimal frequency for MIF */
+-	exynos_devfreq_get_boundary(DEVFREQ_MIF, &max_freq, &min_freq);
++		if (cpu == active_cpu || cpu >= CONFIG_VH_SCHED_MAX_CPU_NR)
++			continue;
++		mode = READ_ONCE(modes[cpu]);
++		if (mode == NO_MEMLAT_CPUIDLE_STATE_AWARE)
++			continue;
++		state = hw->get_cpu_idle_state(cpu);
++		if (state < 0 || (mode == DEEP_MEMLAT_CPUIDLE_STATE_AWARE && !state))
++			continue;
+ 
+-	for_each_online_cpu(cpu) {
+-		if (active_cpu!= cpu) {
+-			if ((memlat_cpuidle_state_aware[cpu] ==
+-				DEEP_MEMLAT_CPUIDLE_STATE_AWARE
+-				&& hw->get_cpu_idle_state(cpu) > 0)
+-				|| (memlat_cpuidle_state_aware[cpu] ==
+-				ALL_MEMLAT_CPUIDLE_STATE_AWARE
+-				&& hw->get_cpu_idle_state(cpu) != -1)) {
+-				exynos_pm_qos_update_request(
+-					memlat_cpu_qos_array[cpu], min_freq);
+-				trace_clock_set_rate(dev_name(memlat_dev_array[cpu]),
+-					min_freq, cpu);
+-			}
++		if (!have_boundary) {
++			if (exynos_devfreq_get_boundary(DEVFREQ_MIF, &max_freq, &min_freq))
++				return;
++			have_boundary = true;
+ 		}
++		memlat_vote_idle(cpu, min_freq);
+ 	}
+-
+-	return 0;
+ }
+ 
+ static int devfreq_memlat_get_freq(struct devfreq *df,
+@@ -305,14 +300,14 @@ static int devfreq_memlat_get_freq(struct devfreq *df,
+ 	hw->get_cnt(hw);
+ 
+ 	for (i = 0; i < hw->num_cores; i++) {
++		if (!hw->core_stats[i].freq)
++			continue;
++
+ 		ratio = hw->core_stats[i].inst_count;
+ 
+ 		if (hw->core_stats[i].mem_count)
+ 			ratio /= hw->core_stats[i].mem_count;
+ 
+-		if (!hw->core_stats[i].freq)
+-			continue;
+-
+ 		trace_memlat_dev_meas(dev_name(df->dev.parent),
+ 					hw->core_stats[i].id,
+ 					hw->core_stats[i].inst_count,
+@@ -566,6 +561,12 @@ int register_compute(struct device *dev, struct memlat_hwmon *hw)
+ 		compute_use_cnt++;
+ 	mutex_unlock(&state_lock);
+ 
++	if (ret) {
++		mutex_lock(&list_lock);
++		list_del(&node->list);
++		mutex_unlock(&list_lock);
++	}
++
+ out:
+ 	if (!ret)
+ 		dev_info(dev, "Compute governor registered.\n");
+@@ -597,11 +598,19 @@ int register_memlat(struct device *dev, struct memlat_hwmon *hw)
+ 		memlat_use_cnt++;
+ 	mutex_unlock(&state_lock);
+ 
++	if (ret) {
++		mutex_lock(&list_lock);
++		list_del(&node->list);
++		mutex_unlock(&list_lock);
++	}
++
+ out:
+-	if (!ret)
++	if (!ret) {
++		memlat_monitor_registered(hw->of_node);
+ 		dev_info(dev, "Memory Latency governor registered.\n");
+-	else
++	} else {
+ 		dev_err(dev, "Memory Latency governor registration failed!\n");
++	}
+ 
+ 	return ret;
+ }
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h
+index 64e6981bd04b..81337cba0e62 100644
+--- a/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h
++++ b/google-modules/soc/gs/drivers/devfreq/google/governor_memlat.h
+@@ -136,11 +136,13 @@ struct memlat_mon {
+ };
+ 
+ #if IS_ENABLED(CONFIG_DEVFREQ_GOV_MEMLAT)
++void memlat_monitor_registered(struct device_node *target);
+ int register_memlat(struct device *dev, struct memlat_hwmon *hw);
+ int register_compute(struct device *dev, struct memlat_hwmon *hw);
+ int update_memlat(struct memlat_hwmon *hw);
+ int exynos_devfreq_get_boundary(unsigned int devfreq_type,
+ 				unsigned int *max_freq, unsigned int *min_freq);
++void memlat_vote_idle(unsigned int cpu, unsigned int freq);
+ struct device **get_memlat_dev_array(void);
+ struct exynos_pm_qos_request **get_memlat_cpu_qos_array(void);
+ int *get_memlat_cpuidle_state_aware(void);
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/governor_simpleinteractive.c b/google-modules/soc/gs/drivers/devfreq/google/governor_simpleinteractive.c
+index ef92e0bbb437..40f39f341508 100644
+--- a/google-modules/soc/gs/drivers/devfreq/google/governor_simpleinteractive.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/governor_simpleinteractive.c
+@@ -19,7 +19,7 @@
+ #include <linux/timer.h>
+ #include <linux/kthread.h>
+ #include <linux/pm_opp.h>
+-#include "governor.h"
++#include <linux/devfreq-governor.h>
+ 
+ #include <linux/devfreq.h>
+ #include <soc/google/exynos-devfreq.h>
+@@ -143,7 +143,7 @@ static unsigned long calculate_freq(struct devfreq_simple_interactive_data *data
+ 		}
+ 	}
+ out:
+-	if (track->max_load == targetload || track->total)
++	if (!targetload || track->max_load == targetload || track->total)
+ 		freq = data->governor_freq;
+ 	else
+ 		freq = track->max_load * current_frequency / targetload;
+@@ -295,7 +295,7 @@ static int devfreq_simple_interactive_func(struct devfreq *df,
+ 
+ 		goto out;
+ 	} else if (timer_pending(&data->freq_timer)) {
+-		del_timer_sync(&data->freq_timer);
++		timer_delete_sync(&data->freq_timer);
+ 	}
+ 
+ 	data->changed_time = jiffies;
+@@ -311,24 +311,24 @@ static int devfreq_simple_interactive_func(struct devfreq *df,
+ 	if (df->profile->get_dev_status && !exynos_df->suspend_flag) {
+ 		unsigned long expires = jiffies;
+ 
+-		del_timer(&data->freq_timer);
++		timer_delete(&data->freq_timer);
+ 		data->freq_timer.expires = expires +
+ 			msecs_to_jiffies(data->alt_data.min_sample_time * 2);
+ 		add_timer_on(&data->freq_timer, BOUND_CPU_NUM);
+ 
+ 		if (*freq > exynos_df->min_freq) {
+ 			/* timer is bound to cpu0 */
+-			del_timer(&data->freq_slack_timer);
++			timer_delete(&data->freq_slack_timer);
+ 			data->freq_slack_timer.expires = expires +
+ 				  msecs_to_jiffies(data->alt_data.hold_sample_time);
+ 			add_timer_on(&data->freq_slack_timer, BOUND_CPU_NUM);
+ 		} else if (timer_pending(&data->freq_slack_timer)) {
+-			del_timer(&data->freq_slack_timer);
++			timer_delete(&data->freq_slack_timer);
+ 		}
+ 
+ 	} else if (exynos_df->suspend_flag) {
+-		del_timer_sync(&data->freq_timer);
+-		del_timer(&data->freq_slack_timer);
++		timer_delete_sync(&data->freq_timer);
++		timer_delete(&data->freq_slack_timer);
+ 	}
+ #endif
+ 
+@@ -341,6 +341,10 @@ static int devfreq_change_freq_task(void *data)
+ 
+ 	while (!kthread_should_stop()) {
+ 		set_current_state(TASK_INTERRUPTIBLE);
++		if (kthread_should_stop()) {
++			__set_current_state(TASK_RUNNING);
++			break;
++		}
+ 
+ 		schedule();
+ 
+@@ -363,7 +367,7 @@ static void alt_dvfs_nop_timer(struct timer_list *timer)
+ /*timer callback function send a signal */
+ static void simple_interactive_timer(struct timer_list *timer)
+ {
+-	struct devfreq_simple_interactive_data *gov_data = from_timer(gov_data, timer, freq_timer);
++	struct devfreq_simple_interactive_data *gov_data = timer_container_of(gov_data, timer, freq_timer);
+ 
+ 	wake_up_process(gov_data->change_freq_task);
+ }
+@@ -436,9 +440,9 @@ static int devfreq_simple_interactive_register_notifier(struct devfreq *df)
+ 	return 0;
+ 
+ err3:
+-	destroy_timer_on_stack(&data->freq_timer);
++	timer_delete_sync(&data->freq_timer);
+ #if IS_ENABLED(CONFIG_EXYNOS_ALT_DVFS)
+-	destroy_timer_on_stack(&data->freq_slack_timer);
++	timer_delete_sync(&data->freq_slack_timer);
+ #endif
+ 	exynos_pm_qos_remove_notifier(data->pm_qos_class, &data->nb.nb);
+ 	if (data->pm_qos_class_max)
+@@ -446,11 +450,7 @@ static int devfreq_simple_interactive_register_notifier(struct devfreq *df)
+ 
+ 
+ err2:
+-	kfree((void *)&data->nb_max.nb);
+-
+ err1:
+-	kfree((void *)&data->nb.nb);
+-
+ 	return ret;
+ }
+ 
+@@ -470,7 +470,10 @@ static int devfreq_simple_interactive_unregister_notifier(struct devfreq *df)
+ 
+ 	ret = exynos_pm_qos_remove_notifier(data->pm_qos_class, &data->nb.nb);
+ 
+-	destroy_timer_on_stack(&data->freq_timer);
++	timer_delete_sync(&data->freq_timer);
++#if IS_ENABLED(CONFIG_EXYNOS_ALT_DVFS)
++	timer_delete_sync(&data->freq_slack_timer);
++#endif
+ 	kthread_stop(data->change_freq_task);
+ 
+ err:
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c b/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
+index 8980bb67e22d..09ba047f5e3f 100644
+--- a/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/gs-devfreq.c
+@@ -48,7 +48,7 @@
+ #endif
+ #include <soc/google/debug-snapshot.h>
+ 
+-#include "governor.h"
++#include <linux/devfreq-governor.h>
+ 
+ #include "gs-ppc.h"
+ #include "thermal_core.h"
+@@ -56,6 +56,7 @@
+ #define HZ_PER_KHZ	1000
+ 
+ static struct exynos_devfreq_data **devfreq_data;
++static int num_domains;
+ 
+ static u32 freq_array[6];
+ static u32 boot_array[2];
+@@ -137,7 +138,8 @@ static int exynos_devfreq_dm_call(struct device *parent,
+ 		max_opp = dev_pm_opp_find_freq_ceil(devfreq->dev.parent, &exynos_pm_qos_max);
+ 	}
+ 
+-	dev_pm_opp_put(max_opp);
++	if (!IS_ERR(max_opp))
++		dev_pm_opp_put(max_opp);
+ 
+ 	if (data->suspend_flag)
+ 		policy_update_call_to_DM(dm_type, str_freq,
+@@ -198,7 +200,11 @@ static int exynos_devfreq_update_status(struct exynos_devfreq_data *devdata)
+ 	if (!devdata->previous_freq)
+ 		goto out;
+ 
+-	prev_lev = exynos_devfreq_get_freq_level(devfreq, devdata->previous_freq);
++	/* The OPP list and the frequency table use the same order. */
++	prev_lev = devdata->old_idx;
++	if ((unsigned int)prev_lev >= devfreq->profile->max_state ||
++	    devfreq->profile->freq_table[prev_lev] != devdata->previous_freq)
++		prev_lev = exynos_devfreq_get_freq_level(devfreq, devdata->previous_freq);
+ 	if (prev_lev < 0) {
+ 		ret = prev_lev;
+ 		goto out;
+@@ -356,7 +362,7 @@ static unsigned long _exynos_devfreq_get_freq(unsigned int devfreq_type)
+ 	struct exynos_devfreq_data *data = NULL;
+ 	unsigned long freq;
+ 
+-	if (devfreq_data)
++	if (devfreq_data && devfreq_type < num_domains)
+ 		data = devfreq_data[devfreq_type];
+ 
+ 	if (!data) {
+@@ -364,7 +370,7 @@ static unsigned long _exynos_devfreq_get_freq(unsigned int devfreq_type)
+ 		return 0;
+ 	}
+ 
+-	if (data->clk)
++	if (data->clk || data->use_acpm)
+ 		freq = data->old_freq;
+ 	else
+ 		freq = cal_dfs_get_rate(data->dfs_id);
+@@ -416,7 +422,11 @@ int exynos_devfreq_get_boundary(unsigned int devfreq_type,
+ {
+ 	struct exynos_devfreq_data *data = NULL;
+ 
+-	if ((devfreq_type >= DEVFREQ_MIF) && (devfreq_type < DEVFREQ_TYPE_END)) {
++	if (!devfreq_data)
++		return -ENODEV;
++
++	if ((devfreq_type >= DEVFREQ_MIF) && (devfreq_type < DEVFREQ_TYPE_END) &&
++	    (devfreq_type < num_domains)) {
+ 		data = devfreq_data[devfreq_type];
+ 	} else
+ 		return -EINVAL;
+@@ -438,7 +448,11 @@ int exynos_devfreq_lock_freq(unsigned int devfreq_type, unsigned int target_freq
+ 	struct exynos_devfreq_data *data = NULL;
+ 	int ret;
+ 
+-	if ((devfreq_type >= DEVFREQ_MIF) && (devfreq_type < DEVFREQ_TYPE_END)) {
++	if (!devfreq_data)
++		return -ENODEV;
++
++	if ((devfreq_type >= DEVFREQ_MIF) && (devfreq_type < DEVFREQ_TYPE_END) &&
++	    (devfreq_type < num_domains)) {
+ 		data = devfreq_data[devfreq_type];
+ 	} else
+ 		return -EINVAL;
+@@ -615,41 +629,41 @@ static ssize_t show_exynos_devfreq_info(struct device *dev,
+ 	ssize_t count = 0;
+ 	int i;
+ 
+-	count = snprintf(buf, PAGE_SIZE,
+-			 "[Exynos DEVFREQ Data]\n"
+-			 "devfreq dev name : %20s\n"
+-			 "devfreq type     : %20d\n"
+-			 "Exynos SS flag   : %20u\n",
+-			 dev_name(data->dev), data->devfreq_type,
+-			 data->ess_flag);
+-
+-	count += snprintf(buf + count, PAGE_SIZE,
+-			  "\n<Frequency data>\n"
+-			  "OPP list length  : %20u\n",
+-			  data->max_state);
+-	count += snprintf(buf + count, PAGE_SIZE, "freq opp table\n");
+-	count += snprintf(buf + count, PAGE_SIZE,
+-			  "\t  idx      freq       volt\n");
++	count = sysfs_emit_at(buf, count,
++			      "[Exynos DEVFREQ Data]\n"
++			      "devfreq dev name : %20s\n"
++			      "devfreq type     : %20d\n"
++			      "Exynos SS flag   : %20u\n",
++			      dev_name(data->dev), data->devfreq_type,
++			      data->ess_flag);
++
++	count += sysfs_emit_at(buf, count,
++			       "\n<Frequency data>\n"
++			       "OPP list length  : %20u\n",
++			       data->max_state);
++	count += sysfs_emit_at(buf, count, "freq opp table\n");
++	count += sysfs_emit_at(buf, count,
++			       "\t  idx      freq       volt\n");
+ 
+ 	for (i = 0; i < data->max_state; i++)
+-		count += snprintf(buf + count, PAGE_SIZE, "\t%5u %10u %10u\n",
+-				  data->opp_list[i].idx, data->opp_list[i].freq,
+-				  data->opp_list[i].volt);
+-
+-	count += snprintf(buf + count, PAGE_SIZE,
+-			  "default_qos     : %20u\n"
+-			  "initial_freq    : %20lu\n"
+-			  "min_freq        : %20u\n"
+-			  "max_freq        : %20u\n"
+-			  "boot_timeout(s) : %20u\n"
+-			  "max_state       : %20u\n",
+-			  data->default_qos, data->devfreq_profile.initial_freq,
+-			  data->min_freq, data->max_freq,
+-			  data->boot_qos_timeout, data->max_state);
+-
+-	count += snprintf(buf + count, PAGE_SIZE, "\n<Governor data>\n");
+-	count += snprintf(buf + count, PAGE_SIZE, "governor_name   : %20s\n",
+-			  data->governor_name);
++		count += sysfs_emit_at(buf, count, "\t%5u %10u %10u\n",
++				       data->opp_list[i].idx, data->opp_list[i].freq,
++				       data->opp_list[i].volt);
++
++	count += sysfs_emit_at(buf, count,
++			       "default_qos     : %20u\n"
++			       "initial_freq    : %20lu\n"
++			       "min_freq        : %20u\n"
++			       "max_freq        : %20u\n"
++			       "boot_timeout(s) : %20u\n"
++			       "max_state       : %20u\n",
++			       data->default_qos, data->devfreq_profile.initial_freq,
++			       data->min_freq, data->max_freq,
++			       data->boot_qos_timeout, data->max_state);
++
++	count += sysfs_emit_at(buf, count, "\n<Governor data>\n");
++	count += sysfs_emit_at(buf, count, "governor_name   : %20s\n",
++			       data->governor_name);
+ 	return count;
+ }
+ 
+@@ -833,22 +847,22 @@ static ssize_t show_alt_dvfs_info(struct device *dev,
+ 
+ 	for (i = 0; i < data->simple_interactive_data.alt_data.num_target_load;
+ 	     i++) {
+-		count += snprintf(buf + count, PAGE_SIZE, "%d%s",
+-				  data->simple_interactive_data.alt_data.target_load[i],
+-				  (i ==
+-				   (data->simple_interactive_data.alt_data.num_target_load - 1)) ?
+-				   "" : " ");
++		count += sysfs_emit_at(buf, count, "%d%s",
++				       data->simple_interactive_data.alt_data.target_load[i],
++				       (i ==
++					(data->simple_interactive_data.alt_data.num_target_load - 1)) ?
++					"" : " ");
+ 	}
+-	count += snprintf(buf + count, PAGE_SIZE, "\n");
++	count += sysfs_emit_at(buf, count, "\n");
+ 	/* Parameters */
+-	count += snprintf(buf + count, PAGE_SIZE, "MIN SAMPLE TIME: %u\n",
+-			  data->simple_interactive_data.alt_data.min_sample_time);
+-	count += snprintf(buf + count, PAGE_SIZE, "HOLD SAMPLE TIME: %u\n",
+-			  data->simple_interactive_data.alt_data.hold_sample_time);
+-	count += snprintf(buf + count, PAGE_SIZE, "HISPEED LOAD: %u\n",
+-			  data->simple_interactive_data.alt_data.hispeed_load);
+-	count += snprintf(buf + count, PAGE_SIZE, "HISPEED FREQ: %u\n",
+-			  data->simple_interactive_data.alt_data.hispeed_freq);
++	count += sysfs_emit_at(buf, count, "MIN SAMPLE TIME: %u\n",
++			       data->simple_interactive_data.alt_data.min_sample_time);
++	count += sysfs_emit_at(buf, count, "HOLD SAMPLE TIME: %u\n",
++			       data->simple_interactive_data.alt_data.hold_sample_time);
++	count += sysfs_emit_at(buf, count, "HISPEED LOAD: %u\n",
++			       data->simple_interactive_data.alt_data.hispeed_load);
++	count += sysfs_emit_at(buf, count, "HISPEED FREQ: %u\n",
++			       data->simple_interactive_data.alt_data.hispeed_freq);
+ 
+ 	mutex_unlock(&data->devfreq->lock);
+ 
+@@ -885,14 +899,15 @@ static ssize_t time_in_state_show(struct device *dev,
+ 
+ 	mutex_lock(&data->lock);
+ 	err = exynos_devfreq_update_status(data);
+-	if (err)
+-		return 0;
++	if (err) {
++		mutex_unlock(&data->lock);
++		return err;
++	}
+ 
+ 	for (i = 0; i < max_state; i++) {
+-		len += sprintf(buf + len, "%8lu",
+-				devfreq->profile->freq_table[i]);
+-		len += sprintf(buf + len, "%10u\n",
+-			jiffies_to_msecs(data->time_in_state[i]));
++		len += sysfs_emit_at(buf, len, "%8lu%10u\n",
++				     devfreq->profile->freq_table[i],
++				     jiffies_to_msecs(data->time_in_state[i]));
+ 	}
+ 	mutex_unlock(&data->lock);
+ 	return len;
+@@ -970,6 +985,9 @@ static unsigned int *get_tokenized_data(const char *buf, int *num_tokens)
+ 	unsigned int *tokenized_data;
+ 	int err = -EINVAL;
+ 
++	if (!buf || !*buf)
++		goto err;
++
+ 	cp = buf;
+ 	while ((cp = strpbrk(cp + 1, " :")))
+ 		ntokens++;
+@@ -1065,13 +1083,13 @@ static ssize_t show_delay_time(struct device *dev,
+ 
+ 	mutex_lock(&data->devfreq->lock);
+ 	for (i = 0; i < data->simple_interactive_data.ndelay_time; i++) {
+-		count += snprintf(buf + count, PAGE_SIZE, "%d%s",
+-				  data->simple_interactive_data.delay_time[i],
+-				  (i == data->simple_interactive_data.ndelay_time - 1) ?
+-				  "" :
+-				  (i % 2) ? ":" : " ");
++		count += sysfs_emit_at(buf, count, "%d%s",
++				       data->simple_interactive_data.delay_time[i],
++				       (i == data->simple_interactive_data.ndelay_time - 1) ?
++				       "" :
++				       (i % 2) ? ":" : " ");
+ 	}
+-	count += snprintf(buf + count, PAGE_SIZE, "\n");
++	count += sysfs_emit_at(buf, count, "\n");
+ 	mutex_unlock(&data->devfreq->lock);
+ 	return count;
+ }
+@@ -1114,13 +1132,13 @@ static ssize_t show_target_load(struct device *dev,
+ 	mutex_lock(&data->devfreq->lock);
+ 	for (i = 0; i < data->simple_interactive_data.alt_data.num_target_load;
+ 	     i++) {
+-		count += snprintf(buf + count, PAGE_SIZE, "%d%s",
+-				  data->simple_interactive_data.alt_data.target_load[i],
+-				  (i ==
+-				   (data->simple_interactive_data.alt_data.num_target_load - 1) ?
+-				   "" : " "));
++		count += sysfs_emit_at(buf, count, "%d%s",
++				       data->simple_interactive_data.alt_data.target_load[i],
++				       (i ==
++					(data->simple_interactive_data.alt_data.num_target_load - 1) ?
++					"" : " "));
+ 	}
+-	count += snprintf(buf + count, PAGE_SIZE, "\n");
++	count += sysfs_emit_at(buf, count, "\n");
+ 	mutex_unlock(&data->devfreq->lock);
+ 	return count;
+ }
+@@ -1402,7 +1420,8 @@ static int exynos_devfreq_parse_dt(struct device_node *np,
+ 			if (volt_table[i] <= val)
+ 				break;
+ 		}
+-		data->max_freq = min(data->max_freq, data->opp_list[i].freq);
++		if (i < data->max_state)
++			data->max_freq = min(data->max_freq, data->opp_list[i].freq);
+ 		kfree(volt_table);
+ 	}
+ 
+@@ -1462,8 +1481,7 @@ static int exynos_devfreq_parse_dt(struct device_node *np,
+ 		data->update_fvp = false;
+ 	}
+ 
+-	if (of_property_read_u32(np, "dfs_id", &data->dfs_id) &&
+-	    of_property_match_string(np, "clock-names", buf))
++	if (of_property_read_u32(np, "dfs_id", &data->dfs_id))
+ 		return -ENODEV;
+ 
+ 	if (!of_property_read_string(np, "use_get_dev", &use_get_dev)) {
+@@ -1525,6 +1543,12 @@ static int exynos_devfreq_parse_dt(struct device_node *np,
+ 			} else {
+ 				data->simple_interactive_data.delay_time =
+ 					get_tokenized_data(buf, &ntokens);
++				if (IS_ERR(data->simple_interactive_data.delay_time)) {
++					int err = PTR_ERR(data->simple_interactive_data.delay_time);
++
++					data->simple_interactive_data.delay_time = NULL;
++					return err;
++				}
+ 				data->simple_interactive_data.ndelay_time =
+ 					ntokens;
+ 			}
+@@ -1577,8 +1601,11 @@ static int exynos_devfreq_parse_dt(struct device_node *np,
+ 
+ 			if (of_property_read_u32_array(np, "um_list",
+ 						       (u32 *)data->um_data.pa_base,
+-						       (size_t)(data->um_data.um_count_total)))
++						       (size_t)(data->um_data.um_count_total))) {
++				kfree(data->um_data.pa_base);
++				data->um_data.pa_base = NULL;
+ 				return -ENODEV;
++			}
+ 
+ 			data->um_data.va_base = kcalloc(data->um_data.um_count_total,
+ 							sizeof(void __iomem *),
+@@ -1588,12 +1615,22 @@ static int exynos_devfreq_parse_dt(struct device_node *np,
+ 				dev_err(data->dev,
+ 					"failed to allocate memory for va base");
+ 				kfree(data->um_data.pa_base);
++				data->um_data.pa_base = NULL;
+ 				return -ENOMEM;
+ 			}
+ 
+ 			for (i = 0; i < data->um_data.um_count_total; i++) {
+ 				data->um_data.va_base[i] = ioremap(data->um_data.pa_base[i],
+ 								   SZ_4K);
++				if (!data->um_data.va_base[i]) {
++					while (i--)
++						iounmap(data->um_data.va_base[i]);
++					kfree(data->um_data.va_base);
++					data->um_data.va_base = NULL;
++					kfree(data->um_data.pa_base);
++					data->um_data.pa_base = NULL;
++					return -ENOMEM;
++				}
+ 			}
+ 		} else {
+ 			dev_info(data->dev, "Not registered UM monitor data\n");
+@@ -1619,8 +1656,11 @@ static int exynos_devfreq_parse_dt(struct device_node *np,
+ 				}
+ 				if (of_property_read_u32_array(np, "target_load",
+ 							(u32 *)alt_data->target_load,
+-							(size_t)alt_data->num_target_load))
++							(size_t)alt_data->num_target_load)) {
++					kfree(alt_data->target_load);
++					alt_data->target_load = NULL;
+ 					return -ENODEV;
++				}
+ 			} else {
+ 				/* Fix target load as defined ALTDVFS_TARGET_LOAD */
+ 				alt_data->target_load = kmalloc(sizeof(unsigned int), GFP_KERNEL);
+@@ -1846,7 +1886,7 @@ static int exynos_devfreq_target(struct device *dev, unsigned long *target_freq,
+ 	u64 before_target, after_target, before_setfreq, after_setfreq;
+ 	u32 target_volt;
+ 	s32 target_idx;
+-	s32 target_time = 0;
++	u64 target_time;
+ 	int ret = 0;
+ 
+ 	if (data->devfreq_disabled)
+@@ -1903,26 +1943,25 @@ static int exynos_devfreq_target(struct device *dev, unsigned long *target_freq,
+ 			  DSS_FLAG_OUT);
+ #endif
+ 
+-	data->old_freq = data->new_freq;
+-	data->old_idx = data->new_idx;
+-	data->old_volt = data->new_volt;
+-
+ 	if (data->devfreq->profile->freq_table)
+ 		if (exynos_devfreq_update_status(data))
+ 			dev_err(dev,
+ 				"Couldn't update frequency transition information.\n");
+ 
++	data->old_freq = data->new_freq;
++	data->old_idx = data->new_idx;
++	data->old_volt = data->new_volt;
+ 	data->previous_freq = data->new_freq;
+ out:
+ 	mutex_unlock(&data->lock);
+ 
+ 	after_target = sched_clock();
+ 
+-	target_time = after_target - before_target;
++	target_time = div_u64(after_target - before_target, 1000);
+ 
+ 	data->target_delay = target_time;
+ 
+-	dev_dbg(dev, "target time: %d usec\n", target_time);
++	dev_dbg(dev, "target time: %llu usec\n", target_time);
+ 
+ 	return ret;
+ }
+@@ -2063,7 +2102,7 @@ static int exynos_devfreq_resume(struct device *dev)
+ 			dev_err(&data->devfreq->dev,
+ 				"devfreq failed with (%d) error\n", ret);
+ 			mutex_unlock(&data->devfreq->lock);
+-			return NOTIFY_BAD;
++			return -EIO;
+ 		}
+ 		mutex_unlock(&data->devfreq->lock);
+ 	}
+@@ -2172,9 +2211,8 @@ static int exynos_devfreq_probe(struct platform_device *pdev)
+ 	struct dev_pm_opp *init_opp;
+ 	unsigned long init_freq = 0;
+ #if IS_ENABLED(CONFIG_EXYNOS_DVFS_MANAGER)
+-	int nr_constraint;
++	int nr_constraint = 0;
+ 	int dm_type;
+-	int err;
+ #endif
+ #if IS_ENABLED(CONFIG_ECT)
+ 	const char *devfreq_domain_name;
+@@ -2222,6 +2260,12 @@ static int exynos_devfreq_probe(struct platform_device *pdev)
+ 		goto err_init_table;
+ 	}
+ 
++	if (data->devfreq_type >= num_domains) {
++		dev_err(data->dev, "devfreq_type %u out of range (max %d)\n",
++			data->devfreq_type, num_domains);
++		ret = -EINVAL;
++		goto err_init_table;
++	}
+ 	devfreq_data[data->devfreq_type] = data;
+ 	platform_set_drvdata(pdev, data);
+ 
+@@ -2292,7 +2336,7 @@ static int exynos_devfreq_probe(struct platform_device *pdev)
+ 					   sizeof(unsigned long),
+ 					   GFP_KERNEL);
+ 	if (!data->time_in_state) {
+-		err = -ENOMEM;
++		ret = -ENOMEM;
+ 		goto err_devfreq;
+ 	}
+ 
+@@ -2300,25 +2344,25 @@ static int exynos_devfreq_probe(struct platform_device *pdev)
+ 	lockdep_set_class(&data->devfreq->lock, &data->devfreq_lock_key);
+ 
+ #if IS_ENABLED(CONFIG_EXYNOS_DVFS_MANAGER)
+-	err = find_exynos_devfreq_dm_type(data->dev, &dm_type);
+-	if (err)
++	ret = find_exynos_devfreq_dm_type(data->dev, &dm_type);
++	if (ret)
+ 		goto err_dm_type;
+ 
+-	err = register_exynos_dm_freq_scaler(dm_type, devfreq_frequency_scaler);
+-	if (err)
++	ret = register_exynos_dm_freq_scaler(dm_type, devfreq_frequency_scaler);
++	if (ret)
+ 		goto err_dm_scaler;
+ #endif
+ 
+ 	if (data->min_freq) {
+-		err = dev_pm_qos_update_request(
++		ret = dev_pm_qos_update_request(
+ 			&data->devfreq->user_min_freq_req, data->min_freq / HZ_PER_KHZ);
+-		if (err < 0)
++		if (ret < 0)
+ 			goto err_dm_scaler;
+ 	}
+ 	if (data->max_freq) {
+-		err = dev_pm_qos_update_request(
++		ret = dev_pm_qos_update_request(
+ 			&data->devfreq->user_max_freq_req, data->max_freq / HZ_PER_KHZ);
+-		if (err < 0)
++		if (ret < 0)
+ 			goto err_dm_scaler;
+ 	}
+ 
+@@ -2429,8 +2473,8 @@ static int exynos_devfreq_probe(struct platform_device *pdev)
+ 		return -ENODEV;
+ 
+ 	// Register cooling device
+-	data->cooling_dev = devm_thermal_of_cooling_device_register(data->dev,
+-			dev_of_node(data->dev), (char *)devfreq_domain_name,
++	data->cooling_dev = devm_thermal_of_cooling_device_register(data->dev, 0,
++			 (char *)devfreq_domain_name,
+ 			data, &exynos_devfreq_cooling_ops);
+ 
+ 	if (IS_ERR(data->cooling_dev)) {
+@@ -2441,7 +2485,8 @@ static int exynos_devfreq_probe(struct platform_device *pdev)
+ 		dev_info(data->dev, "%s cdev is initialized!!\n", devfreq_domain_name);
+ 		ret = device_create_file(&data->cooling_dev->device, &dev_attr_user_vote);
+ 		if (ret)
+-			thermal_cooling_device_unregister(data->cooling_dev);
++			dev_warn(data->dev, "%s: failed to create user_vote sysfs: %d\n",
++				 devfreq_domain_name, ret);
+ 	}
+ #endif
+ 	dev_info(data->dev, "devfreq is initialized!!\n");
+@@ -2477,7 +2522,7 @@ static int exynos_devfreq_probe(struct platform_device *pdev)
+ 	lockdep_unregister_key(&data->devfreq_lock_key);
+ err_devfreq:
+ #if IS_ENABLED(CONFIG_EXYNOS_DVFS_MANAGER)
+-	for (; nr_constraint >= 0; nr_constraint--) {
++	for (nr_constraint--; nr_constraint >= 0; nr_constraint--) {
+ 		if (data->constraint[nr_constraint])
+ 			unregister_exynos_dm_constraint_table(data->dm_type,
+ 							      data->constraint[nr_constraint]);
+@@ -2507,6 +2552,8 @@ static void exynos_devfreq_remove(struct platform_device *pdev)
+ #endif
+ 	sysfs_remove_file(&data->devfreq->dev.kobj,
+ 			  &dev_attr_scaling_devfreq_min.attr);
++	sysfs_remove_file(&data->devfreq->dev.kobj,
++			  &dev_attr_time_in_state.attr);
+ 	sysfs_remove_group(&data->devfreq->dev.kobj,
+ 			   &exynos_devfreq_attr_group);
+ 	sysfs_remove_group(&data->devfreq->dev.kobj,
+@@ -2524,8 +2571,14 @@ static void exynos_devfreq_remove(struct platform_device *pdev)
+ 	exynos_pm_qos_remove_request(&data->thermal_pm_qos_max);
+ 	exynos_pm_qos_remove_request(&data->sys_pm_qos_min);
+ #if IS_ENABLED(CONFIG_EXYNOS_ALT_DVFS)
+-	exynos_alt_unregister_notifier(&data->um_nb->nb);
++	if (data->um_nb) {
++		exynos_alt_unregister_notifier(&data->um_nb->nb);
++		kfree(data->um_nb);
++	}
+ 	exynos_devfreq_um_exit(data);
++#endif
++#if IS_ENABLED(CONFIG_EXYNOS_DVFS_MANAGER)
++	unregister_exynos_dm_freq_scaler(data->dm_type);
+ #endif
+ 	lockdep_unregister_key(&data->devfreq_lock_key);
+ 	devfreq_remove_device(data->devfreq);
+@@ -2581,18 +2634,29 @@ static struct platform_driver exynos_devfreq_driver = {
+ static int exynos_devfreq_root_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *np;
+-	int num_domains;
++	int ret;
+ 
+ 	devfreq_simple_interactive_init();
+ 
+ 	np = pdev->dev.of_node;
+ 
+-	platform_driver_register(&exynos_devfreq_driver);
+-
+ 	/* alloc memory for devfreq data structure */
+ 	num_domains = of_get_child_count(np);
++	if (num_domains <= 0)
++		return -ENODEV;
++
+ 	devfreq_data = kcalloc(num_domains,
+ 			       sizeof(struct exynos_devfreq_data *), GFP_KERNEL);
++	if (!devfreq_data)
++		return -ENOMEM;
++
++	ret = platform_driver_register(&exynos_devfreq_driver);
++	if (ret) {
++		kfree(devfreq_data);
++		devfreq_data = NULL;
++		num_domains = 0;
++		return ret;
++	}
+ 
+ 	/* probe each devfreq node */
+ 	of_platform_populate(np, NULL, NULL, NULL);
+diff --git a/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c b/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c
+index 171b6bf1a8e2..ef4d9f34d8cc 100644
+--- a/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c
++++ b/google-modules/soc/gs/drivers/devfreq/google/memlat-devfreq.c
+@@ -13,6 +13,7 @@
+ 
+ #include <linux/mod_devicetable.h>
+ #include <linux/of.h>
++#include <linux/srcu.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <soc/google/cal-if.h>
+@@ -20,7 +21,7 @@
+ #include <soc/google/ect_parser.h>
+ #include <dt-bindings/soc/google/gs101-devfreq.h>
+ #include <trace/events/power.h>
+-#include "governor.h"
++#include <linux/devfreq-governor.h>
+ #include "governor_memlat.h"
+ 
+ #define MEMLAT_DEVFREQ_MODULE_NAME	"gs101-memlat-devfreq"
+@@ -29,7 +30,23 @@
+ static struct device  *memlat_dev_array[CONFIG_VH_SCHED_MAX_CPU_NR];
+ static struct exynos_pm_qos_request *memlat_cpu_qos_array[CONFIG_VH_SCHED_MAX_CPU_NR];
+ static int memlat_cpuidle_state_aware[CONFIG_VH_SCHED_MAX_CPU_NR];
+-static spinlock_t memlat_cpu_lock;
++DEFINE_STATIC_SRCU(memlat_srcu);
++
++/* The governor depends on this module and registers its monitors later. */
++static bool memlat_ready[CONFIG_VH_SCHED_MAX_CPU_NR];
++
++void memlat_monitor_registered(struct device_node *target)
++{
++	u32 cpu;
++
++	if (!target || of_property_read_u32(target, "cpu", &cpu) ||
++	    cpu >= ARRAY_SIZE(memlat_ready))
++		return;
++
++	/* Publish the monitor only after governor registration succeeds. */
++	smp_store_release(&memlat_ready[cpu], true);
++}
++EXPORT_SYMBOL_GPL(memlat_monitor_registered);
+ 
+ struct device **get_memlat_dev_array(void)
+ {
+@@ -49,6 +66,25 @@ int *get_memlat_cpuidle_state_aware(void)
+ }
+ EXPORT_SYMBOL_GPL(get_memlat_cpuidle_state_aware);
+ 
++/* A vote can sleep. Keep the request alive until the update completes. */
++void memlat_vote_idle(unsigned int cpu, unsigned int freq)
++{
++	struct exynos_pm_qos_request *req;
++	int idx;
++
++	if (cpu >= ARRAY_SIZE(memlat_cpu_qos_array))
++		return;
++
++	idx = srcu_read_lock(&memlat_srcu);
++	req = smp_load_acquire(&memlat_cpu_qos_array[cpu]);
++	if (req) {
++		exynos_pm_qos_update_request(req, freq);
++		trace_clock_set_rate(dev_name(memlat_dev_array[cpu]), freq, cpu);
++	}
++	srcu_read_unlock(&memlat_srcu, idx);
++}
++EXPORT_SYMBOL_GPL(memlat_vote_idle);
++
+ static int gs_memlat_devfreq_target(struct device *parent,
+ 				    unsigned long *target_freq, u32 flags)
+ {
+@@ -117,8 +153,8 @@ static ssize_t store_scaling_devfreq_min(struct device *dev,
+ 	u32 qos_value;
+ 
+ 	ret = kstrtou32(buf, 10, &qos_value);
+-	if (ret != 1)
+-		return -EINVAL;
++	if (ret)
++		return ret;
+ 
+ 	if (exynos_pm_qos_request_active(&data->sys_pm_qos_min))
+ 		exynos_pm_qos_update_request(&data->sys_pm_qos_min, qos_value);
+@@ -139,7 +175,7 @@ static ssize_t memlat_cpuidle_state_aware_show(struct device *dev,
+ 			container_of(parent, struct platform_device, dev);
+ 	struct exynos_devfreq_data *data = platform_get_drvdata(pdev);
+ 
+-	count += sysfs_emit_at(buf, count, "%d\n", memlat_cpuidle_state_aware[data->cpu]);
++	count += sysfs_emit_at(buf, count, "%d\n", READ_ONCE(memlat_cpuidle_state_aware[data->cpu]));
+ 
+ 	return count;
+ }
+@@ -154,9 +190,14 @@ static ssize_t memlat_cpuidle_state_aware_store(struct device *dev,
+ 			container_of(parent, struct platform_device, dev);
+ 	struct exynos_devfreq_data *data = platform_get_drvdata(pdev);
+ 
+-	ret = kstrtoint(buf, 10, &memlat_cpuidle_state_aware[data->cpu]);
++	int mode;
++
++	ret = kstrtoint(buf, 10, &mode);
+ 	if (ret)
+ 		return ret;
++	if (mode < NO_MEMLAT_CPUIDLE_STATE_AWARE || mode > DEEP_MEMLAT_CPUIDLE_STATE_AWARE)
++		return -EINVAL;
++	WRITE_ONCE(memlat_cpuidle_state_aware[data->cpu], mode);
+ 
+ 	return count;
+ }
+@@ -185,6 +226,8 @@ static int exynos_devfreq_parse_dt(struct device_node *np,
+ 		return -ENODEV;
+ 	if (of_property_read_u32(np, "cpu", &data->cpu))
+ 		return -ENODEV;
++	if (data->cpu >= ARRAY_SIZE(memlat_cpu_qos_array) || data->cpu >= nr_cpu_ids)
++		return -EINVAL;
+ 
+ #if IS_ENABLED(CONFIG_ECT)
+ 	if (of_property_read_string(np, "devfreq_domain_name",
+@@ -259,7 +302,14 @@ static int gs_memlat_devfreq_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+ 	struct exynos_devfreq_data *data;
+-	struct dev_pm_opp;
++	u32 cpu;
++
++	if (of_property_read_u32(pdev->dev.of_node, "cpu", &cpu) ||
++	    cpu >= ARRAY_SIZE(memlat_ready) || cpu >= nr_cpu_ids)
++		return -EINVAL;
++	/* Pair with the monitor registration before creating the OPP table. */
++	if (!smp_load_acquire(&memlat_ready[cpu]))
++		return -EPROBE_DEFER;
+ 
+ 	data = kzalloc(sizeof(*data), GFP_KERNEL);
+ 	if (!data) {
+@@ -270,7 +320,6 @@ static int gs_memlat_devfreq_probe(struct platform_device *pdev)
+ 	data->dev = &pdev->dev;
+ 
+ 	mutex_init(&data->lock);
+-	spin_lock_init(&memlat_cpu_lock);
+ 
+ 	/* parsing devfreq dts data for exynos */
+ 	ret = exynos_devfreq_parse_dt(data->dev->of_node, data);
+@@ -305,16 +354,16 @@ static int gs_memlat_devfreq_probe(struct platform_device *pdev)
+ 		devfreq_add_device(data->dev, &data->devfreq_profile,
+ 				   data->governor_name, data->governor_data);
+ 	if (IS_ERR(data->devfreq)) {
+-		dev_err(data->dev, "failed devfreq device added\n");
+-		ret = -EPROBE_DEFER;
++		ret = dev_err_probe(data->dev, PTR_ERR(data->devfreq),
++				    "failed to add devfreq device\n");
+ 		goto err_devfreq;
+ 	}
+ 
+ 	exynos_pm_qos_add_request(&data->sys_pm_qos_min,
+ 				  (int)data->pm_qos_class,
+ 				  data->min_freq);
+-	memlat_cpu_qos_array[data->cpu] = &data->sys_pm_qos_min;
+ 	memlat_dev_array[data->cpu] = data->dev;
++	smp_store_release(&memlat_cpu_qos_array[data->cpu], &data->sys_pm_qos_min);
+ 
+ 	ret = sysfs_create_file(&data->devfreq->dev.kobj,
+ 				&dev_attr_scaling_devfreq_min.attr);
+@@ -335,6 +384,7 @@ static int gs_memlat_devfreq_probe(struct platform_device *pdev)
+ err_devfreq:
+ 	platform_set_drvdata(pdev, NULL);
+ err_init_table:
++	dev_pm_opp_remove_all_dynamic(data->dev);
+ 	kfree(data->devfreq_profile.freq_table);
+ err_freqtable:
+ err_parse_dt:
+@@ -351,9 +401,17 @@ static void gs_memlat_devfreq_remove(struct platform_device *pdev)
+ 	sysfs_remove_file(&data->devfreq->dev.kobj,
+ 			  &dev_attr_scaling_devfreq_min.attr);
+ 
+-	exynos_pm_qos_remove_request(&data->sys_pm_qos_min);
++	sysfs_remove_file(&data->devfreq->dev.kobj,
++			  &dev_attr_memlat_cpuidle_state_aware.attr);
++	WRITE_ONCE(memlat_cpuidle_state_aware[data->cpu], 0);
++	WRITE_ONCE(memlat_cpu_qos_array[data->cpu], NULL);
++	synchronize_srcu(&memlat_srcu);
++	memlat_dev_array[data->cpu] = NULL;
+ 
+ 	devfreq_remove_device(data->devfreq);
++	exynos_pm_qos_remove_request(&data->sys_pm_qos_min);
++	dev_pm_opp_remove_all_dynamic(data->dev);
++	kfree(data->devfreq_profile.freq_table);
+ 	platform_set_drvdata(pdev, NULL);
+ 	mutex_destroy(&data->lock);
+ 	kfree(data);
+diff --git a/google-modules/soc/gs/drivers/soc/google/acpm/acpm.c b/google-modules/soc/gs/drivers/soc/google/acpm/acpm.c
+index 1a09d551f680..76ec9d85602c 100644
+--- a/google-modules/soc/gs/drivers/soc/google/acpm/acpm.c
++++ b/google-modules/soc/gs/drivers/soc/google/acpm/acpm.c
+@@ -10,6 +10,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
++#include <linux/dcache.h>
+ #include <linux/debugfs.h>
+ #include <linux/interrupt.h>
+ #include <linux/slab.h>
+@@ -234,11 +235,14 @@ DEFINE_SIMPLE_ATTRIBUTE(debug_acpm_framework_cmd_fops,
+ 
+ static void acpm_debugfs_init(struct acpm_info *acpm)
+ {
+-	struct dentry *den;
++	struct dentry *den, *existing;
+ 
+-	den = debugfs_lookup("acpm_framework", NULL);
+-	if (!den)
+-		den = debugfs_create_dir("acpm_framework", NULL);
++	existing = debugfs_lookup("acpm_framework", NULL);
++	if (IS_ERR(existing))
++		return;
++	den = existing ?: debugfs_create_dir("acpm_framework", NULL);
++	if (IS_ERR_OR_NULL(den))
++		return;
+ 
+ 	debugfs_create_file("ipc_loopback_test", 0644, den, acpm,
+ 			    &debug_ipc_loopback_test_fops);
+@@ -252,6 +256,8 @@ static void acpm_debugfs_init(struct acpm_info *acpm)
+ 			    &debug_logb_gprio_level_fops);
+ 	debugfs_create_file("acpm_debug_cmd", 0644, den, acpm,
+ 			    &debug_acpm_framework_cmd_fops);
++	if (existing)
++		dput(existing);
+ }
+ 
+ void *memcpy_align_4(void *dest, const void *src, unsigned int n)
+@@ -403,4 +409,5 @@ static void exynos_acpm_exit(void)
+ }
+ module_exit(exynos_acpm_exit);
+ 
++MODULE_DESCRIPTION("Google GS always-on power manager interface");
+ MODULE_LICENSE("GPL");
+diff --git a/google-modules/soc/gs/drivers/soc/google/acpm/acpm_ipc.c b/google-modules/soc/gs/drivers/soc/google/acpm/acpm_ipc.c
+index cdbf541091b7..aecc1ee63cbc 100644
+--- a/google-modules/soc/gs/drivers/soc/google/acpm/acpm_ipc.c
++++ b/google-modules/soc/gs/drivers/soc/google/acpm/acpm_ipc.c
+@@ -19,6 +19,7 @@
+ #include <linux/sched/clock.h>
+ #include <linux/module.h>
+ #include <linux/workqueue.h>
++#include <linux/dcache.h>
+ #include <linux/debugfs.h>
+ #include <linux/bitmap.h>
+ #include <linux/kernel_stat.h>
+@@ -464,12 +465,15 @@ static void check_response(struct acpm_ipc_ch *channel, struct ipc_config *cfg)
+ 	 */
+ 	if (cfg != NULL) {
+ 		cfg_seq = (cfg->cmd[0] >> ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f;
+-		data = (channel->ch_cfg[cfg_seq - 1].cmd[0] >> ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f;
+-		if (data == cfg_seq) {
+-			memcpy_align_4(cfg->cmd,
+-				channel->ch_cfg[data - 1].cmd,
+-				channel->rx_ch.size);
+-			clear_bit(data - 1, channel->bitmap_seqnum);
++		if (cfg_seq && cfg_seq < SEQ_NUM_MAX) {
++			data = (channel->ch_cfg[cfg_seq - 1].cmd[0] >>
++				ACPM_IPC_PROTOCOL_SEQ_NUM) & 0x3f;
++			if (data == cfg_seq) {
++				memcpy_align_4(cfg->cmd,
++					channel->ch_cfg[data - 1].cmd,
++					channel->rx_ch.size);
++				clear_bit(data - 1, channel->bitmap_seqnum);
++			}
+ 		}
+ 	}
+ 
+@@ -555,7 +559,7 @@ static irqreturn_t acpm_ipc_irq_handler_thread(int irq, void *data)
+ 
+ 	pr_debug("[ACPM]%s, status=0x%X\n", __func__, ipc->intr_status);
+ 	for (i = 0; i < acpm_ipc->num_channels; i++)
+-		if (!ipc->channel[i].polling && (ipc->intr_status & (1 << i)))
++		if (!ipc->channel[i].polling && (ipc->intr_status & (1U << ipc->channel[i].id)))
+ 			dequeue_policy(&ipc->channel[i]);
+ 
+ 	return IRQ_HANDLED;
+@@ -577,7 +581,7 @@ int acpm_ipc_send_data_sync(unsigned int channel_id, struct ipc_config *cfg)
+ 			if (!ret) {
+ 				pr_err("[%s] ipc_timeout!!!\n", __func__);
+ 				ret = -ETIMEDOUT;
+-			} else {
++			} else if (ret > 0) {
+ 				ret = 0;
+ 			}
+ 		}
+@@ -591,15 +595,20 @@ EXPORT_SYMBOL_GPL(acpm_ipc_send_data_sync);
+ #define arch_irq_stat() 0
+ #endif
+ 
+-extern int nr_irqs;
++static unsigned int irq_info_nr;
+ 
+ static void acpm_alloc_irq_info(bool usage)
+ {
+ 	kfree(irq_info);
+-	if (usage)
+-		irq_info = kcalloc(nr_irqs, sizeof(struct cpu_irq_info), GFP_KERNEL);
+-	else
++	if (usage) {
++		irq_info_nr = irq_get_nr_irqs();
++		irq_info = kcalloc(irq_info_nr, sizeof(struct cpu_irq_info), GFP_ATOMIC);
++		if (!irq_info)
++			irq_info_nr = 0;
++	} else {
+ 		irq_info = NULL;
++		irq_info_nr = 0;
++	}
+ }
+ 
+ static void cpu_irq_info_dump(u32 retry)
+@@ -631,7 +640,7 @@ static void cpu_irq_info_dump(u32 retry)
+ 			continue;
+ 
+ 		desc = irq_data_to_desc(data);
+-		if (!desc)
++		if (!desc || !desc->kstat_irqs)
+ 			continue;
+ 
+ 		for_each_possible_cpu(cpu)
+@@ -645,12 +654,12 @@ static void cpu_irq_info_dump(u32 retry)
+ 		else
+ 			name = "???";
+ 
+-		if (irq_info && retry == 1) {
++		if (irq_info && i < irq_info_nr && retry == 1) {
+ 			irq_info[i].irq_num = i;
+ 			irq_info[i].hwirq_num = desc->irq_data.hwirq;
+ 			irq_info[i].irq_stat = irq_cnt;
+ 			irq_info[i].name = name;
+-		} else if (irq_info && retry == 5) {
++		} else if (irq_info && i < irq_info_nr && retry == 5) {
+ 			delta = irq_cnt - irq_info[i].irq_stat;
+ 			if (delta > 0) {
+ 				pr_info("irq-%-4d(hwirq-%-3d) delta of irqs: %8u %s\n",
+@@ -696,7 +705,7 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
+ 	unsigned long flags;
+ 	unsigned int cnt_10us = 0;
+ 
+-	if (channel_id >= acpm_ipc->num_channels && !cfg)
++	if (channel_id >= acpm_ipc->num_channels || !cfg)
+ 		return -EIO;
+ 
+ 	channel = &acpm_ipc->channel[channel_id];
+@@ -750,10 +759,18 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
+ 	check_response(channel, NULL);
+ 
+ 	/* Prevent channel->seq_num from being re-used */
+-	do {
+-		if (++channel->seq_num == SEQ_NUM_MAX)
+-			channel->seq_num = 1;
+-	} while (test_bit(channel->seq_num - 1, channel->bitmap_seqnum));
++	{
++		unsigned int tries = 0;
++
++		do {
++			if (tries++ >= SEQ_NUM_MAX - 1) {
++				spin_unlock_irqrestore(&channel->tx_lock, flags);
++				return -EBUSY;
++			}
++			if (++channel->seq_num == SEQ_NUM_MAX)
++				channel->seq_num = 1;
++		} while (test_bit(channel->seq_num - 1, channel->bitmap_seqnum));
++	}
+ 
+ 	/* Clear ch_cfg for upcoming responses */
+ 	memset(channel->ch_cfg[channel->seq_num - 1].cmd, 0,
+@@ -823,13 +840,13 @@ static int __acpm_ipc_send_data(unsigned int channel_id, struct ipc_config *cfg)
+ 						acpm_ktop_init();
+ 					}
+ 					++retry_cnt;
++					cnt_10us = 0;
+ 
+ 					goto retry;
+ 				} else {
+ 					++retry_cnt;
+ 					continue;
+ 				}
+-				cnt_10us = 0;
+ 			} else {
+ 				if (preemptible()) {
+ 					/*assume at least 50us delay here*/
+@@ -893,8 +910,8 @@ static int log_buffer_init(struct device *dev, struct device_node *node)
+ 	void __iomem *base;
+ 
+ 	acpm_debug = devm_kzalloc(dev, sizeof(struct acpm_debug_info), GFP_KERNEL);
+-	if (IS_ERR(acpm_debug))
+-		return PTR_ERR(acpm_debug);
++	if (!acpm_debug)
++		return -ENOMEM;
+ 
+ 	base = acpm_ipc->sram_base;
+ 	acpm_debug->time_index = base + acpm_ipc->initdata->ktime_index;
+@@ -1044,13 +1061,18 @@ DEFINE_SIMPLE_ATTRIBUTE(debug_acpm_ipc_panic_action_fops,
+ 
+ static void acpm_ipc_debugfs_init(struct acpm_ipc_info *acpm_ipc)
+ {
+-	struct dentry *den;
++	struct dentry *den, *existing;
+ 
+-	den = debugfs_lookup("acpm_framework", NULL);
+-	if (!den)
+-		den = debugfs_create_dir("acpm_framework", NULL);
++	existing = debugfs_lookup("acpm_framework", NULL);
++	if (IS_ERR(existing))
++		return;
++	den = existing ?: debugfs_create_dir("acpm_framework", NULL);
++	if (IS_ERR_OR_NULL(den))
++		return;
+ 	debugfs_create_file("acpm_ipc_panic_action", 0644, den, acpm_ipc,
+ 			    &debug_acpm_ipc_panic_action_fops);
++	if (existing)
++		dput(existing);
+ }
+ 
+ int acpm_ipc_probe(struct platform_device *pdev)
+@@ -1070,8 +1092,8 @@ int acpm_ipc_probe(struct platform_device *pdev)
+ 	acpm_ipc = devm_kzalloc(&pdev->dev,
+ 				sizeof(struct acpm_ipc_info), GFP_KERNEL);
+ 
+-	if (IS_ERR(acpm_ipc))
+-		return PTR_ERR(acpm_ipc);
++	if (!acpm_ipc)
++		return -ENOMEM;
+ 
+ 	acpm_ipc->irq = irq_of_parse_and_map(node, 0);
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h b/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h
+index 4e76e2ec7775..e2b52afafa5c 100644
+--- a/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h
++++ b/google-modules/soc/gs/drivers/soc/google/eh/eh_internal.h
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/eh.h>
+ #include "eh_regs.h"
++#include <linux/mutex.h>
+ #include <linux/spinlock_types.h>
+ #include <linux/wait.h>
+ #include <linux/kobject.h>
+@@ -83,6 +84,11 @@ struct eh_device {
+ 	struct device *s2mpu;
+ 
+ 	int error_irq;
++	int error_irq_num;
++	int comp_irq_num;
++
++	struct mutex state_lock;
++	bool active;
+ 
+ 	/*
+ 	 * no interrupts, need to use a polling
+diff --git a/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c b/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c
+index 4cc83ffc20ec..09cc5a91b2cf 100644
+--- a/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c
++++ b/google-modules/soc/gs/drivers/soc/google/eh/eh_main.c
+@@ -689,7 +689,11 @@ static int eh_comp_thread(void *data)
+ 		int ret;
+ 		bool slept = false;
+ 
+-		wait_event_freezable(eh_dev->comp_wq, ready_to_run(eh_dev, &slept));
++		wait_event_freezable(eh_dev->comp_wq,
++				     ready_to_run(eh_dev, &slept) ||
++				     kthread_should_stop());
++		if (kthread_should_stop())
++			break;
+ 
+ 		/*
+ 		 * The condition check above is racy so the schedule
+@@ -758,19 +762,18 @@ static int eh_sw_init(struct eh_device *eh_dev, int error_irq, int comp_irq)
+ 	eh_dev->comp_thread = kthread_run(eh_comp_thread, eh_dev, "eh_comp_thread");
+ 	if (IS_ERR(eh_dev->comp_thread)) {
+ 		ret = PTR_ERR(eh_dev->comp_thread);
++		eh_dev->comp_thread = NULL;
+ 		goto free_error_irq;
+ 	}
+ 
+-	spin_lock(&eh_dev_list_lock);
+-	list_add(&eh_dev->eh_dev_list, &eh_dev_list);
+-	spin_unlock(&eh_dev_list_lock);
+-
+ 	return 0;
+ 
+ free_error_irq:
+ 	free_irq(eh_dev->error_irq, eh_dev);
++	eh_dev->error_irq = 0;
+ free_comp_irq:
+ 	free_irq(eh_dev->comp_irq, eh_dev);
++	eh_dev->comp_irq = 0;
+ 	return ret;
+ }
+ 
+@@ -894,94 +897,19 @@ static int eh_init_decompression(struct eh_device *eh_dev)
+ 	return ret;
+ }
+ 
+-static void eh_hw_deinit(struct eh_device *eh_dev)
+-{
+-	eh_deinit_decompression(eh_dev);
+-	eh_deinit_compression(eh_dev);
+-	iounmap(eh_dev->regs);
+-	eh_dev->regs = NULL;
+-}
+-
+-static void eh_sw_deinit(struct eh_device *eh_dev)
+-{
+-	if (eh_dev->error_irq) {
+-		free_irq(eh_dev->error_irq, eh_dev);
+-		eh_dev->error_irq = 0;
+-	}
+-
+-	if (eh_dev->comp_irq) {
+-		free_irq(eh_dev->comp_irq, eh_dev);
+-		eh_dev->comp_irq = 0;
+-	}
+-
+-	if (eh_dev->comp_thread) {
+-		kthread_stop(eh_dev->comp_thread);
+-		eh_dev->comp_thread = NULL;
+-	}
+-}
+-
+-/* Initialize HW related stuff */
+-static int eh_hw_init(struct eh_device *eh_dev, unsigned short fifo_size,
+-		      phys_addr_t regs, unsigned short quirks)
++static void eh_hw_disable_regs(struct eh_device *eh_dev)
+ {
+-	int ret;
+-	unsigned long feature;
+-
+-	eh_dev->quirks = quirks;
+-
+-	eh_dev->regs = ioremap(regs, EH_REGS_SIZE);
+-	if (!eh_dev->regs)
+-		return -ENOMEM;
+-
+-	feature = readq(eh_dev->regs + EH_REG_HWFEATURES2);
+-	eh_dev->decompr_cmd_count = EH_FEATURES2_DECOMPR_CMDS(feature);
+-
+-	/*
+-	 * Since EH uses per-cpu mapping for decompression bounce buffer, it
+-	 * couldn't support if the number of CPUs is greater than the number
+-	 * of decompression command register.
+-	 */
+-	if (eh_dev->decompr_cmd_count > num_possible_cpus()) {
+-		pr_err("Too many cpus to support EH decompresion: cpus %d decopmrcmd %d\n",
+-		       num_possible_cpus(), eh_dev->decompr_cmd_count);
+-		ret = -EINVAL;
+-		goto iounmap;
+-	}
+-
+-	if (eh_init_compression(eh_dev, fifo_size)) {
+-		ret = -EINVAL;
+-		goto iounmap;
+-	}
+-
+-	if (eh_init_decompression(eh_dev)) {
+-		ret = -EINVAL;
+-		goto deinit_compr;
+-	}
+-
+-	/* reset the block */
+-	if (eh_reset(eh_dev)) {
+-		ret = -ETIMEDOUT;
+-		goto deinit_decompr;
+-	}
+-
+-	/* set up the fifo and enable */
+-	eh_compr_fifo_init(eh_dev);
+-
+-	/* enable all the interrupts */
+-	writeq(0, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
+-
+-	return 0;
++	unsigned long data;
+ 
+-deinit_decompr:
+-	eh_deinit_decompression(eh_dev);
+-deinit_compr:
+-	eh_deinit_compression(eh_dev);
+-iounmap:
+-	iounmap(eh_dev->regs);
+-	eh_dev->regs = NULL;
++	/* disable all interrupts */
++	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
++	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_CMP);
++	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_DCMP);
+ 
+-	pr_err("failed to eh_hw_init %d\n", ret);
+-	return ret;
++	/* disable compression FIFO */
++	data = readq(eh_dev->regs + EH_REG_CDESC_CTRL);
++	data &= ~(1UL << EH_CDESC_CTRL_COMPRESS_ENABLE_SHIFT);
++	writeq(data, eh_dev->regs + EH_REG_CDESC_CTRL);
+ }
+ 
+ #define EH_ATTR_RO(_name) \
+@@ -1018,8 +946,10 @@ static void eh_kobj_release(struct kobject *kobj)
+ {
+ 	struct eh_device *eh_dev = container_of(kobj, struct eh_device, kobj);
+ 
+-	eh_sw_deinit(eh_dev);
+-	eh_hw_deinit(eh_dev);
++	if (eh_dev->regs) {
++		iounmap(eh_dev->regs);
++		eh_dev->regs = NULL;
++	}
+ 	kfree(eh_dev);
+ }
+ 
+@@ -1029,38 +959,6 @@ static struct kobj_type eh_ktype = {
+ 	.default_groups = eh_groups,
+ };
+ 
+-/* EmeraldHill initialization entry */
+-static int eh_init(struct device *device, struct eh_device *eh_dev,
+-		   unsigned short fifo_size, phys_addr_t regs, int error_irq,
+-		   int comp_irq, unsigned short quirks)
+-{
+-	int ret;
+-
+-	/* verify fifo_size is a power of two and less than 32k */
+-	if (!fifo_size || __ffs(fifo_size) != __fls(fifo_size) ||
+-	    (fifo_size > EH_MAX_FIFO_SIZE)) {
+-		pr_err("invalid fifo size %u\n", fifo_size);
+-		return -EINVAL;
+-	}
+-
+-	ret = eh_hw_init(eh_dev, fifo_size, regs, quirks);
+-	if (ret)
+-		return ret;
+-
+-	ret = eh_sw_init(eh_dev, error_irq, comp_irq);
+-	if (ret) {
+-		eh_hw_deinit(eh_dev);
+-		return ret;
+-	}
+-
+-	ret = kobject_init_and_add(&eh_dev->kobj, &eh_ktype,
+-				   kernel_kobj, "%s", "eh");
+-	if (ret)
+-		kobject_put(&eh_dev->kobj);
+-
+-	return ret;
+-}
+-
+ static void eh_setup_dcmd(struct eh_device *eh_dev, unsigned int index,
+ 			  void *src, unsigned int slen, struct page *dst_page)
+ {
+@@ -1199,21 +1097,154 @@ int eh_decompress_page(struct eh_device *eh_dev, void *src,
+ }
+ EXPORT_SYMBOL(eh_decompress_page);
+ 
++static int eh_s2mpu_suspend(struct eh_device *eh_dev)
++{
++	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
++		? pkvm_s2mpu_suspend(eh_dev->s2mpu) : 0;
++}
++
++static int eh_s2mpu_resume(struct eh_device *eh_dev)
++{
++	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
++		? pkvm_s2mpu_resume(eh_dev->s2mpu) : 0;
++}
++
++static int eh_activate(struct eh_device *eh_dev)
++{
++	int ret;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (eh_dev->active) {
++		mutex_unlock(&eh_dev->state_lock);
++		return 0;
++	}
++
++	ret = eh_init_compression(eh_dev, eh_dev->fifo_size);
++	if (ret)
++		goto unlock;
++
++	ret = eh_init_decompression(eh_dev);
++	if (ret)
++		goto deinit_compr;
++
++	ret = pm_runtime_resume_and_get(eh_dev->dev);
++	if (ret) {
++		dev_err(eh_dev->dev, "pm_runtime_resume_and_get returned %d\n", ret);
++		goto deinit_decompr;
++	}
++
++	ret = clk_prepare_enable(eh_dev->clk);
++	if (ret)
++		goto put_pm_runtime;
++
++	ret = eh_s2mpu_resume(eh_dev);
++	if (ret) {
++		dev_err(eh_dev->dev, "could not resume s2mpu: %d\n", ret);
++		goto disable_clk;
++	}
++
++	/* reset the block */
++	if (eh_reset(eh_dev)) {
++		ret = -ETIMEDOUT;
++		goto suspend_s2mpu;
++	}
++
++	/* set up the fifo and enable */
++	eh_compr_fifo_init(eh_dev);
++
++	/* enable error interrupts */
++	writeq(0, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
++
++	ret = eh_sw_init(eh_dev, eh_dev->error_irq_num, eh_dev->comp_irq_num);
++	if (ret)
++		goto disable_regs;
++
++	eh_dev->active = true;
++	mutex_unlock(&eh_dev->state_lock);
++	return 0;
++
++disable_regs:
++	eh_hw_disable_regs(eh_dev);
++suspend_s2mpu:
++	eh_s2mpu_suspend(eh_dev);
++disable_clk:
++	clk_disable_unprepare(eh_dev->clk);
++put_pm_runtime:
++	pm_runtime_put_sync(eh_dev->dev);
++deinit_decompr:
++	eh_deinit_decompression(eh_dev);
++deinit_compr:
++	eh_deinit_compression(eh_dev);
++unlock:
++	mutex_unlock(&eh_dev->state_lock);
++	return ret;
++}
++
++static void eh_deactivate(struct eh_device *eh_dev)
++{
++	int ret;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (!eh_dev->active) {
++		mutex_unlock(&eh_dev->state_lock);
++		return;
++	}
++
++	if (eh_dev->comp_thread) {
++		kthread_stop(eh_dev->comp_thread);
++		eh_dev->comp_thread = NULL;
++	}
++
++	eh_hw_disable_regs(eh_dev);
++
++	if (eh_dev->error_irq) {
++		free_irq(eh_dev->error_irq, eh_dev);
++		eh_dev->error_irq = 0;
++	}
++
++	if (eh_dev->comp_irq) {
++		free_irq(eh_dev->comp_irq, eh_dev);
++		eh_dev->comp_irq = 0;
++	}
++
++	ret = eh_s2mpu_suspend(eh_dev);
++	if (ret)
++		dev_err(eh_dev->dev, "could not suspend s2mpu: %d\n", ret);
++
++	clk_disable_unprepare(eh_dev->clk);
++	pm_runtime_put_sync(eh_dev->dev);
++
++	eh_deinit_decompression(eh_dev);
++	eh_deinit_compression(eh_dev);
++
++	eh_dev->active = false;
++	mutex_unlock(&eh_dev->state_lock);
++}
++
+ struct eh_device *eh_create(eh_cb_fn comp)
+ {
+ 	struct eh_device *ret = ERR_PTR(-ENODEV);
++	int err;
+ 
+ 	spin_lock(&eh_dev_list_lock);
+ 	if (!list_empty(&eh_dev_list)) {
+ 		ret = list_first_entry(&eh_dev_list, struct eh_device,
+ 				       eh_dev_list);
+-		list_del(&ret->eh_dev_list);
++		list_del_init(&ret->eh_dev_list);
+ 	}
+ 	spin_unlock(&eh_dev_list_lock);
+ 	if (IS_ERR(ret))
+ 		return ret;
+ 
+ 	ret->comp_callback = comp;
++	err = eh_activate(ret);
++	if (err) {
++		ret->comp_callback = NULL;
++		spin_lock(&eh_dev_list_lock);
++		list_add(&ret->eh_dev_list, &eh_dev_list);
++		spin_unlock(&eh_dev_list_lock);
++		return ERR_PTR(err);
++	}
+ 
+ 	return ret;
+ }
+@@ -1221,6 +1252,7 @@ EXPORT_SYMBOL(eh_create);
+ 
+ void eh_destroy(struct eh_device *eh_dev)
+ {
++	eh_deactivate(eh_dev);
+ 	eh_dev->comp_callback = NULL;
+ 	spin_lock(&eh_dev_list_lock);
+ 	list_add(&eh_dev->eh_dev_list, &eh_dev_list);
+@@ -1228,18 +1260,6 @@ void eh_destroy(struct eh_device *eh_dev)
+ }
+ EXPORT_SYMBOL(eh_destroy);
+ 
+-static int eh_s2mpu_suspend(struct eh_device *eh_dev)
+-{
+-	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
+-		? pkvm_s2mpu_suspend(eh_dev->s2mpu) : 0;
+-}
+-
+-static int eh_s2mpu_resume(struct eh_device *eh_dev)
+-{
+-	return (IS_ENABLED(CONFIG_PKVM_S2MPU) && eh_dev->s2mpu)
+-		? pkvm_s2mpu_resume(eh_dev->s2mpu) : 0;
+-}
+-
+ #ifdef CONFIG_OF
+ static int eh_of_probe(struct platform_device *pdev)
+ {
+@@ -1247,9 +1267,21 @@ static int eh_of_probe(struct platform_device *pdev)
+ 	struct resource *mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	int irqs[2], nr_irqs = 0, ret = 0;
+ 	unsigned short quirks = 0;
++	unsigned long feature;
+ 	struct clk *clk;
+ 	struct device *s2mpu = NULL;
+ 
++	if (!mem)
++		return -EINVAL;
++
++	/* verify fifo_size is a power of two and less than 32k */
++	if (!eh_default_fifo_size ||
++	    __ffs(eh_default_fifo_size) != __fls(eh_default_fifo_size) ||
++	    (eh_default_fifo_size > EH_MAX_FIFO_SIZE)) {
++		pr_err("invalid fifo size %u\n", eh_default_fifo_size);
++		return -EINVAL;
++	}
++
+ 	if (IS_ENABLED(CONFIG_PKVM_S2MPU)) {
+ 		s2mpu = pkvm_s2mpu_of_parse(&pdev->dev);
+ 		if (IS_ERR(s2mpu)) {
+@@ -1265,9 +1297,9 @@ static int eh_of_probe(struct platform_device *pdev)
+ 	pr_info("starting probing\n");
+ 
+ 	pm_runtime_enable(&pdev->dev);
+-	ret = pm_runtime_get_sync(&pdev->dev);
++	ret = pm_runtime_resume_and_get(&pdev->dev);
+ 	if (ret) {
+-		dev_err(&pdev->dev, "pm_runtime_get_sync returned %d\n", ret);
++		dev_err(&pdev->dev, "pm_runtime_resume_and_get returned %d\n", ret);
+ 		goto disable_pm_runtime;
+ 	}
+ 
+@@ -1301,22 +1333,63 @@ static int eh_of_probe(struct platform_device *pdev)
+ 		goto put_disable_clk;
+ 	}
+ 
+-	ret = eh_init(&pdev->dev, eh_dev, eh_default_fifo_size, mem->start,
+-		      irqs[0], irqs[1], quirks);
+-	if (ret)
++	mutex_init(&eh_dev->state_lock);
++	INIT_LIST_HEAD(&eh_dev->eh_dev_list);
++	eh_dev->dev = &pdev->dev;
++	eh_dev->clk = clk;
++	eh_dev->s2mpu = s2mpu;
++	eh_dev->quirks = quirks;
++	eh_dev->fifo_size = eh_default_fifo_size;
++	eh_dev->error_irq_num = irqs[0];
++	eh_dev->comp_irq_num = irqs[1];
++
++	eh_dev->regs = ioremap(mem->start, EH_REGS_SIZE);
++	if (!eh_dev->regs) {
++		ret = -ENOMEM;
+ 		goto free_ehdev;
++	}
+ 
+-	eh_dev->s2mpu = s2mpu;
+-	ret = eh_s2mpu_resume(eh_dev);
+-	if (ret)
+-		dev_err(&pdev->dev, "could not resume s2mpu: %d", ret);
++	feature = readq(eh_dev->regs + EH_REG_HWFEATURES2);
++	eh_dev->decompr_cmd_count = EH_FEATURES2_DECOMPR_CMDS(feature);
++
++	/*
++	 * Since EH uses per-cpu mapping for decompression bounce buffer, it
++	 * couldn't support if the number of CPUs is greater than the number
++	 * of decompression command register.
++	 */
++	if (eh_dev->decompr_cmd_count > num_possible_cpus()) {
++		pr_err("Too many cpus to support EH decompresion: cpus %d decopmrcmd %d\n",
++		       num_possible_cpus(), eh_dev->decompr_cmd_count);
++		ret = -EINVAL;
++		goto iounmap_regs;
++	}
++
++	/* Keep hardware powered off and clock gated until a client attaches. */
++	eh_hw_disable_regs(eh_dev);
++	clk_disable_unprepare(clk);
++	pm_runtime_put_sync(&pdev->dev);
++
++	ret = kobject_init_and_add(&eh_dev->kobj, &eh_ktype,
++				   kernel_kobj, "%s", "eh");
++	if (ret) {
++		kobject_put(&eh_dev->kobj);
++		clk_put(clk);
++		pm_runtime_disable(&pdev->dev);
++		pr_err("Fail to probe %d\n", ret);
++		return ret;
++	}
+ 
+-	eh_dev->clk = clk;
+ 	platform_set_drvdata(pdev, eh_dev);
++	spin_lock(&eh_dev_list_lock);
++	list_add(&eh_dev->eh_dev_list, &eh_dev_list);
++	spin_unlock(&eh_dev_list_lock);
+ 
+-	pr_info("starting probing done\n");
++	pr_info("starting probing done (idle until client attaches)\n");
+ 	return 0;
+ 
++iounmap_regs:
++	iounmap(eh_dev->regs);
++	eh_dev->regs = NULL;
+ free_ehdev:
+ 	kfree(eh_dev);
+ put_disable_clk:
+@@ -1336,9 +1409,12 @@ static void eh_of_remove(struct platform_device *pdev)
+ {
+ 	struct eh_device *eh_dev = platform_get_drvdata(pdev);
+ 
+-	clk_disable_unprepare(eh_dev->clk);
++	spin_lock(&eh_dev_list_lock);
++	list_del_init(&eh_dev->eh_dev_list);
++	spin_unlock(&eh_dev_list_lock);
++
++	eh_deactivate(eh_dev);
+ 	clk_put(eh_dev->clk);
+-	pm_runtime_put_sync(&pdev->dev);
+ 	pm_runtime_disable(&pdev->dev);
+ 
+ 	kobject_put(&eh_dev->kobj);
+@@ -1346,24 +1422,21 @@ static void eh_of_remove(struct platform_device *pdev)
+ 
+ static int eh_suspend(struct device *dev)
+ {
+-	unsigned long data;
+ 	struct eh_device *eh_dev = dev_get_drvdata(dev);
+-	int ret;
++	int ret = 0;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (!eh_dev->active)
++		goto out;
+ 
+ 	/* check pending work */
+ 	if (atomic_read(&eh_dev->nr_request) > 0) {
+ 		pr_warn("block suspend (compression pending)\n");
+-		return -EBUSY;
++		ret = -EBUSY;
++		goto out;
+ 	}
+ 
+-	/* disable all interrupts */
+-	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_ERROR);
+-	writeq(~0UL, eh_dev->regs + EH_REG_INTRP_MASK_DCMP);
+-
+-	/* disable compression FIFO */
+-	data = readq(eh_dev->regs + EH_REG_CDESC_CTRL);
+-	data &= ~(1UL << EH_CDESC_CTRL_COMPRESS_ENABLE_SHIFT);
+-	writeq(data, eh_dev->regs + EH_REG_CDESC_CTRL);
++	eh_hw_disable_regs(eh_dev);
+ 
+ 	/* disable EH clock */
+ 	clk_disable_unprepare(eh_dev->clk);
+@@ -1374,13 +1447,19 @@ static int eh_suspend(struct device *dev)
+ 
+ 	dev_dbg(dev, "EH suspended\n");
+ 
+-	return 0;
++out:
++	mutex_unlock(&eh_dev->state_lock);
++	return ret;
+ }
+ 
+ static int eh_resume(struct device *dev)
+ {
+ 	struct eh_device *eh_dev = dev_get_drvdata(dev);
+-	int ret;
++	int ret = 0;
++
++	mutex_lock(&eh_dev->state_lock);
++	if (!eh_dev->active)
++		goto out;
+ 
+ 	ret = eh_s2mpu_resume(eh_dev);
+ 	if (ret)
+@@ -1397,7 +1476,10 @@ static int eh_resume(struct device *dev)
+ 	writeq(0, eh_dev->regs + EH_REG_INTRP_MASK_DCMP);
+ 
+ 	dev_dbg(dev, "EH resumed\n");
+-	return 0;
++
++out:
++	mutex_unlock(&eh_dev->state_lock);
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops eh_pm_ops = {
+diff --git a/google-modules/soc/gs/drivers/soc/google/pt/pt.c b/google-modules/soc/gs/drivers/soc/google/pt/pt.c
+index b5935293f50e..e5645ccab420 100644
+--- a/google-modules/soc/gs/drivers/soc/google/pt/pt.c
++++ b/google-modules/soc/gs/drivers/soc/google/pt/pt.c
+@@ -249,6 +249,10 @@ static int pt_resize_thread(void *data)
+ 	int id;
+ 
+ 	while (!kthread_should_stop()) {
++		const char *handle_name = NULL;
++		const char *prop_name = NULL;
++		ptid_t ptid = PT_PTID_INVALID;
++
+ 		spin_lock_irq(&pt_internal_data.sl);
+ 
+ 		pts = pt_resize_list_next(&size);
+@@ -256,25 +260,28 @@ static int pt_resize_thread(void *data)
+ 			handle = pts->handle;
+ 			resize_callback = handle->resize_callback;
+ 			id = ((char *)pts - (char *)handle->pts) / sizeof(handle->pts[0]);
+-			resize_callback(handle->data, id, size);
+ 			driver = pts->driver;
+-			trace_pt_resize_callback(
+-				handle->node->name,
+-				driver->properties->nodes[pts->property_index]->name, false,
+-				(int)size, pts->ptid);
++			handle_name = handle->node->name;
++			prop_name = driver->properties->nodes[pts->property_index]->name;
++			ptid = pts->ptid;
+ 		}
+ 
+ 		spin_unlock_irq(&pt_internal_data.sl);
+ 
+-		/* List was empty, wait to be notified by pt_resize_list_add */
+-		if (pts == NULL) {
++		if (pts != NULL) {
++			if (resize_callback)
++				resize_callback(handle->data, id, size);
++			trace_pt_resize_callback(handle_name, prop_name, false,
++						 (int)size, ptid);
++		} else {
++			/* List was empty, wait to be notified by pt_resize_list_add */
+ 			int ret;
+ 			do {
+ 				ret = wait_event_interruptible(
+ 					pt_internal_data.resize_wq,
+ 					!list_empty(&pt_internal_data.resize_list) ||
+ 						kthread_should_stop());
+-			} while (ret);
++			} while (ret && !kthread_should_stop());
+ 		}
+ 	}
+ 
+@@ -548,6 +555,7 @@ static int pt_handle_sysctl_register(struct pt_handle *handle)
+ 		goto exit_free_tmp_dir_path;
+ 	}
+ 
++	handle->sysctl_table = sysctl_table;
+ 	kfree(tmp_dir_path);
+ 	return 0;
+ 
+@@ -569,7 +577,6 @@ static void pt_handle_sysctl_unregister(struct pt_handle *handle)
+ void pt_global_disable(struct pt_global *global)
+ {
+ 	void *data;
+-	int property_index;
+ 	unsigned long flags;
+ 
+ 	if (!global->driver)
+@@ -581,14 +588,6 @@ void pt_global_disable(struct pt_global *global)
+ 		goto out_unlock;
+ 
+ 	data = global->driver->data;
+-	property_index = global->property_index;
+-	global->ptid = global->driver->ops->alloc(data,
+-						  property_index,
+-						  NULL,
+-						  pt_resize_internal_nop);
+-	if (global->ptid == PT_PTID_INVALID)
+-		goto out_unlock;
+-
+ 	global->driver->ops->disable(data, global->ptid);
+ 	global->driver->ops->free(data, global->ptid);
+ 	global->ptid = PT_PTID_INVALID;
+@@ -638,7 +637,7 @@ ptpbha_t pt_pbha(struct device_node *node, int id)
+ 	spin_lock_irqsave(&pt_internal_data.sl, flags);
+ 	handle = pt_handle_search(node);
+ 	spin_unlock_irqrestore(&pt_internal_data.sl, flags);
+-	if (!handle || id >= handle->id_cnt)
++	if (!handle || id < 0 || id >= handle->id_cnt)
+ 		return PT_PBHA_INVALID;
+ 	spin_lock_irqsave(&handle->lock, flags);
+ 	ptid = handle->pts[id].ptid;
+@@ -696,11 +695,11 @@ ptid_t pt_client_mutate_size(struct pt_handle *handle, int old_id, int new_id, s
+ 	struct pt_driver *driver;
+ 	unsigned long flags;
+ 
++	pt_handle_check(handle, old_id);
++	pt_handle_check(handle, new_id);
+ 	driver = handle->pts[old_id].driver;
+ 	if (driver != handle->pts[new_id].driver)
+ 		return PT_PTID_INVALID;
+-	pt_handle_check(handle, old_id);
+-	pt_handle_check(handle, new_id);
+ 	spin_lock_irqsave(&handle->lock, flags);
+ 	if ((!handle->pts[old_id].enabled) || (handle->pts[new_id].enabled)) {
+ 		spin_unlock_irqrestore(&handle->lock, flags);
+diff --git a/google-modules/soc/gs/drivers/soc/google/pt/slc_acpm.c b/google-modules/soc/gs/drivers/soc/google/pt/slc_acpm.c
+index b0b26bc0f116..a777cb5587ae 100644
+--- a/google-modules/soc/gs/drivers/soc/google/pt/slc_acpm.c
++++ b/google-modules/soc/gs/drivers/soc/google/pt/slc_acpm.c
+@@ -195,7 +195,7 @@ static bool slc_version_check(struct slc_acpm_driver_data *driver_data)
+ 	of_node_get(driver_data->pdev->dev.of_node);
+ 	sub_node = of_find_node_by_name(driver_data->pdev->dev.of_node,
+ 					"async");
+-	if (IS_ERR(sub_node) || (driver_data->version < PT_VERSION_ASYNC)) {
++	if (!sub_node || (driver_data->version < PT_VERSION_ASYNC)) {
+ 		dev_err(&driver_data->pdev->dev, "No asynchronous node");
+ 		of_node_put(sub_node);
+ 		return true;
+@@ -212,7 +212,7 @@ static bool slc_version_check(struct slc_acpm_driver_data *driver_data)
+ 	dev_info(&driver_data->pdev->dev,
+ 			"Asynchronous notification enabled");
+ 
+-	/* FIXME: this leaks sub_node */
++	of_node_put(sub_node);
+ 
+ 	return true;
+ }
+@@ -354,7 +354,8 @@ static ptid_t slc_acpm_alloc(void *data, int property_index, void *resize_data,
+ 		return ret;
+ 
+ 	pt_ptid_data_decode(ret, &ptid, &retnb);
+-
++	if (ptid < 0 || ptid >= PT_PTID_MAX)
++		return PT_PTID_INVALID;
+ 
+ 	spin_lock_irqsave(&driver_data->sl, flags);
+ 	driver_data->ptids[ptid].vptid = vptid;
+@@ -380,6 +381,9 @@ static ptid_t slc_acpm_mutate(void *data, ptid_t ptid, void *resize_data,
+ 	u32 pbha;
+ 	u32 priority;
+ 
++	if (ptid < 0 || ptid >= PT_PTID_MAX)
++		return PT_PTID_INVALID;
++
+ 	if (!slc_version_check(driver_data))
+ 		return PT_PTID_INVALID;
+ 
+@@ -411,6 +415,9 @@ static ptpbha_t slc_acpm_pbha(void *data, ptid_t ptid)
+ 	struct slc_acpm_driver_data *driver_data =
+ 		(struct slc_acpm_driver_data *)data;
+ 
++	if (ptid < 0 || ptid >= PT_PTID_MAX)
++		return 0;
++
+ 	return driver_data->ptids[ptid].pbha & PT_PBHA_MASK;
+ }
+ 
+@@ -421,6 +428,8 @@ static void slc_acpm_free(void *data, ptid_t ptid)
+ 	unsigned int arg;
+ 	unsigned long flags;
+ 
++	if (ptid < 0 || ptid >= PT_PTID_MAX)
++		return;
+ 	if (!slc_version_check(driver_data))
+ 		return;
+ 	arg = (unsigned int)ptid;
+@@ -437,6 +446,8 @@ static void slc_acpm_enable(void *data, ptid_t ptid)
+ 	struct slc_acpm_driver_data *driver_data =
+ 				(struct slc_acpm_driver_data *)data;
+ 
++	if (ptid < 0 || ptid >= PT_PTID_MAX)
++		return;
+ 	if (!slc_version_check(driver_data))
+ 		return;
+ 	slc_acpm_apply(driver_data, ptid, false);
+@@ -449,6 +460,8 @@ static void slc_acpm_disable(void *data, ptid_t ptid)
+ 	struct slc_acpm_driver_data *driver_data =
+ 				(struct slc_acpm_driver_data *)data;
+ 
++	if (ptid < 0 || ptid >= PT_PTID_MAX)
++		return;
+ 	if (!slc_version_check(driver_data))
+ 		return;
+ 	slc_acpm_apply(driver_data, ptid, true);
+@@ -505,8 +518,13 @@ static int slc_acpm_probe(struct platform_device *pdev)
+ 
+ 	driver_data->driver = pt_driver_register(pdev->dev.of_node,
+ 			&slc_acpm_ops, driver_data);
+-	if (IS_ERR(driver_data->driver))
+-		return PTR_ERR(driver_data->driver);
++	if (IS_ERR(driver_data->driver)) {
++		int ret = PTR_ERR(driver_data->driver);
++
++		platform_set_drvdata(pdev, NULL);
++		kfree(driver_data);
++		return ret;
++	}
+ 
+ 	slc_debugfs_init(driver_data);
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/pt/slc_pmon.c b/google-modules/soc/gs/drivers/soc/google/pt/slc_pmon.c
+index eb3ff59ef231..4afc8e4bd17c 100644
+--- a/google-modules/soc/gs/drivers/soc/google/pt/slc_pmon.c
++++ b/google-modules/soc/gs/drivers/soc/google/pt/slc_pmon.c
+@@ -204,6 +204,8 @@ static void slc_pmon_pmu_start(struct perf_event *event, int pmu_flags)
+ {
+ 	dev_dbg(slc_pmon_pmu.dev, "Start perf_event [event: %llu]",
+ 		event->attr.config);
++	if (event->hw.config == INVALID_COUNTER)
++		return;
+ 	if (event->hw.state & PERF_HES_STOPPED) {
+ 		// Force the update of the latest accumulator value.
+ 		slc_acpm_update_accumulator(event->hw.config,
+@@ -218,6 +220,8 @@ static void slc_pmon_pmu_stop(struct perf_event *event, int pmu_flags)
+ {
+ 	dev_dbg(slc_pmon_pmu.dev, "Stop perf_event [event: %llu]",
+ 		event->attr.config);
++	if (event->hw.config == INVALID_COUNTER)
++		return;
+ 	if (event->hw.state & PERF_HES_STOPPED)
+ 		return;
+ 	if ((pmu_flags & PERF_EF_UPDATE) &&
+@@ -426,13 +430,6 @@ static int slc_pmon_event_init(void)
+ 			       (i + 1));
+ 			return -ENOMEM;
+ 		}
+-		slc_pmon_state.events.platform_pmu_event_attrs[i] = kzalloc(
+-			sizeof(*slc_pmon_state.events.platform_pmu_event_attrs),
+-			GFP_KERNEL);
+-		if (!slc_pmon_state.events.platform_pmu_event_attrs[i]) {
+-			pr_err("Error allocating event attribute %d!", i);
+-			return -ENOMEM;
+-		}
+ 		slc_pmon_state.events.platform_pmu_event_ext_attrs[i] =
+ 			*SLC_PMON_EVENT_ATTR(
+ 				slc_pmon_state.events.event_names[i], (i + 1));
+diff --git a/google-modules/soc/gs/drivers/thermal/google/gs101_spmic_thermal.c b/google-modules/soc/gs/drivers/thermal/google/gs101_spmic_thermal.c
+index cbb1d94e9db7..2170584c5e7a 100644
+--- a/google-modules/soc/gs/drivers/thermal/google/gs101_spmic_thermal.c
++++ b/google-modules/soc/gs/drivers/thermal/google/gs101_spmic_thermal.c
+@@ -360,9 +360,11 @@ static void gs101_spmic_thermal_wait_sensor(struct kthread_work *work)
+ 		container_of(work, struct gs101_spmic_thermal_chip, wait_sensor_work.work);
+ 	struct device *dev = gs101_spmic_thermal->dev;
+ 	u8 mask = 0x1;
+-	int raw, ret, i, j = 64000 / SENSOR_WAIT_SLEEP_MS;
++	int raw, ret, i;
+ 
+ 	for (i = 0; i < GTHERM_CHAN_NUM; i++, mask <<= 1) {
++		int j = 64000 / SENSOR_WAIT_SLEEP_MS;
++
+ 		if (!(gs101_spmic_thermal->adc_chan_en & mask))
+ 			continue;
+ 		/* Wait for longest refresh period */
+@@ -377,8 +379,9 @@ static void gs101_spmic_thermal_wait_sensor(struct kthread_work *work)
+ 		if (j < 0)
+ 			dev_warn(dev, "Sensor %d timeout, give up...\n", i);
+ 
+-		thermal_zone_device_update(gs101_spmic_thermal->sensor[i].tzd,
+-					   THERMAL_EVENT_UNSPECIFIED);
++		if (gs101_spmic_thermal->sensor[i].tzd)
++			thermal_zone_device_update(gs101_spmic_thermal->sensor[i].tzd,
++						   THERMAL_EVENT_UNSPECIFIED);
+ 	}
+ }
+ 
+@@ -414,11 +417,17 @@ static int gs101_spmic_thermal_register_tzd(struct gs101_spmic_thermal_chip *gs1
+ 			thermal_zone_device_disable(tzd);
+ 		gs101_spmic_thermal->kobjs[i] =
+ 			kobject_create_and_add("adc_channel", &tzd->device.kobj);
+-		ret = sysfs_create_file(gs101_spmic_thermal->kobjs[i], &channel_temp_attr.attr);
+-		if (ret < 0)
++		if (gs101_spmic_thermal->kobjs[i]) {
++			ret = sysfs_create_file(gs101_spmic_thermal->kobjs[i],
++						&channel_temp_attr.attr);
++			if (ret < 0)
++				dev_err(dev,
++					"Error creating sysfs file for thermal zone:%ld for channel:%u\n",
++					PTR_ERR(tzd), i);
++		} else {
+ 			dev_err(dev,
+-				"Error creating sysfs file for thermal zone:%ld for channel:%u\n",
+-				PTR_ERR(tzd), i);
++				"Error creating sysfs kobject for channel:%u\n", i);
++		}
+ 		temp = gs101_spmic_thermal_get_hot_temp(tzd);
+ 		gs101_spmic_thermal_set_hot_trip(&gs101_spmic_thermal->sensor[i], temp);
+ 	}
+@@ -438,8 +447,9 @@ static irqreturn_t gs101_spmic_thermal_irq(int irq, void *data)
+ 		if (chip->sensor[i].irq == irq) {
+ 			dev_info_ratelimited(dev, "PMIC_THERM[%d] IRQ, %d\n", i,
+ 					     irq);
+-			thermal_zone_device_update(chip->sensor[i].tzd,
+-						   THERMAL_EVENT_UNSPECIFIED);
++			if (chip->sensor[i].tzd)
++				thermal_zone_device_update(chip->sensor[i].tzd,
++							   THERMAL_EVENT_UNSPECIFIED);
+ 			return IRQ_HANDLED;
+ 		}
+ 	}
+@@ -458,8 +468,10 @@ gs101_spmic_thermal_unregister_tzd(struct gs101_spmic_thermal_chip *chip)
+ 
+ 	for (i = 0; i < GTHERM_CHAN_NUM; i++) {
+ 		dev_info(dev, "Unregistering %d sensor\n", i);
+-		sysfs_remove_file(chip->kobjs[i], &channel_temp_attr.attr);
+-		kobject_put(chip->kobjs[i]);
++		if (chip->kobjs[i]) {
++			sysfs_remove_file(chip->kobjs[i], &channel_temp_attr.attr);
++			kobject_put(chip->kobjs[i]);
++		}
+ 	}
+ }
+ 
+@@ -586,6 +598,8 @@ adc_chan_en_store(struct device *dev, struct device_attribute *devattr,
+ 	chip->adc_chan_en = value;
+ 
+ 	for (i = 0; i < GTHERM_CHAN_NUM; i++, mask <<= 1) {
++		if (!chip->sensor[i].tzd)
++			continue;
+ 		if (chip->adc_chan_en & mask)
+ 			thermal_zone_device_enable(chip->sensor[i].tzd);
+ 		else
+@@ -700,6 +714,8 @@ static int gs101_spmic_thermal_probe(struct platform_device *pdev)
+ 			continue;
+ 
+ #if IS_ENABLED(CONFIG_PIXEL_METRICS)
++		if (!tzd)
++			continue;
+ 		tr_stats_handle = register_temp_residency_stats(tzd->type, thermal_group);
+ 		if (tr_stats_handle < 0) {
+ 			dev_err(&pdev->dev,
+@@ -720,9 +736,9 @@ static int gs101_spmic_thermal_probe(struct platform_device *pdev)
+ #endif
+ 	}
+ 
+-	chip->wq = kthread_create_worker(0, "spmic-init");
++	chip->wq = kthread_run_worker(0, "spmic-init");
+ 	if (IS_ERR_OR_NULL(chip->wq)) {
+-		ret = PTR_ERR(chip->wq);
++		ret = chip->wq ? PTR_ERR(chip->wq) : -ENOMEM;
+ 		goto free_irq_tz;
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/thermal/google/s2mpg13_spmic_thermal.c b/google-modules/soc/gs/drivers/thermal/google/s2mpg13_spmic_thermal.c
+index 89ba107c824b..146c0c7c94dd 100644
+--- a/google-modules/soc/gs/drivers/thermal/google/s2mpg13_spmic_thermal.c
++++ b/google-modules/soc/gs/drivers/thermal/google/s2mpg13_spmic_thermal.c
+@@ -261,6 +261,8 @@ static int s2mpg13_spmic_thermal_get_temp(struct thermal_zone_device *tz, int *t
+ 
+ 	ret = s2mpg13_bulk_read(s2mpg13_spmic_thermal->meter_i2c, reg,
+ 				S2MPG13_METER_NTC_BUF, data_buf);
++	if (ret)
++		goto err_exit;
+ 	raw = data_buf[0] + ((data_buf[1] & 0xf) << 8);
+ 	*temp = s2mpg13_map_volt_temp(raw);
+ 
+@@ -488,7 +490,7 @@ static void s2mpg13_spmic_thermal_wait_sensor(struct kthread_work *work)
+ 	struct device *dev = s2mpg13_spmic_thermal->dev;
+ 	u8 mask = 0x1;
+ 	u8 adc_chan_en = s2mpg13_spmic_thermal->adc_chan_en;
+-	int raw, ret, i, j = 64000 / SENSOR_WAIT_SLEEP_MS;
++	int raw, ret, i;
+ 
+ 	mutex_lock(&s2mpg13_spmic_thermal->adc_chan_lock);
+ 	ret = s2mpg13_spmic_set_ntc_channels(s2mpg13_spmic_thermal, adc_chan_en);
+@@ -497,6 +499,8 @@ static void s2mpg13_spmic_thermal_wait_sensor(struct kthread_work *work)
+ 	mutex_unlock(&s2mpg13_spmic_thermal->adc_chan_lock);
+ 
+ 	for (i = 0; i < GTHERM_CHAN_NUM; i++, mask <<= 1) {
++		int j = 64000 / SENSOR_WAIT_SLEEP_MS;
++
+ 		if (!(s2mpg13_spmic_thermal->adc_chan_en & mask))
+ 			continue;
+ 		/* Wait for longest refresh period */
+@@ -803,9 +807,9 @@ static int s2mpg13_spmic_thermal_probe(struct platform_device *pdev)
+ #endif
+ 	}
+ 
+-	chip->wq = kthread_create_worker(0, "spmic-init");
++	chip->wq = kthread_run_worker(0, "spmic-init");
+ 	if (IS_ERR_OR_NULL(chip->wq)) {
+-		ret = PTR_ERR(chip->wq);
++		ret = chip->wq ? PTR_ERR(chip->wq) : -ENOMEM;
+ 		goto free_irq_tz;
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/thermal/samsung/Kconfig b/google-modules/soc/gs/drivers/thermal/samsung/Kconfig
+index ed405b365d73..fed72df14258 100644
+--- a/google-modules/soc/gs/drivers/thermal/samsung/Kconfig
++++ b/google-modules/soc/gs/drivers/thermal/samsung/Kconfig
+@@ -10,7 +10,7 @@ config GS101_THERMAL_V2
+ 	  This driver uses the GS101 thermal APIs and TMU configuration
+ 	  data from the supported SoCs.
+ 
+-config EXYNOS_ACPM_THERMAL
++config GS_ACPM_THERMAL
+ 	tristate "Exynos ACPM TMU plug-in support"
+ 	depends on GS101_THERMAL_V2
+ 	help
+diff --git a/google-modules/soc/gs/drivers/thermal/samsung/exynos_cpu_cooling.c b/google-modules/soc/gs/drivers/thermal/samsung/exynos_cpu_cooling.c
+index b5044fd0def8..9a96cdf6f408 100644
+--- a/google-modules/soc/gs/drivers/thermal/samsung/exynos_cpu_cooling.c
++++ b/google-modules/soc/gs/drivers/thermal/samsung/exynos_cpu_cooling.c
+@@ -317,8 +317,10 @@ static int build_static_power_table(struct device_node *np,
+ 
+ free_asv_coeff:
+ 	kfree(cpufreq_cdev->asv_coeff);
++	cpufreq_cdev->asv_coeff = NULL;
+ free_var_coeff:
+ 	kfree(cpufreq_cdev->var_coeff);
++	cpufreq_cdev->var_coeff = NULL;
+ err_mem:
+ 	return -ENOMEM;
+ }
+@@ -350,7 +352,7 @@ static int lookup_static_power(struct exynos_cpu_cooling_device *cpufreq_cdev,
+ 		}
+ 	}
+ 
+-	if (volt_index == 0)
++	if (volt_index <= 0)
+ 		volt_index = 1;
+ 
+ 	if (volt_index > cpufreq_cdev->var_volt_size)
+@@ -363,7 +365,7 @@ static int lookup_static_power(struct exynos_cpu_cooling_device *cpufreq_cdev,
+ 		}
+ 	}
+ 
+-	if (temp_index == 0)
++	if (temp_index <= 0)
+ 		temp_index = 1;
+ 
+ 	if (temp_index > cpufreq_cdev->var_temp_size)
+@@ -980,17 +982,17 @@ __exynos_cpu_cooling_register(struct device_node *np,
+ 	struct thermal_cooling_device_ops *cooling_ops = &exynos_cpu_cooling_ops;
+ 	u32 power;
+ 
++	if (IS_ERR_OR_NULL(policy)) {
++		pr_err("%s: cpufreq policy isn't valid: %p\n", __func__, policy);
++		return ERR_PTR(-EINVAL);
++	}
++
+ 	dev = get_cpu_device(policy->cpu);
+ 	if (unlikely(!dev)) {
+ 		pr_warn("No cpu device for cpu %d\n", policy->cpu);
+ 		return ERR_PTR(-ENODEV);
+ 	}
+ 
+-	if (IS_ERR_OR_NULL(policy)) {
+-		pr_err("%s: cpufreq policy isn't valid: %p\n", __func__, policy);
+-		return ERR_PTR(-EINVAL);
+-	}
+-
+ 	i = cpufreq_table_count_valid_entries(policy);
+ 	if (!i) {
+ 		pr_debug("%s: CPUFreq table not found or has no valid entries\n",
+@@ -1023,7 +1025,7 @@ __exynos_cpu_cooling_register(struct device_node *np,
+ 		goto free_idle_time;
+ 	}
+ 
+-	ret = ida_simple_get(&cpufreq_ida, 0, 0, GFP_KERNEL);
++	ret = ida_alloc(&cpufreq_ida, GFP_KERNEL);
+ 	if (ret < 0) {
+ 		cdev = ERR_PTR(ret);
+ 		goto free_table;
+@@ -1061,7 +1063,7 @@ __exynos_cpu_cooling_register(struct device_node *np,
+ 		goto remove_ida;
+ 	}
+ 
+-	cdev = thermal_of_cooling_device_register(np, dev_name, cpufreq_cdev,
++	cdev = thermal_of_cooling_device_register(np, 0, dev_name, cpufreq_cdev,
+ 						  cooling_ops);
+ 	if (IS_ERR(cdev))
+ 		goto remove_qos_req;
+@@ -1069,18 +1071,21 @@ __exynos_cpu_cooling_register(struct device_node *np,
+ 	ret = device_create_file(&cdev->device, &dev_attr_user_vote);
+ 	if (ret) {
+ 		thermal_cooling_device_unregister(cdev);
++		cdev = ERR_PTR(ret);
+ 		goto remove_qos_req;
+ 	}
+ 
+ 	ret = device_create_file(&cdev->device, &dev_attr_user_vote_bypass);
+ 	if (ret) {
+ 		thermal_cooling_device_unregister(cdev);
++		cdev = ERR_PTR(ret);
+ 		goto remove_qos_req;
+ 	}
+ 
+ 	ret = device_create_file(&cdev->device, &dev_attr_state2power_table);
+ 	if (ret) {
+ 		thermal_cooling_device_unregister(cdev);
++		cdev = ERR_PTR(ret);
+ 		goto remove_qos_req;
+ 	}
+ 
+@@ -1109,12 +1114,15 @@ __exynos_cpu_cooling_register(struct device_node *np,
+ remove_qos_req:
+ 	freq_qos_remove_request(&cpufreq_cdev->qos_req);
+ remove_ida:
+-	ida_simple_remove(&cpufreq_ida, cpufreq_cdev->id);
++	ida_free(&cpufreq_ida, cpufreq_cdev->id);
+ free_table:
+ 	kfree(cpufreq_cdev->freq_table);
+ free_idle_time:
+ 	kfree(cpufreq_cdev->idle_time);
+ free_cdev:
++	kfree(cpufreq_cdev->var_table);
++	kfree(cpufreq_cdev->var_coeff);
++	kfree(cpufreq_cdev->asv_coeff);
+ 	kfree(cpufreq_cdev);
+ 	return cdev;
+ }
+@@ -1157,7 +1165,7 @@ exynos_cpufreq_cooling_register(struct device_node *np, struct cpufreq_policy *p
+ 		pr_err("%s: could not find tz-cooling-name\n", __func__);
+ 		return ERR_PTR(-EINVAL);
+ 	}
+-	strncpy(cooling_name, name, sizeof(cooling_name));
++	strscpy_pad(cooling_name, name, sizeof(cooling_name));
+ 
+ 	if (of_property_read_bool(np, "use-em-coeff"))
+ 		goto regist;
+@@ -1173,6 +1181,11 @@ exynos_cpufreq_cooling_register(struct device_node *np, struct cpufreq_policy *p
+ 			pr_err("%s: Failed to get power coeff from ECT\n", __func__);
+ 			goto regist;
+ 		}
++		if (pwr_coeff->num_of_row <= 0 || pwr_coeff->num_of_col <= 0 ||
++		    index >= (u32)(pwr_coeff->num_of_row * pwr_coeff->num_of_col)) {
++			pr_err("%s: Invalid ect-coeff-index %u\n", __func__, index);
++			goto regist;
++		}
+ 		capacitance = pwr_coeff->parameter[index];
+ 	} else {
+ 		pr_err("%s: could not find ect-coeff-index\n", __func__);
+diff --git a/google-modules/soc/gs/drivers/thermal/samsung/gpu_cooling.c b/google-modules/soc/gs/drivers/thermal/samsung/gpu_cooling.c
+index c41ccea94225..5ff34cb44d74 100644
+--- a/google-modules/soc/gs/drivers/thermal/samsung/gpu_cooling.c
++++ b/google-modules/soc/gs/drivers/thermal/samsung/gpu_cooling.c
+@@ -188,6 +188,7 @@ static int get_property(struct gpufreq_cooling_device *gpufreq_cdev, unsigned lo
+ 	if (property == GET_FREQ)
+ 		level = descend ? input : (max_level - input);
+ 
++	freq = CPUFREQ_ENTRY_INVALID;
+ 	cpufreq_for_each_valid_entry(pos, table) {
+ 		/* ignore duplicate entry */
+ 		if (freq == pos->frequency)
+@@ -272,12 +273,16 @@ static int build_dyn_power_table(struct gpufreq_cooling_device *gpufreq_cdev,
+ 
+ 		/* Get frequency and voltage */
+ 		if (gpufreq_cdev->gpu_fns->get_freqs_for_level(gpufreq_cdev->gpu_drv_data,
+-			num_opps - i - 1, NULL, &freq))
++			num_opps - i - 1, NULL, &freq)) {
++			kfree(power_table);
+ 			return -EINVAL;
++		}
+ 
+ 		if (gpufreq_cdev->gpu_fns->get_vols_for_level(gpufreq_cdev->gpu_drv_data,
+-			num_opps - i - 1, NULL, &voltage_mv))
++			num_opps - i - 1, NULL, &voltage_mv)) {
++			kfree(power_table);
+ 			return -EINVAL;
++		}
+ 
+ 		voltage_mv /= 1000;
+ 
+@@ -443,7 +448,7 @@ static int lookup_static_power(struct gpufreq_cooling_device *gpufreq_cdev,
+ 		}
+ 	}
+ 
+-	if (volt_index == 0)
++	if (volt_index <= 0)
+ 		volt_index = 1;
+ 
+ 	if (volt_index > gpufreq_cdev->var_volt_size)
+@@ -456,7 +461,7 @@ static int lookup_static_power(struct gpufreq_cooling_device *gpufreq_cdev,
+ 		}
+ 	}
+ 
+-	if (temp_index == 0)
++	if (temp_index <= 0)
+ 		temp_index = 1;
+ 
+ 	if (temp_index > gpufreq_cdev->var_temp_size)
+@@ -1019,7 +1024,7 @@ static struct thermal_cooling_device *__gpufreq_cooling_register(struct device_n
+ 	snprintf(dev_name, sizeof(dev_name), "thermal-gpufreq-%d",
+ 		 gpufreq_cdev->id);
+ 
+-	cool_dev = thermal_of_cooling_device_register(np, dev_name,
++	cool_dev = thermal_of_cooling_device_register(np, 0, dev_name,
+ 						      gpufreq_cdev, cooling_ops);
+ 	if (IS_ERR(cool_dev)) {
+ 		pr_warn("%s: register cooling device %s failed\n", __func__,
+diff --git a/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c b/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
+index 04fd3616cb09..bca8ed4d4da7 100644
+--- a/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
++++ b/google-modules/soc/gs/drivers/thermal/samsung/gs_tmu_v2.c
+@@ -33,7 +33,7 @@
+ #endif
+ 
+ #include <thermal_core.h>
+-#if IS_ENABLED(CONFIG_EXYNOS_ACPM_THERMAL)
++#if IS_ENABLED(CONFIG_GS_ACPM_THERMAL)
+ #include "exynos_acpm_tmu.h"
+ #endif
+ #include <soc/google/exynos-cpuhp.h>
+@@ -865,7 +865,9 @@ static int gs_pi_controller(struct gs_tmu_data *data, int control_temp)
+ 	if (!found_actor)
+ 		return -ENODEV;
+ 
+-	cdev->ops->state2power(cdev, 0, &max_power);
++	ret = cdev->ops->state2power(cdev, 0, &max_power);
++	if (ret)
++		return ret;
+ 
+ 	if (params->prev_control_temp != control_temp)
+ 		control_temp = gs_pi_calculate_control_temp(params, control_temp);
+@@ -1458,7 +1460,7 @@ static int gs_map_dt_data(struct platform_device *pdev)
+ 	if (of_property_read_string(pdev->dev.of_node, "tmu_name", &tmu_name))
+ 		dev_err(&pdev->dev, "failed to get tmu_name\n");
+ 	else
+-		strncpy(data->tmu_name, tmu_name, THERMAL_NAME_LENGTH);
++		strscpy_pad(data->tmu_name, tmu_name, THERMAL_NAME_LENGTH);
+ 
+ 	data->tmu_type = TMU_TYPE_CPU;
+ 	if (of_property_read_u32(pdev->dev.of_node, "tmu_type", &data->tmu_type))
+@@ -2377,7 +2379,7 @@ static void pause_stats_setup(struct gs_tmu_data *data)
+ 	spin_lock_init(&stats->lock);
+ }
+ 
+-#if IS_ENABLED(CONFIG_EXYNOS_ACPM_THERMAL)
++#if IS_ENABLED(CONFIG_GS_ACPM_THERMAL)
+ static u8 tmu_id;
+ static u16 tmu_reg_offset;
+ static u32 tmu_reg_val;
+@@ -3227,7 +3229,7 @@ static int gs_tmu_probe(struct platform_device *pdev)
+ 		goto err_sensor;
+ 
+ 	if (list_empty(&dtm_dev_list)) {
+-#if IS_ENABLED(CONFIG_EXYNOS_ACPM_THERMAL)
++#if IS_ENABLED(CONFIG_GS_ACPM_THERMAL)
+ 		exynos_acpm_tmu_init();
+ 		exynos_acpm_tmu_set_init(&cap);
+ #endif
+@@ -3349,7 +3351,7 @@ static void gs_tmu_remove(struct platform_device *pdev)
+ #if IS_ENABLED(CONFIG_PM_SLEEP)
+ static int gs_tmu_suspend(struct device *dev)
+ {
+-#if IS_ENABLED(CONFIG_EXYNOS_ACPM_THERMAL)
++#if IS_ENABLED(CONFIG_GS_ACPM_THERMAL)
+ 	struct platform_device *pdev = to_platform_device(dev);
+ 	struct gs_tmu_data *data = platform_get_drvdata(pdev);
+ 
+@@ -3374,7 +3376,7 @@ static int gs_tmu_suspend(struct device *dev)
+ static int gs_tmu_resume(struct device *dev)
+ {
+ 	struct platform_device *pdev = to_platform_device(dev);
+-#if IS_ENABLED(CONFIG_EXYNOS_ACPM_THERMAL)
++#if IS_ENABLED(CONFIG_GS_ACPM_THERMAL)
+ 	struct gs_tmu_data *data = platform_get_drvdata(pdev);
+ 	struct cpumask mask;
+ 	int temp, stat;
+diff --git a/google-modules/soc/gs/drivers/thermal/samsung/isp_cooling.c b/google-modules/soc/gs/drivers/thermal/samsung/isp_cooling.c
+index 10fb5ec5cf05..4b49436691ab 100644
+--- a/google-modules/soc/gs/drivers/thermal/samsung/isp_cooling.c
++++ b/google-modules/soc/gs/drivers/thermal/samsung/isp_cooling.c
+@@ -158,6 +158,7 @@ static int get_property(unsigned int isp, unsigned long input,
+ 
+ 	i = 0;
+ 	level = (int)input;
++	fps = ISP_FPS_ENTRY_INVALID;
+ 	isp_fps_for_each_valid_entry(pos, table) {
+ 		/* ignore duplicate entry */
+ 		if (fps == pos->fps)

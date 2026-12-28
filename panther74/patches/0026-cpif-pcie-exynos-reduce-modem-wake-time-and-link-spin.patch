@@ -1,0 +1,138 @@
+From ba1dc71c4d7c725cb29a12a175cb3f42ad670238 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:43 +0700
+Subject: [PATCH] cpif, pcie-exynos: reduce modem wake time and link-cycle CPU
+ overhead
+
+Lower rmnet NET_WAKE_TIME from 500 ms to 200 ms, sleep instead of
+busy-waiting in sleepable mif_gpio_set_value() and PCIe0 power-on reset
+paths, and gate debug-only PCIe endpoint config and MSI reads behind
+DEBUG or CONFIG_DYNAMIC_DEBUG.
+---
+ .../pci/controller/dwc/pcie-exynos-gs201-rc-cal.c   |  2 +-
+ .../gs/drivers/pci/controller/dwc/pcie-exynos-rc.c  |  4 ++--
+ .../soc/gs/drivers/soc/google/cpif/modem_main.c     |  2 +-
+ .../soc/gs/drivers/soc/google/cpif/modem_utils.c    | 13 +++++++++++--
+ .../soc/gs/drivers/soc/google/cpif/s51xx_pcie.c     |  6 ++++++
+ 5 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-gs201-rc-cal.c b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-gs201-rc-cal.c
+index 2ab34821b16a..2aa344d9ec9e 100644
+--- a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-gs201-rc-cal.c
++++ b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-gs201-rc-cal.c
+@@ -80,7 +80,7 @@ void exynos_pcie_rc_phy_all_pwrdn_clear(struct exynos_pcie *exynos_pcie, int ch_
+ 
+ 	dev_dbg(exynos_pcie->pci->dev, "[CAL: %s]\n", __func__);
+ 	writel(0x28, phy_base_regs + 0xD8);
+-	mdelay(1);
++	usleep_range(1000, 1200);
+ 
+ 	writel(0x00, phy_base_regs + 0x404);
+ 	writel(0x00, phy_base_regs + 0x408);
+diff --git a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
+index 8011c1fececf..7fcc5e6aa2e9 100644
+--- a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
++++ b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
+@@ -3309,7 +3309,7 @@ static int exynos_pcie_rc_establish_link(struct dw_pcie_rp *pp)
+ 	val &= ~SOFT_PWR_RESET;
+ 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
+ 	/* old: udelay(20); */
+-	mdelay(1);
++	usleep_range(1000, 1200);
+ 	val |= SOFT_PWR_RESET;
+ 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
+ 
+@@ -3333,7 +3333,7 @@ static int exynos_pcie_rc_establish_link(struct dw_pcie_rp *pp)
+ 	usleep_range(10, 12);
+ 	val &= ~SOFT_NON_STICKY_RESET;
+ 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
+-	mdelay(1);
++	usleep_range(1000, 1200);
+ 	val |= SOFT_NON_STICKY_RESET;
+ 	exynos_elbi_write(exynos_pcie, val, PCIE_SOFT_RESET);
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_main.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_main.c
+index c764dd5b3a8b..a300ddc54857 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_main.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_main.c
+@@ -57,7 +57,7 @@
+ 
+ #define FMT_WAKE_TIME   (msecs_to_jiffies(300))
+ #define RAW_WAKE_TIME   (HZ*6)
+-#define NET_WAKE_TIME	(HZ/2)
++#define NET_WAKE_TIME	(msecs_to_jiffies(200))
+ 
+ static struct modem_shared *create_modem_shared_data(
+ 				struct platform_device *pdev)
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
+index 76d479e844d1..d6d2a4f57905 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
+@@ -627,8 +627,17 @@ bool mif_gpio_set_value(struct cpif_gpio *gpio, int value, unsigned int delay_ms
+ 	if (!strcmp(gpio->label, "AP2CP_PM_WRST_N") || !strcmp(gpio->label, "AP2CP_CP_WRST_N"))
+ 		mif_info("SET GPIO %s = %d (wait %dms, dup %d)\n", gpio->label, value, delay_ms, dup);
+ 
+-	if (delay_ms > 0 && !dup)
+-		mdelay(delay_ms);
++	if (delay_ms > 0 && !dup) {
++		if (!in_atomic() && !irqs_disabled()) {
++			if (delay_ms < 20)
++				usleep_range(delay_ms * 1000,
++					     delay_ms * 1000 + 500);
++			else
++				msleep(delay_ms);
++		} else {
++			mdelay(delay_ms);
++		}
++	}
+ 
+ 	return (!dup);
+ }
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
+index 01ac726eaa3e..5cf06da723ba 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
+@@ -40,6 +40,7 @@
+ 
+ static void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
+ {
++#if defined(DEBUG) || defined(CONFIG_DYNAMIC_DEBUG)
+ 	int i;
+ 	u32 val1, val2, val3, val4;
+ 
+@@ -52,6 +53,7 @@ static void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
+ 		dev_dbg(&pdev->dev, "0x%02x:  %08x  %08x  %08x  %08x\n",
+ 				i, val1, val2, val3, val4);
+ 	}
++#endif
+ }
+ 
+ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
+@@ -485,10 +487,12 @@ void print_msi_register(struct pci_dev *pdev)
+ 	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
+ 	u32 msi_val;
+ 
++#if defined(DEBUG) || defined(CONFIG_DYNAMIC_DEBUG)
+ 	pci_read_config_dword(pdev, 0x50, &msi_val);
+ 	mif_debug("MSI Control Reg(0x50) : 0x%x\n", msi_val);
+ 	pci_read_config_dword(pdev, 0x54, &msi_val);
+ 	mif_debug("MSI Message Reg(0x54) : 0x%x\n", msi_val);
++#endif
+ 	pci_read_config_dword(pdev, 0x58, &msi_val);
+ 	mif_debug("MSI MsgData Reg(0x58) : 0x%x\n", msi_val);
+ 
+@@ -505,12 +509,14 @@ void print_msi_register(struct pci_dev *pdev)
+ 		mif_debug("exynos_pcie_msi_init_ext is not implemented\n");
+ 		/* exynos_pcie_msi_init_ext(s51xx_pcie.pcie_channel_num); */
+ 
++#if defined(DEBUG) || defined(CONFIG_DYNAMIC_DEBUG)
+ 		pci_read_config_dword(pdev, 0x50, &msi_val);
+ 		mif_debug("Recheck - MSI Control Reg : 0x%x (0x50)\n", msi_val);
+ 		pci_read_config_dword(pdev, 0x54, &msi_val);
+ 		mif_debug("Recheck - MSI Message Reg : 0x%x (0x54)\n", msi_val);
+ 		pci_read_config_dword(pdev, 0x58, &msi_val);
+ 		mif_debug("Recheck - MSI MsgData Reg : 0x%x (0x58)\n", msi_val);
++#endif
+ 	}
+ }
+ 

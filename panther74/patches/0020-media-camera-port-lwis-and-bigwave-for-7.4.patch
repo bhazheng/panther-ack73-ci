@@ -1,0 +1,1588 @@
+From fe2c825241398f02405b0c400c7b4f721d6a2b50 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:41 +0700
+Subject: [PATCH] media: camera: port LWIS and BigWave drivers to 7.4
+
+Adapt LWIS DMA fences, shared camera I2C clients, shared GPIOs,
+worker formatting, lock/IRQ safety, and BigWave video codec driver
+to Linux 7.4.
+---
+ google-modules/lwis/lwis_buffer.c        |  75 ++++---
+ google-modules/lwis/lwis_bus_manager.c   |   2 +-
+ google-modules/lwis/lwis_device.c        |  28 +--
+ google-modules/lwis/lwis_device_i2c.c    |  75 ++++---
+ google-modules/lwis/lwis_event.c         |   2 +-
+ google-modules/lwis/lwis_fence.c         |  37 ++--
+ google-modules/lwis/lwis_gpio.c          |  16 +-
+ google-modules/lwis/lwis_i2c.c           |  26 ++-
+ google-modules/lwis/lwis_interrupt.c     |   3 +-
+ google-modules/lwis/lwis_ioctl.c         |  41 +++-
+ google-modules/lwis/lwis_periodic_io.c   |   8 +-
+ google-modules/lwis/lwis_transaction.c   | 255 +++++++++++++----------
+ google-modules/lwis/lwis_util.c          |   2 +-
+ google-modules/video/gchips/bigo.c       |  67 +++---
+ google-modules/video/gchips/bigo_iommu.c |   2 +-
+ google-modules/video/gchips/bigo_pm.c    |  17 +-
+ google-modules/video/gchips/bigo_prioq.c |   2 +
+ 17 files changed, 413 insertions(+), 245 deletions(-)
+
+diff --git a/google-modules/lwis/lwis_buffer.c b/google-modules/lwis/lwis_buffer.c
+index 2b4cc929f5bc..7391755ec4a4 100644
+--- a/google-modules/lwis/lwis_buffer.c
++++ b/google-modules/lwis/lwis_buffer.c
+@@ -174,7 +174,6 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
+ 	struct lwis_buffer_enrollment_list *enrollment_list;
+ 	struct list_head *it_enrollment;
+ 	struct lwis_enrolled_buffer *old_buffer;
+-	char buffer_name[LWIS_MAX_NAME_STRING_LEN];
+ 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
+ 
+ 	if (!lwis_client) {
+@@ -202,21 +201,23 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
+ 
+ 	buffer->dma_buf = dma_buf_get(buffer->info.fd);
+ 	if (IS_ERR_OR_NULL(buffer->dma_buf)) {
++		int err = buffer->dma_buf ? PTR_ERR(buffer->dma_buf) : -ENOENT;
++
+ 		dev_err(lwis_client->lwis_dev->dev,
+-			"Could not get dma buffer for fd: %d (errno: %ld)", buffer->info.fd,
+-			PTR_ERR(buffer->dma_buf));
+-		return PTR_ERR(buffer->dma_buf);
++			"Could not get dma buffer for fd: %d (errno: %d)", buffer->info.fd,
++			err);
++		return err;
+ 	}
+-	scnprintf(buffer_name, sizeof(buffer_name), "lwis:%s", lwis_client->lwis_dev->name);
+-	dma_buf_set_name(buffer->dma_buf, buffer_name);
+ 
+ 	buffer->dma_buf_attachment = dma_buf_attach(buffer->dma_buf, lwis_client->lwis_dev->k_dev);
+ 	if (IS_ERR_OR_NULL(buffer->dma_buf_attachment)) {
++		int err = buffer->dma_buf_attachment ? PTR_ERR(buffer->dma_buf_attachment) : -ENOMEM;
++
+ 		dev_err(lwis_client->lwis_dev->dev,
+-			"Could not attach dma buffer for fd: %d (errno: %ld)", buffer->info.fd,
+-			PTR_ERR(buffer->dma_buf_attachment));
++			"Could not attach dma buffer for fd: %d (errno: %d)", buffer->info.fd,
++			err);
+ 		dma_buf_put(buffer->dma_buf);
+-		return PTR_ERR(buffer->dma_buf_attachment);
++		return err;
+ 	}
+ 
+ 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "lwis:buf_enroll_%s",
+@@ -226,16 +227,18 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
+ 		dma_buf_map_attachment_unlocked(buffer->dma_buf_attachment, buffer->dma_direction);
+ 	LWIS_ATRACE_FUNC_END(lwis_client->lwis_dev, trace_name);
+ 	if (IS_ERR_OR_NULL(buffer->sg_table)) {
++		int err = buffer->sg_table ? PTR_ERR(buffer->sg_table) : -ENOMEM;
++
+ 		dev_err(lwis_client->lwis_dev->dev,
+-			"Could not map dma attachment for fd: %d (errno: %ld)", buffer->info.fd,
+-			PTR_ERR(buffer->sg_table));
+-		if (PTR_ERR(buffer->sg_table) == -ENOMEM) {
++			"Could not map dma attachment for fd: %d (errno: %d)", buffer->info.fd,
++			err);
++		if (err == -ENOMEM) {
+ 			lwis_device_info_dump("Enroll buffer sizes",
+ 					      dump_total_enrolled_buffer_size);
+ 		}
+ 		dma_buf_detach(buffer->dma_buf, buffer->dma_buf_attachment);
+ 		dma_buf_put(buffer->dma_buf);
+-		return PTR_ERR(buffer->sg_table);
++		return err;
+ 	}
+ 
+ 	buffer->info.dma_vaddr = sg_dma_address(buffer->sg_table->sgl);
+@@ -245,26 +248,37 @@ int lwis_buffer_enroll(struct lwis_client *lwis_client, struct lwis_enrolled_buf
+ 		goto err;
+ 	}
+ 
+-	// Insert the new enrollment to the enrolled_buffers hashtable.
+-	enrollment_list = enrollment_list_find_or_create(lwis_client, buffer->info.dma_vaddr);
+-	if (!enrollment_list) {
+-		dev_err(lwis_client->lwis_dev->dev, "Cannot create enrollment list\n");
+-		goto err;
+-	}
++	{
++		unsigned long flags;
+ 
+-	// Check if there was duplicated identical enrollment.
+-	list_for_each(it_enrollment, &enrollment_list->list) {
+-		old_buffer = list_entry(it_enrollment, struct lwis_enrolled_buffer, list_node);
+-		if (old_buffer->info.fd == buffer->info.fd &&
+-		    old_buffer->info.dma_vaddr == buffer->info.dma_vaddr) {
+-			dev_err(lwis_client->lwis_dev->dev, "Duplicate vaddr %pad for fd %d",
+-				&buffer->info.dma_vaddr, buffer->info.fd);
++		spin_lock_irqsave(&lwis_client->lwis_dev->lock, flags);
++		/* Insert the new enrollment into the enrolled_buffers hashtable. */
++		enrollment_list =
++			enrollment_list_find_or_create(lwis_client, buffer->info.dma_vaddr);
++		if (!enrollment_list) {
++			spin_unlock_irqrestore(&lwis_client->lwis_dev->lock, flags);
++			dev_err(lwis_client->lwis_dev->dev, "Cannot create enrollment list\n");
+ 			goto err;
+ 		}
+-	}
+ 
+-	list_add_tail(&buffer->list_node, &enrollment_list->list);
+-	buffer->enrollment_list = enrollment_list;
++		/* Check if there was a duplicate identical enrollment. */
++		list_for_each(it_enrollment, &enrollment_list->list) {
++			old_buffer = list_entry(it_enrollment, struct lwis_enrolled_buffer,
++						list_node);
++			if (old_buffer->info.fd == buffer->info.fd &&
++			    old_buffer->info.dma_vaddr == buffer->info.dma_vaddr) {
++				spin_unlock_irqrestore(&lwis_client->lwis_dev->lock, flags);
++				dev_err(lwis_client->lwis_dev->dev,
++					"Duplicate vaddr %pad for fd %d",
++					&buffer->info.dma_vaddr, buffer->info.fd);
++				goto err;
++			}
++		}
++
++		list_add_tail(&buffer->list_node, &enrollment_list->list);
++		buffer->enrollment_list = enrollment_list;
++		spin_unlock_irqrestore(&lwis_client->lwis_dev->lock, flags);
++	}
+ 
+ 	return 0;
+ err:
+@@ -279,7 +293,7 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
+ {
+ 	char trace_name[LWIS_MAX_NAME_STRING_LEN];
+ 	unsigned long flags;
+-	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
++	struct lwis_device *lwis_dev;
+ 
+ 	if (!lwis_client) {
+ 		pr_err("Disenroll: LWIS client is NULL\n");
+@@ -289,6 +303,7 @@ int lwis_buffer_disenroll(struct lwis_client *lwis_client, struct lwis_enrolled_
+ 		pr_err("Disenroll: buffer is NULL\n");
+ 		return -EINVAL;
+ 	}
++	lwis_dev = lwis_client->lwis_dev;
+ 
+ 	scnprintf(trace_name, LWIS_MAX_NAME_STRING_LEN, "lwis:buf_disenroll_%s",
+ 		  lwis_client->lwis_dev->name);
+diff --git a/google-modules/lwis/lwis_bus_manager.c b/google-modules/lwis/lwis_bus_manager.c
+index de86711c7337..f0ba1d0f1f5a 100644
+--- a/google-modules/lwis/lwis_bus_manager.c
++++ b/google-modules/lwis/lwis_bus_manager.c
+@@ -226,7 +226,7 @@ static int create_kthread_workers(struct lwis_bus_manager *bus_manager,
+ 	scnprintf(bus_thread_name, LWIS_MAX_NAME_STRING_LEN, "lwis_%s", bus_manager->bus_name);
+ 	kthread_init_worker(&bus_manager->bus_worker);
+ 	bus_manager->bus_worker_thread =
+-		kthread_run(kthread_worker_fn, &bus_manager->bus_worker, bus_thread_name);
++		kthread_run(kthread_worker_fn, &bus_manager->bus_worker, "%s", bus_thread_name);
+ 	if (IS_ERR(bus_manager->bus_worker_thread)) {
+ 		dev_err(lwis_dev->dev, "Creation of bus_worker_thread failed for bus %s\n",
+ 			bus_manager->bus_name);
+diff --git a/google-modules/lwis/lwis_device.c b/google-modules/lwis/lwis_device.c
+index 14afca728cc1..fa016aca9a76 100644
+--- a/google-modules/lwis/lwis_device.c
++++ b/google-modules/lwis/lwis_device.c
+@@ -167,6 +167,11 @@ static int lwis_open(struct inode *node, struct file *fp)
+ 
+ 	if (lwis_bus_manager_connect_client(lwis_client)) {
+ 		dev_err(lwis_dev->dev, "Failed to connect lwis client to bus manager\n");
++		spin_lock_irqsave(&lwis_dev->lock, flags);
++		list_del(&lwis_client->node);
++		spin_unlock_irqrestore(&lwis_dev->lock, flags);
++		fp->private_data = NULL;
++		kfree(lwis_client);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -221,16 +226,19 @@ static inline bool check_client_exists(const struct lwis_device *lwis_dev,
+ static void release_client(struct lwis_client *lwis_client)
+ {
+ 	struct lwis_device *lwis_dev = lwis_client->lwis_dev;
++	unsigned long flags;
+ 
+ 	cleanup_client(lwis_client);
+ 
+ 	/* Take this lwis_client off the list of active clients */
++	spin_lock_irqsave(&lwis_dev->lock, flags);
+ 	if (check_client_exists(lwis_dev, lwis_client)) {
+ 		list_del(&lwis_client->node);
+ 	} else {
+ 		dev_err(lwis_dev->dev,
+ 			"Trying to release a client tied to this device, but the entry was not found on the clients list.");
+ 	}
++	spin_unlock_irqrestore(&lwis_dev->lock, flags);
+ 
+ 	lwis_bus_manager_disconnect_client(lwis_client);
+ 
+@@ -1389,7 +1397,7 @@ static struct lwis_device *find_top_dev(void)
+ 
+ static void event_heartbeat_timer(struct timer_list *t)
+ {
+-	struct lwis_device *lwis_dev = from_timer(lwis_dev, t, heartbeat_timer);
++	struct lwis_device *lwis_dev = timer_container_of(lwis_dev, t, heartbeat_timer);
+ 	int64_t event_id = LWIS_EVENT_ID_HEARTBEAT | (int64_t)lwis_dev->id
+ 							     << LWIS_EVENT_ID_EVENT_CODE_LEN;
+ 
+@@ -1510,6 +1518,9 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
+ 	spin_lock_init(&lwis_dev->lock);
+ 	spin_lock_init(&lwis_dev->allocator_lock);
+ 
++	/* Initialize before publishing on core.lwis_dev_list or error paths */
++	timer_setup(&lwis_dev->heartbeat_timer, event_heartbeat_timer, 0);
++
+ 	if (lwis_dev->type == DEVICE_TYPE_TOP) {
+ 		lwis_dev->top_dev = lwis_dev;
+ 		/* Assign top device to the devices probed before */
+@@ -1545,8 +1556,6 @@ int lwis_base_probe(struct lwis_device *lwis_dev)
+ 
+ 	lwis_device_debugfs_setup(lwis_dev, core.dbg_root);
+ 
+-	timer_setup(&lwis_dev->heartbeat_timer, event_heartbeat_timer, 0);
+-
+ 	dev_info(lwis_dev->dev, "Base Probe: Success\n");
+ 
+ 	return ret;
+@@ -1625,8 +1634,7 @@ void lwis_base_unprobe(struct lwis_device *unprobe_lwis_dev)
+ 
+ 			list_del(&lwis_dev->dev_list);
+ 
+-			if (timer_pending(&lwis_dev->heartbeat_timer))
+-				del_timer(&lwis_dev->heartbeat_timer);
++			timer_delete_sync(&lwis_dev->heartbeat_timer);
+ 		}
+ 	}
+ 	mutex_unlock(&core.lock);
+@@ -1664,7 +1672,7 @@ static int __init lwis_register_base_device(void)
+ 
+ 	/* Create a device class*/
+ 	core.dev_class = class_create(LWIS_CLASS_NAME);
+-	if (IS_ERR_OR_NULL(core.dev_class)) {
++	if (IS_ERR(core.dev_class)) {
+ 		pr_err("Failed to create device class\n");
+ 		ret = PTR_ERR(core.dev_class);
+ 		goto error_class_create;
+@@ -1835,12 +1843,6 @@ static void __exit lwis_driver_exit(void)
+ 		lwis_device_debugfs_cleanup(lwis_dev);
+ 		/* Disable lwis device events */
+ 		lwis_device_event_enable(lwis_dev, LWIS_EVENT_ID_HEARTBEAT, false);
+-		if (lwis_dev->type == DEVICE_TYPE_I2C) {
+-			struct lwis_i2c_device *i2c_dev;
+-
+-			i2c_dev = container_of(lwis_dev, struct lwis_i2c_device, base_dev);
+-			i2c_unregister_device(i2c_dev->client);
+-		}
+ 		/* Relase each client registered with dev */
+ 		list_for_each_entry_safe(client, client_temp, &lwis_dev->clients, node) {
+ 			release_client(client);
+@@ -1928,4 +1930,4 @@ module_exit(lwis_driver_exit);
+ MODULE_LICENSE("GPL v2");
+ MODULE_AUTHOR("Google-ACMA");
+ MODULE_DESCRIPTION("LWIS Base Device Driver");
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/google-modules/lwis/lwis_device_i2c.c b/google-modules/lwis/lwis_device_i2c.c
+index 6ea6494a76c2..9ac477227247 100644
+--- a/google-modules/lwis/lwis_device_i2c.c
++++ b/google-modules/lwis/lwis_device_i2c.c
+@@ -142,10 +142,10 @@ static int lwis_i2c_register_io(struct lwis_device *lwis_dev, struct lwis_io_ent
+ 	return lwis_i2c_io_entry_rw(i2c_dev, entry);
+ }
+ 
+-static int i2c_addr_matcher(struct device *dev, void *data)
++static int i2c_addr_matcher(struct device *dev, const void *data)
+ {
+ 	struct i2c_client *client = i2c_verify_client(dev);
+-	int address = *(int *)data;
++	int address = *(const int *)data;
+ 
+ 	/* Return 0 if error, or address doesn't match */
+ 	if (IS_ERR_OR_NULL(client) || (client->addr != address))
+@@ -155,6 +155,48 @@ static int i2c_addr_matcher(struct device *dev, void *data)
+ 	return 1;
+ }
+ 
++static void lwis_put_i2c_client(void *data)
++{
++	put_device(data);
++}
++
++static void lwis_unregister_i2c_client(void *data)
++{
++	i2c_unregister_device(data);
++}
++
++static int lwis_acquire_i2c_client(struct lwis_i2c_device *i2c_dev,
++				   struct i2c_board_info *info)
++{
++	struct device *owner = i2c_dev->base_dev.k_dev;
++	struct device *parent = &i2c_dev->adapter->dev;
++	struct i2c_client *client;
++	struct device *existing;
++
++	/* Camera endpoints can share a bus address. Only the creator owns
++	 * registration. Other users own the reference from device_find_child().
++	 */
++	existing = device_find_child(parent, &i2c_dev->address, i2c_addr_matcher);
++	if (!existing) {
++		client = i2c_new_client_device(i2c_dev->adapter, info);
++		if (!IS_ERR(client)) {
++			i2c_dev->client = client;
++			return devm_add_action_or_reset(owner, lwis_unregister_i2c_client,
++							client);
++		}
++		if (PTR_ERR(client) != -EBUSY)
++			return PTR_ERR(client);
++
++		/* A concurrent probe may have won the registration race. */
++		existing = device_find_child(parent, &i2c_dev->address, i2c_addr_matcher);
++		if (!existing)
++			return -EBUSY;
++	}
++
++	i2c_dev->client = to_i2c_client(existing);
++	return devm_add_action_or_reset(owner, lwis_put_i2c_client, existing);
++}
++
+ static int i2c_device_setup(struct lwis_i2c_device *i2c_dev)
+ {
+ 	int ret;
+@@ -178,25 +220,10 @@ static int i2c_device_setup(struct lwis_i2c_device *i2c_dev)
+ 	i2c_dev->group_i2c_lock = &group_i2c_lock[i2c_dev->i2c_lock_group_id];
+ 	info.addr = i2c_dev->address;
+ 
+-	i2c_dev->client = i2c_new_client_device(i2c_dev->adapter, &info);
+-
+-	/* New device creation failed, possibly because client with the same
+-	 * address is defined, try to find the client instance in the adapter
+-	 * and use it here
+-	 */
+-	if (IS_ERR_OR_NULL(i2c_dev->client)) {
+-		struct device *idev;
+-
+-		idev = device_find_child(&i2c_dev->adapter->dev, &i2c_dev->address,
+-					 i2c_addr_matcher);
+-		i2c_dev->client = i2c_verify_client(idev);
+-	}
+-
+-	/* Still getting error in obtaining client, return error */
+-	if (IS_ERR_OR_NULL(i2c_dev->client)) {
+-		dev_err(i2c_dev->base_dev.dev, "Failed to create or find i2c device\n");
+-		return -EINVAL;
+-	}
++	ret = lwis_acquire_i2c_client(i2c_dev, &info);
++	if (ret)
++		return dev_err_probe(i2c_dev->base_dev.k_dev, ret,
++				     "Failed to acquire I2C client at %#x\n", info.addr);
+ 
+ 	dev = &i2c_dev->client->dev;
+ 
+@@ -339,13 +366,13 @@ int __init lwis_i2c_device_init(void)
+ 
+ 	pr_info("I2C device initialization\n");
+ 
++	for (i = 0; i < MAX_I2C_LOCK_NUM; ++i)
++		mutex_init(&group_i2c_lock[i]);
++
+ 	ret = platform_driver_register(&lwis_driver);
+ 	if (ret)
+ 		pr_err("platform_driver_register failed: %d\n", ret);
+ 
+-	for (i = 0; i < MAX_I2C_LOCK_NUM; ++i)
+-		mutex_init(&group_i2c_lock[i]);
+-
+ 	return ret;
+ }
+ 
+diff --git a/google-modules/lwis/lwis_event.c b/google-modules/lwis/lwis_event.c
+index 96d444342cce..59eeda3c2764 100644
+--- a/google-modules/lwis/lwis_event.c
++++ b/google-modules/lwis/lwis_event.c
+@@ -779,7 +779,7 @@ int lwis_device_event_enable(struct lwis_device *lwis_dev, int64_t event_id, boo
+ 			if (enabled)
+ 				mod_timer(&lwis_dev->heartbeat_timer, jiffies);
+ 			else
+-				del_timer(&lwis_dev->heartbeat_timer);
++				timer_delete(&lwis_dev->heartbeat_timer);
+ 			break;
+ 		}
+ 		default: {
+diff --git a/google-modules/lwis/lwis_fence.c b/google-modules/lwis/lwis_fence.c
+index 3383a1186b10..3d09d8903506 100644
+--- a/google-modules/lwis/lwis_fence.c
++++ b/google-modules/lwis/lwis_fence.c
+@@ -65,6 +65,11 @@ static ssize_t lwis_fence_read_status_legacy(struct file *fp, char __user *user_
+ 	if (!lwis_fence)
+ 		return -EFAULT;
+ 
++	if (*offset < 0)
++		return -EINVAL;
++	if (*offset >= sizeof(status))
++		return 0;
++
+ 	max_len = sizeof(status) - *offset;
+ 	if (len > max_len)
+ 		len = max_len;
+@@ -164,16 +169,22 @@ static unsigned int lwis_fence_poll_legacy(struct file *fp, poll_table *wait)
+ int lwis_dma_fence_signal_with_status(struct dma_fence *fence, int errno)
+ {
+ 	struct lwis_fence *lwis_fence = container_of(fence, struct lwis_fence, dma_fence);
+-	int ret;
++	unsigned long flags;
+ 
++	dma_fence_lock_irqsave(fence, flags);
++	if (dma_fence_test_signaled_flag(fence)) {
++		dma_fence_unlock_irqrestore(fence, flags);
++		return -EINVAL;
++	}
+ 	if (errno != 0)
+ 		dma_fence_set_error(fence, errno);
+-	ret = dma_fence_signal(fence);
++	dma_fence_signal_locked(fence);
++	dma_fence_unlock_irqrestore(fence, flags);
+ 
+-	if (unlikely(ret == 0 && lwis_fence->legacy_lwis_fence))
++	if (unlikely(lwis_fence->legacy_lwis_fence))
+ 		wake_up_interruptible(&lwis_fence->status_wait_queue);
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static const char *lwis_fence_get_driver_name(struct dma_fence *fence)
+@@ -192,11 +203,11 @@ static void lwis_dma_fence_release(struct dma_fence *fence)
+ 
+ 	lwis_debug_dev_info(lwis_fence->lwis_top_dev->dev, "Releasing lwis_fence %p", lwis_fence);
+ 
+-	kfree(lwis_fence);
++	BUILD_BUG_ON(offsetof(struct lwis_fence, dma_fence) != 0);
++	dma_fence_free(fence);
+ }
+ 
+ static struct dma_fence_ops lwis_fence_dma_fence_ops = {
+-	.use_64bit_seqno = true,
+ 	.get_driver_name = lwis_fence_get_driver_name,
+ 	.get_timeline_name = lwis_fence_get_timeline_name,
+ 	.release = lwis_dma_fence_release,
+@@ -214,11 +225,11 @@ static struct lwis_fence *fence_create(struct lwis_device *lwis_dev)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	/* Init DMA fence */
+-	dma_fence_init(&new_fence->dma_fence, &lwis_fence_dma_fence_ops, &new_fence->lock,
+-		       dma_fence_context_alloc(1), atomic64_inc_return(&dma_fence_sequence));
++	spin_lock_init(&new_fence->lock);
++	dma_fence_init64(&new_fence->dma_fence, &lwis_fence_dma_fence_ops, &new_fence->lock,
++			 dma_fence_context_alloc(1), atomic64_inc_return(&dma_fence_sequence));
+ 
+ 	new_fence->lwis_top_dev = lwis_dev->top_dev;
+-	spin_lock_init(&new_fence->lock);
+ 	return new_fence;
+ }
+ 
+@@ -259,7 +270,7 @@ struct lwis_fence_fds lwis_fence_create(struct lwis_device *lwis_dev)
+ 	/* Open LWIS fd for the new fence */
+ 	ret = anon_inode_getfd("lwis_fence_file", &fence_file_ops, new_fence, O_RDWR | O_CLOEXEC);
+ 	if (ret < 0)
+-		goto error_put_fd;
++		goto error_put_sync_file;
+ 
+ 	signal_fd = ret;
+ 
+@@ -275,10 +286,12 @@ struct lwis_fence_fds lwis_fence_create(struct lwis_device *lwis_dev)
+ 		.signal_fd = signal_fd,
+ 	};
+ 
++error_put_sync_file:
++	fput(sync_file->file);
+ error_put_fd:
+ 	put_unused_fd(fd);
+ error:
+-	kfree(new_fence);
++	dma_fence_put(&new_fence->dma_fence);
+ 	dev_err(lwis_dev->dev, "Failed to create a new file instance for lwis_fence\n");
+ 	return (struct lwis_fence_fds){
+ 		.error = ret,
+@@ -313,7 +326,7 @@ struct lwis_fence_fds lwis_fence_legacy_create(struct lwis_device *lwis_dev)
+ 	fd_or_err = anon_inode_getfd("lwis_fence_file", &fence_file_ops_legacy, new_fence,
+ 				     O_RDWR | O_CLOEXEC);
+ 	if (fd_or_err < 0) {
+-		kfree(new_fence);
++		dma_fence_put(&new_fence->dma_fence);
+ 		dev_err(lwis_dev->dev, "Failed to create a new file instance for lwis_fence\n");
+ 		return (struct lwis_fence_fds){
+ 			.error = fd_or_err,
+diff --git a/google-modules/lwis/lwis_gpio.c b/google-modules/lwis/lwis_gpio.c
+index 9b20c26cf2af..f4e3e12bd937 100644
+--- a/google-modules/lwis/lwis_gpio.c
++++ b/google-modules/lwis/lwis_gpio.c
+@@ -39,6 +39,20 @@ void lwis_gpio_list_put(struct gpio_descs *gpios, struct device *dev)
+ 	devm_gpiod_put_array(dev, gpios);
+ }
+ 
++static int lwis_gpio_set_output(struct gpio_desc *desc, int value)
++{
++	int ret;
++
++	if (!value || !gpiod_is_shared(desc))
++		return gpiod_direction_output(desc, value);
++
++	ret = gpiod_direction_output(desc, 0);
++	if (ret)
++		return ret;
++
++	return gpiod_set_value_cansleep(desc, value);
++}
++
+ int lwis_gpio_list_set_output_value(struct gpio_descs *gpios, int value)
+ {
+ 	int i;
+@@ -48,7 +62,7 @@ int lwis_gpio_list_set_output_value(struct gpio_descs *gpios, int value)
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < gpios->ndescs; ++i) {
+-		ret = gpiod_direction_output(gpios->desc[i], value);
++		ret = lwis_gpio_set_output(gpios->desc[i], value);
+ 		if (ret) {
+ 			pr_err("Failed to set value for GPIO %d\n", i);
+ 			return ret;
+diff --git a/google-modules/lwis/lwis_i2c.c b/google-modules/lwis/lwis_i2c.c
+index db832e6363bf..6512f5885d94 100644
+--- a/google-modules/lwis/lwis_i2c.c
++++ b/google-modules/lwis/lwis_i2c.c
+@@ -117,8 +117,10 @@ int lwis_i2c_set_state(struct lwis_i2c_device *i2c, const char *state_str)
+ 
+ 	state = pinctrl_lookup_state(i2c->state_pinctrl, state_str);
+ 	if (IS_ERR_OR_NULL(state)) {
+-		dev_err(i2c->base_dev.dev, "State %s not found (%ld)\n", state_str, PTR_ERR(state));
+-		return PTR_ERR(state);
++		int err = state ? PTR_ERR(state) : -ENOENT;
++
++		dev_err(i2c->base_dev.dev, "State %s not found (%d)\n", state_str, err);
++		return err;
+ 	}
+ 
+ 	ret = pinctrl_select_state(i2c->state_pinctrl, state);
+@@ -162,15 +164,11 @@ static int i2c_read(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t *valu
+ 		return -EINVAL;
+ 	}
+ 
+-	wbuf = kmalloc(offset_bytes, GFP_KERNEL);
++	wbuf = kmalloc(offset_bytes + value_bytes, GFP_KERNEL);
+ 	if (!wbuf)
+ 		return -ENOMEM;
+ 
+-	rbuf = kmalloc(value_bytes, GFP_KERNEL);
+-	if (!rbuf) {
+-		ret = -ENOMEM;
+-		goto error_rbuf_alloc;
+-	}
++	rbuf = wbuf + offset_bytes;
+ 
+ 	msg[0].addr = client->addr;
+ 	msg[0].flags = 0;
+@@ -192,8 +190,6 @@ static int i2c_read(struct lwis_i2c_device *i2c, uint64_t offset, uint64_t *valu
+ 	*value = lwis_be_buf_to_value(rbuf, value_bytes);
+ 
+ error_transfer:
+-	kfree(rbuf);
+-error_rbuf_alloc:
+ 	kfree(wbuf);
+ 
+ 	return ret;
+@@ -282,6 +278,11 @@ static int i2c_read_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, ui
+ 		return -EINVAL;
+ 	}
+ 
++	if (read_buf_size < 0 || read_buf_size > U16_MAX - offset_bytes) {
++		dev_err(i2c->base_dev.dev, "Invalid read batch size %d\n", read_buf_size);
++		return -EINVAL;
++	}
++
+ 	wbuf = kmalloc(offset_bytes, GFP_KERNEL);
+ 	if (!wbuf)
+ 		return -ENOMEM;
+@@ -336,6 +337,11 @@ static int i2c_write_batch(struct lwis_i2c_device *i2c, uint64_t start_offset, u
+ 		return -EINVAL;
+ 	}
+ 
++	if (write_buf_size < 0 || write_buf_size > U16_MAX - offset_bytes) {
++		dev_err(i2c->base_dev.dev, "Invalid write batch size %d\n", write_buf_size);
++		return -EINVAL;
++	}
++
+ 	msg_bytes = offset_bytes + write_buf_size;
+ 	buf = kmalloc(msg_bytes, GFP_KERNEL);
+ 	if (!buf)
+diff --git a/google-modules/lwis/lwis_interrupt.c b/google-modules/lwis/lwis_interrupt.c
+index 4c4248f29551..3548d87e0098 100644
+--- a/google-modules/lwis/lwis_interrupt.c
++++ b/google-modules/lwis/lwis_interrupt.c
+@@ -105,11 +105,12 @@ void lwis_interrupt_list_free(struct lwis_interrupt_list *list)
+ 	for (i = 0; i < list->count; ++i) {
+ 		spin_lock_irqsave(&list->irq[i].lock, flags);
+ 		lwis_interrupt_free_leaves(&list->irq[i]);
++		spin_unlock_irqrestore(&list->irq[i].lock, flags);
+ 		irq_set_affinity_and_hint(list->irq[i].irq, NULL);
+ 		free_irq(list->irq[i].irq, &list->irq[i]);
+-		spin_unlock_irqrestore(&list->irq[i].lock, flags);
+ 	}
+ 	kfree(list->irq);
++	kfree(list);
+ }
+ 
+ int lwis_interrupt_init(struct lwis_interrupt_list *list, int index, const char *name)
+diff --git a/google-modules/lwis/lwis_ioctl.c b/google-modules/lwis/lwis_ioctl.c
+index 972190075fc6..113748b7a0f8 100644
+--- a/google-modules/lwis/lwis_ioctl.c
++++ b/google-modules/lwis/lwis_ioctl.c
+@@ -12,6 +12,7 @@
+ #include <linux/err.h>
+ #include <linux/kernel.h>
+ #include <linux/mm.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/compiler_types.h>
+ #include <linux/uaccess.h>
+@@ -357,6 +358,16 @@ static int construct_io_entry(struct lwis_client *client, struct lwis_io_entry *
+ 				goto error_free_buf;
+ 			}
+ 
++			if (k_entries[i].write_to_buffer.size_in_bytes > SZ_16M) {
++				dev_err(lwis_dev->dev,
++					"PDMA buffer size %zu exceeds limit\n",
++					(size_t)k_entries[i].write_to_buffer.size_in_bytes);
++				dma_buf_put(dma_buffer);
++				ret = -EINVAL;
++				kfree(sys_map);
++				goto error_free_buf;
++			}
++
+ 			k_bytes_from_userspace =
+ 				kmalloc(k_entries[i].write_to_buffer.size_in_bytes, GFP_KERNEL);
+ 			if (!k_bytes_from_userspace) {
+@@ -379,7 +390,7 @@ static int construct_io_entry(struct lwis_client *client, struct lwis_io_entry *
+ 			}
+ 			k_entries[i].write_to_buffer.bytes = k_bytes_from_userspace;
+ 
+-			if (dma_buf_vmap(dma_buffer, sys_map) < 0) {
++			if (dma_buf_vmap_unlocked(dma_buffer, sys_map) < 0) {
+ 				dev_err(lwis_dev->dev, "PDMA buffer IO failed because vmap failed");
+ 				dma_buf_put(dma_buffer);
+ 				ret = -EFAULT;
+@@ -391,7 +402,7 @@ static int construct_io_entry(struct lwis_client *client, struct lwis_io_entry *
+ 			if (dma_buf_begin_cpu_access(dma_buffer, DMA_BIDIRECTIONAL) < 0) {
+ 				dev_err(lwis_dev->dev,
+ 					"PDMA buffer IO failed because CPU cannot have access to the buffer");
+-				dma_buf_vunmap(dma_buffer, sys_map);
++				dma_buf_vunmap_unlocked(dma_buffer, sys_map);
+ 				dma_buf_put(dma_buffer);
+ 				ret = -EFAULT;
+ 				kfree(sys_map);
+@@ -403,7 +414,7 @@ static int construct_io_entry(struct lwis_client *client, struct lwis_io_entry *
+ 
+ 			if (!k_entries[i].write_to_buffer.buffer) {
+ 				dma_buf_end_cpu_access(dma_buffer, DMA_BIDIRECTIONAL);
+-				dma_buf_vunmap(dma_buffer, sys_map);
++				dma_buf_vunmap_unlocked(dma_buffer, sys_map);
+ 				dma_buf_put(dma_buffer);
+ 				ret = -EFAULT;
+ 				kfree(sys_map);
+@@ -449,7 +460,7 @@ static int construct_io_entry(struct lwis_client *client, struct lwis_io_entry *
+ 			void *dma_buffer = k_entries[i].write_to_buffer.buffer->dma_buf;
+ 
+ 			dma_buf_end_cpu_access(dma_buffer, DMA_BIDIRECTIONAL);
+-			dma_buf_vunmap(dma_buffer, sys_map);
++			dma_buf_vunmap_unlocked(dma_buffer, sys_map);
+ 			dma_buf_put(dma_buffer);
+ 			kfree(sys_map);
+ 			kfree(k_entries[i].write_to_buffer.bytes);
+@@ -1477,7 +1488,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
+ 		dev_err(lwis_dev->dev, "Invalid trigger condition node count %lu\n",
+ 			k_transaction->info.trigger_condition.num_nodes);
+ 		ret = -EINVAL;
+-		goto err_free_cmd;
++		goto err_free_transaction;
+ 	}
+ 
+ 	if (k_transaction->info.trigger_condition.num_nodes > LWIS_TRIGGER_NODES_MAX_NUM) {
+@@ -1486,7 +1497,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
+ 			k_transaction->info.trigger_condition.num_nodes,
+ 			LWIS_TRIGGER_NODES_MAX_NUM);
+ 		ret = -EINVAL;
+-		goto err_free_cmd;
++		goto err_free_transaction;
+ 	}
+ 
+ 	ret = construct_io_entry(client, k_transaction->info.io_entries,
+@@ -1494,7 +1505,7 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
+ 				 &k_transaction->info.io_entries);
+ 	if (ret) {
+ 		dev_err(lwis_dev->dev, "Failed to prepare lwis io entries for transaction\n");
+-		goto err_free_cmd;
++		goto err_free_transaction;
+ 	}
+ 
+ 	k_transaction->legacy_lwis_fence = (header->cmd_id == LWIS_CMD_ID_TRANSACTION_SUBMIT_V5 ||
+@@ -1542,6 +1553,9 @@ static int cmd_transaction_submit(struct lwis_client *client, struct lwis_cmd_pk
+ 	kfree(cmd);
+ 	return 0;
+ 
++err_free_transaction:
++	kfree(k_transaction);
++
+ err_free_cmd:
+ 	kfree(cmd);
+ 
+@@ -1618,6 +1632,14 @@ static int construct_periodic_io_from_cmd(struct lwis_client *client,
+ 
+ 	memcpy(&k_periodic_io->info, &k_info.info, sizeof(k_periodic_io->info));
+ 
++	if (k_periodic_io->info.batch_size <= 0 || k_periodic_io->info.period_ns <= 0) {
++		dev_err(lwis_dev->dev,
++			"Invalid periodic io params: batch_size=%d period_ns=%lld\n",
++			k_periodic_io->info.batch_size, k_periodic_io->info.period_ns);
++		ret = -EINVAL;
++		goto error_free_periodic_io;
++	}
++
+ 	ret = construct_io_entry(client, k_periodic_io->info.io_entries,
+ 				 k_periodic_io->info.num_io_entries,
+ 				 &k_periodic_io->info.io_entries);
+@@ -1665,7 +1687,7 @@ static int cmd_periodic_io_submit(struct lwis_client *client, struct lwis_cmd_pk
+ 	if (ret) {
+ 		k_periodic_io_info.info.id = LWIS_ID_INVALID;
+ 		lwis_periodic_io_free(lwis_dev, k_periodic_io);
+-		goto err_exit;
++		goto err_unlock;
+ 	}
+ 
+ 	mutex_unlock(&client->lock);
+@@ -1675,8 +1697,9 @@ static int cmd_periodic_io_submit(struct lwis_client *client, struct lwis_cmd_pk
+ 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)&k_periodic_io_info,
+ 				sizeof(k_periodic_io_info));
+ 
+-err_exit:
++err_unlock:
+ 	mutex_unlock(&client->lock);
++err_exit:
+ 	header->ret_code = ret;
+ 	return copy_pkt_to_user(lwis_dev, u_msg, (void *)header, sizeof(*header));
+ }
+diff --git a/google-modules/lwis/lwis_periodic_io.c b/google-modules/lwis/lwis_periodic_io.c
+index 2425008cd7c0..2ae1ea3d9fdf 100644
+--- a/google-modules/lwis/lwis_periodic_io.c
++++ b/google-modules/lwis/lwis_periodic_io.c
+@@ -107,8 +107,7 @@ static struct lwis_periodic_io_list *periodic_io_list_create_locked(struct lwis_
+ 	dev_info(lwis_dev->dev, "Created hrtimer with timeout time %lldns", period_ns);
+ 
+ 	/* Initialize and start the hrtimer for this periodic io list */
+-	hrtimer_init(&periodic_io_list->hr_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	periodic_io_list->hr_timer.function = &periodic_io_timer_func;
++	hrtimer_setup(&periodic_io_list->hr_timer, periodic_io_timer_func, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	ktime = ktime_set(0, periodic_io_list->period_ns);
+ 	hrtimer_start(&periodic_io_list->hr_timer, ktime, HRTIMER_MODE_REL);
+ 
+@@ -173,6 +172,9 @@ static int process_io_entries(struct lwis_client *client,
+ 	const int reg_value_bytewidth = lwis_dev->native_value_bitwidth / 8;
+ 	unsigned long flags;
+ 
++	if (info->batch_size <= 0)
++		return -EINVAL;
++
+ 	read_buf = (uint8_t *)resp + sizeof(struct lwis_periodic_io_response_header) +
+ 		   periodic_io->batch_count * (resp->results_size_bytes / info->batch_size);
+ 
+@@ -463,6 +465,7 @@ static int queue_periodic_io_locked(struct lwis_client *client,
+ 	if (!periodic_io_list) {
+ 		pr_err_ratelimited("Cannot create timer/periodic io list\n");
+ 		kfree(periodic_io->resp);
++		periodic_io->resp = NULL;
+ 		return -EINVAL;
+ 	}
+ 	periodic_io->periodic_io_list = periodic_io_list;
+@@ -616,6 +619,7 @@ int lwis_periodic_io_client_cleanup(struct lwis_client *client)
+ 	spin_lock_irqsave(&client->periodic_io_lock, flags);
+ 	hash_for_each_safe(client->timer_list, i, tmp, it_periodic_io_list, node) {
+ 		hash_del(&it_periodic_io_list->node);
++		kfree(it_periodic_io_list);
+ 	}
+ 	spin_unlock_irqrestore(&client->periodic_io_lock, flags);
+ 	return 0;
+diff --git a/google-modules/lwis/lwis_transaction.c b/google-modules/lwis/lwis_transaction.c
+index 85fdb2d4036b..4ced5538cd13 100644
+--- a/google-modules/lwis/lwis_transaction.c
++++ b/google-modules/lwis/lwis_transaction.c
+@@ -155,9 +155,10 @@ void lwis_transaction_free(struct lwis_device *lwis_dev, struct lwis_transaction
+ 			if (IS_ERR(buf)) {
+ 				dev_err(lwis_dev->dev,
+ 					"Failed finish PDMA buffer IO because buffer has error.");
++				continue;
+ 			}
+ 			/* Unmap the DMA buffer from kernel space */
+-			dma_buf_vunmap(
++			dma_buf_vunmap_unlocked(
+ 				buf,
+ 				transaction->info.io_entries[i].write_to_buffer.buffer->io_sys_map);
+ 			kfree(transaction->info.io_entries[i].write_to_buffer.buffer->io_sys_map);
+@@ -484,18 +485,23 @@ static int process_transaction(struct lwis_client *client, struct lwis_transacti
+ 		list_del(&transaction->process_queue_node);
+ 	}
+ 
+-	if (info->trigger_event_counter == LWIS_EVENT_COUNTER_EVERY_TIME) {
+-		/*
+-		 * Only clean the transaction struct for this iteration. The
+-		 * I/O entries are not being freed.
+-		 */
+-		kfree(transaction->resp);
+-		*lwis_tx = NULL;
+-		kfree(transaction);
+-	} else {
+-		lwis_transaction_free(lwis_dev, lwis_tx);
++	{
++		bool is_repeating =
++			(info->trigger_event_counter == LWIS_EVENT_COUNTER_EVERY_TIME);
++
++		spin_unlock_irqrestore(&client->transaction_lock, flags);
++		if (is_repeating) {
++			/*
++			 * Only clean the transaction struct for this iteration. The
++			 * I/O entries are not being freed.
++			 */
++			kfree(transaction->resp);
++			*lwis_tx = NULL;
++			kfree(transaction);
++		} else {
++			lwis_transaction_free(lwis_dev, lwis_tx);
++		}
+ 	}
+-	spin_unlock_irqrestore(&client->transaction_lock, flags);
+ 
+ 	return ret;
+ }
+@@ -592,17 +598,16 @@ void lwis_process_transactions_in_queue(struct lwis_client *client,
+ 					bool process_high_priority_transaction)
+ {
+ 	unsigned long flags;
+-	struct list_head *it_tran, *it_tran_tmp;
+ 	struct list_head pending_events;
+ 	struct list_head pending_fences;
+ 	struct lwis_transaction *transaction;
+-	bool check_transaction_limit = true;
++	bool check_transaction_limit = !process_high_priority_transaction;
+ 
+ 	INIT_LIST_HEAD(&pending_events);
+ 	INIT_LIST_HEAD(&pending_fences);
+ 
+ 	spin_lock_irqsave(&client->transaction_lock, flags);
+-	list_for_each_safe(it_tran, it_tran_tmp, &client->transaction_process_queue) {
++	while (true) {
+ 		if (!client->is_enabled && client->lwis_dev->type != DEVICE_TYPE_TOP) {
+ 			if (lwis_transaction_debug) {
+ 				dev_info(
+@@ -613,8 +618,6 @@ void lwis_process_transactions_in_queue(struct lwis_client *client,
+ 			return;
+ 		}
+ 
+-		transaction = list_entry(it_tran, struct lwis_transaction, process_queue_node);
+-
+ 		/*
+ 		 * For all high priority transactions:
+ 		 * 1. Do not process normal priority transactions if
+@@ -625,39 +628,48 @@ void lwis_process_transactions_in_queue(struct lwis_client *client,
+ 		 * transaction limit and process entire transaction in one go.
+ 		 */
+ 		if (process_high_priority_transaction) {
+-			if (!transaction->info.is_high_priority_transaction) {
+-				continue;
+-			} else {
+-				check_transaction_limit = false;
+-				if (lwis_transaction_debug) {
+-					dev_info(client->lwis_dev->dev,
+-						 "Start processing high priority transaction.");
++			struct lwis_transaction *it;
++
++			transaction = NULL;
++			list_for_each_entry(it, &client->transaction_process_queue,
++					    process_queue_node) {
++				if (it->info.is_high_priority_transaction) {
++					transaction = it;
++					break;
+ 				}
+ 			}
++			if (transaction && lwis_transaction_debug) {
++				dev_info(client->lwis_dev->dev,
++					 "Start processing high priority transaction.");
++			}
++		} else {
++			transaction = list_first_entry_or_null(&client->transaction_process_queue,
++							       struct lwis_transaction,
++							       process_queue_node);
+ 		}
+ 
++		if (!transaction)
++			break;
++
+ 		if (transaction->resp->error_code) {
+ 			list_del(&transaction->process_queue_node);
+ 			cancel_transaction(client, &transaction, transaction->resp->error_code,
+ 					   &pending_events, &pending_fences, false);
+ 		} else {
++			if (!check_transaction_limit)
++				list_del(&transaction->process_queue_node);
+ 			spin_unlock_irqrestore(&client->transaction_lock, flags);
+ 			process_transaction(client, &transaction, &pending_events, &pending_fences,
+ 					    /*skip_err=*/false, check_transaction_limit,
+ 					    /*run_in_irq_context=*/false);
+ 
+ 			/*
+-			 * Delete the high priority transaction from the queue
+-			 * once transaction is complete.
++			 * High priority transaction was deleted from the queue
++			 * before processing.
+ 			 */
+-			if (!check_transaction_limit) {
+-				spin_lock_irqsave(&client->transaction_lock, flags);
+-				list_del(&transaction->process_queue_node);
+-				spin_unlock_irqrestore(&client->transaction_lock, flags);
+-				if (lwis_transaction_debug) {
+-					dev_info(client->lwis_dev->dev,
+-						 "Finished processing high priority transaction.");
+-				}
++			if (!check_transaction_limit && lwis_transaction_debug) {
++				dev_info(client->lwis_dev->dev,
++					 "Finished processing high priority transaction.");
+ 			}
+ 
+ 			lwis_pending_events_emit(client->lwis_dev, &pending_events);
+@@ -702,23 +714,6 @@ int lwis_transaction_clear(struct lwis_client *client)
+ 	return 0;
+ }
+ 
+-static void cancel_all_transactions_in_queue_locked(struct lwis_client *client,
+-						    struct list_head *transaction_queue)
+-{
+-	struct lwis_transaction *transaction;
+-	struct list_head *it_tran, *it_tran_tmp;
+-
+-	if (!list_empty(transaction_queue)) {
+-		dev_warn(client->lwis_dev->dev, "Still transaction entries in process queue\n");
+-		list_for_each_safe(it_tran, it_tran_tmp, transaction_queue) {
+-			transaction =
+-				list_entry(it_tran, struct lwis_transaction, process_queue_node);
+-			list_del(&transaction->process_queue_node);
+-			cancel_transaction(client, &transaction, -ECANCELED, NULL, NULL, false);
+-		}
+-	}
+-}
+-
+ int lwis_transaction_client_flush(struct lwis_client *client)
+ {
+ 	unsigned long flags;
+@@ -727,6 +722,8 @@ int lwis_transaction_client_flush(struct lwis_client *client)
+ 	int i;
+ 	struct hlist_node *tmp;
+ 	struct lwis_transaction_event_list *it_evt_list;
++	LIST_HEAD(cancel_list);
++	LIST_HEAD(cancel_queue);
+ 
+ 	if (!client) {
+ 		pr_err("Client pointer cannot be NULL while flushing transactions.\n");
+@@ -742,16 +739,28 @@ int lwis_transaction_client_flush(struct lwis_client *client)
+ 		list_for_each_safe(it_tran, it_tran_tmp, &it_evt_list->list) {
+ 			transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
+ 			list_del(&transaction->event_list_node);
+-			cancel_transaction(client, &transaction, -ECANCELED, NULL, NULL, false);
++			list_add_tail(&transaction->event_list_node, &cancel_list);
+ 		}
+ 		hash_del(&it_evt_list->node);
+ 		kfree(it_evt_list);
+ 	}
+ 	hash_for_each_safe(client->pending_transactions, i, tmp, transaction, pending_map_node) {
+-		cancel_transaction(client, &transaction, -ECANCELED, NULL, NULL, true);
++		hash_del(&transaction->pending_map_node);
++		list_add_tail(&transaction->event_list_node, &cancel_list);
+ 	}
+ 	spin_unlock_irqrestore(&client->transaction_lock, flags);
+ 
++	/*
++	 * Cancel and free detached transactions outside transaction_lock to
++	 * avoid sleeping in atomic context and AB-BA deadlocks with dma_fence
++	 * callbacks.
++	 */
++	list_for_each_safe(it_tran, it_tran_tmp, &cancel_list) {
++		transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
++		list_del(&transaction->event_list_node);
++		cancel_transaction(client, &transaction, -ECANCELED, NULL, NULL, false);
++	}
++
+ 	spin_lock_irqsave(&client->flush_lock, flags);
+ 	client->flush_state = FLUSHING;
+ 	spin_unlock_irqrestore(&client->flush_lock, flags);
+@@ -767,9 +776,18 @@ int lwis_transaction_client_flush(struct lwis_client *client)
+ 	 * The transaction queue should be empty after canceling all transactions,
+ 	 * but check anyway.
+ 	 */
+-	cancel_all_transactions_in_queue_locked(client, &client->transaction_process_queue);
++	if (!list_empty(&client->transaction_process_queue)) {
++		dev_warn(client->lwis_dev->dev, "Still transaction entries in process queue\n");
++		list_splice_init(&client->transaction_process_queue, &cancel_queue);
++	}
+ 	spin_unlock_irqrestore(&client->transaction_lock, flags);
+ 
++	list_for_each_safe(it_tran, it_tran_tmp, &cancel_queue) {
++		transaction = list_entry(it_tran, struct lwis_transaction, process_queue_node);
++		list_del(&transaction->process_queue_node);
++		cancel_transaction(client, &transaction, -ECANCELED, NULL, NULL, false);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -779,6 +797,8 @@ int lwis_transaction_client_cleanup(struct lwis_client *client)
+ 	struct list_head *it_tran, *it_tran_tmp;
+ 	struct lwis_transaction *transaction;
+ 	struct lwis_transaction_event_list *it_evt_list;
++	LIST_HEAD(cancel_list);
++	LIST_HEAD(run_list);
+ 
+ 	spin_lock_irqsave(&client->transaction_lock, flags);
+ 	it_evt_list = event_list_find(client, LWIS_EVENT_ID_CLIENT_CLEANUP |
+@@ -798,23 +818,32 @@ int lwis_transaction_client_cleanup(struct lwis_client *client)
+ 				transaction->info.id);
+ 		}
+ 		list_del(&transaction->event_list_node);
+-		if (transaction->resp->error_code || client->lwis_dev->enabled == 0) {
+-			cancel_transaction(client, &transaction, -ECANCELED, NULL, NULL, false);
+-		} else {
+-			spin_unlock_irqrestore(&client->transaction_lock, flags);
+-			process_transaction(client, &transaction,
+-					    /*pending_events=*/NULL,
+-					    /*pending_fences=*/NULL,
+-					    /*skip_err=*/true,
+-					    /*check_transaction_limit=*/false,
+-					    /*run_in_irq_context=*/false);
+-			spin_lock_irqsave(&client->transaction_lock, flags);
+-		}
++		if (transaction->resp->error_code || client->lwis_dev->enabled == 0)
++			list_add_tail(&transaction->event_list_node, &cancel_list);
++		else
++			list_add_tail(&transaction->event_list_node, &run_list);
+ 	}
+ 	hash_del(&it_evt_list->node);
+ 	kfree(it_evt_list);
+ 
+ 	spin_unlock_irqrestore(&client->transaction_lock, flags);
++
++	list_for_each_safe(it_tran, it_tran_tmp, &cancel_list) {
++		transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
++		list_del(&transaction->event_list_node);
++		cancel_transaction(client, &transaction, -ECANCELED, NULL, NULL, false);
++	}
++
++	list_for_each_safe(it_tran, it_tran_tmp, &run_list) {
++		transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
++		list_del(&transaction->event_list_node);
++		process_transaction(client, &transaction,
++				    /*pending_events=*/NULL,
++				    /*pending_fences=*/NULL,
++				    /*skip_err=*/true,
++				    /*check_transaction_limit=*/false,
++				    /*run_in_irq_context=*/false);
++	}
+ 	return 0;
+ }
+ 
+@@ -837,6 +866,7 @@ int lwis_trigger_event_add_weak_transaction(struct lwis_client *client, int64_t
+ 		if (IS_ERR_OR_NULL(fence)) {
+ 			dev_err(client->lwis_dev->dev, "Unable to get fence with fd=%d",
+ 				precondition_fence_fd);
++			kfree(weak_transaction);
+ 			return -EBADF;
+ 		}
+ 		weak_transaction->precondition_fence = fence;
+@@ -845,6 +875,9 @@ int lwis_trigger_event_add_weak_transaction(struct lwis_client *client, int64_t
+ 	event_list = event_list_find_or_create(client, event_id);
+ 	if (!event_list) {
+ 		dev_err(client->lwis_dev->dev, "Cannot create transaction event list\n");
++		if (weak_transaction->precondition_fence)
++			dma_fence_put(weak_transaction->precondition_fence);
++		kfree(weak_transaction);
+ 		return -EINVAL;
+ 	}
+ 	list_add_tail(&weak_transaction->event_list_node, &event_list->list);
+@@ -1033,6 +1066,7 @@ static int queue_transaction_locked(struct lwis_client *client,
+ 		ret = add_transaction_to_queue_locked(client, transaction);
+ 		if (ret) {
+ 			kfree(transaction->resp);
++			transaction->resp = NULL;
+ 			return ret;
+ 		}
+ 		lwis_queue_device_worker(client);
+@@ -1043,6 +1077,7 @@ static int queue_transaction_locked(struct lwis_client *client,
+ 		if (!event_list) {
+ 			dev_err(client->lwis_dev->dev, "Cannot create transaction event list\n");
+ 			kfree(transaction->resp);
++			transaction->resp = NULL;
+ 			return -EINVAL;
+ 		}
+ 		list_add_tail(&transaction->event_list_node, &event_list->list);
+@@ -1108,32 +1143,6 @@ new_repeating_transaction_iteration(struct lwis_client *client,
+ 	return new_instance;
+ }
+ 
+-static void defer_transaction_locked(struct lwis_client *client,
+-				     struct lwis_transaction *transaction,
+-				     struct list_head *pending_events,
+-				     struct list_head *pending_fences, bool del_event_list_node,
+-				     unsigned long *flags)
+-{
+-	if (del_event_list_node)
+-		list_del(&transaction->event_list_node);
+-
+-	/* I2C read/write cannot be executed in IRQ context */
+-	if (in_hardirq() && client->lwis_dev->type == DEVICE_TYPE_I2C) {
+-		add_transaction_to_queue_locked(client, transaction);
+-		return;
+-	}
+-
+-	if (transaction->info.run_in_event_context) {
+-		spin_unlock_irqrestore(&client->transaction_lock, *flags);
+-		process_transaction(client, &transaction, pending_events, pending_fences,
+-				    /*skip_err=*/false, /*check_transaction_limit=*/false,
+-				    /*run_in_irq_context=*/true);
+-		spin_lock_irqsave(&client->transaction_lock, *flags);
+-	} else {
+-		add_transaction_to_queue_locked(client, transaction);
+-	}
+-}
+-
+ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
+ 				   int64_t event_counter, int64_t event_timestamp,
+ 				   struct list_head *pending_events)
+@@ -1146,6 +1155,7 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
+ 	struct lwis_transaction *new_instance;
+ 	int64_t trigger_counter = 0;
+ 	struct list_head pending_fences;
++	LIST_HEAD(evt_ctx_list);
+ 	int ret;
+ 
+ 	INIT_LIST_HEAD(&pending_fences);
+@@ -1171,6 +1181,8 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
+ 			if (transaction == NULL) {
+ 				/* It means the transaction is already executed or is canceled. */
+ 				list_del(&weak_transaction->event_list_node);
++				if (weak_transaction->precondition_fence)
++					dma_fence_put(weak_transaction->precondition_fence);
+ 				kfree(weak_transaction);
+ 				continue;
+ 			}
+@@ -1182,9 +1194,12 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
+ 					"lwis_fence event id-%lld counter-%lld triggered transaction id %llu",
+ 					event_id, event_counter, transaction->info.id);
+ 				hash_del(&transaction->pending_map_node);
+-				defer_transaction_locked(client, transaction, pending_events,
+-							 &pending_fences,
+-							 /* del_event_list_node */ false, &flags);
++				if (transaction->info.run_in_event_context &&
++				    !(in_hardirq() && client->lwis_dev->type == DEVICE_TYPE_I2C)) {
++					list_add_tail(&transaction->event_list_node, &evt_ctx_list);
++				} else {
++					add_transaction_to_queue_locked(client, transaction);
++				}
+ 			}
+ 			continue;
+ 		}
+@@ -1207,9 +1222,13 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
+ 		trigger_counter = transaction->info.trigger_event_counter;
+ 		if (trigger_counter == LWIS_EVENT_COUNTER_ON_NEXT_OCCURRENCE ||
+ 		    trigger_counter == event_counter) {
+-			defer_transaction_locked(client, transaction, pending_events,
+-						 &pending_fences, /* del_event_list_node */ true,
+-						 &flags);
++			list_del(&transaction->event_list_node);
++			if (transaction->info.run_in_event_context &&
++			    !(in_hardirq() && client->lwis_dev->type == DEVICE_TYPE_I2C)) {
++				list_add_tail(&transaction->event_list_node, &evt_ctx_list);
++			} else {
++				add_transaction_to_queue_locked(client, transaction);
++			}
+ 		} else if (trigger_counter == LWIS_EVENT_COUNTER_EVERY_TIME) {
+ 			new_instance = new_repeating_transaction_iteration(client, transaction);
+ 			if (!new_instance) {
+@@ -1222,14 +1241,25 @@ int lwis_transaction_event_trigger(struct lwis_client *client, int64_t event_id,
+ 				list_del(&transaction->event_list_node);
+ 				continue;
+ 			}
+-			defer_transaction_locked(client, new_instance, pending_events,
+-						 &pending_fences, /* del_event_list_node */ false,
+-						 &flags);
++			if (new_instance->info.run_in_event_context &&
++			    !(in_hardirq() && client->lwis_dev->type == DEVICE_TYPE_I2C)) {
++				list_add_tail(&new_instance->event_list_node, &evt_ctx_list);
++			} else {
++				add_transaction_to_queue_locked(client, new_instance);
++			}
+ 		}
+ 	}
+ 
+ 	spin_unlock_irqrestore(&client->transaction_lock, flags);
+ 
++	list_for_each_safe(it_tran, it_tran_tmp, &evt_ctx_list) {
++		transaction = list_entry(it_tran, struct lwis_transaction, event_list_node);
++		list_del(&transaction->event_list_node);
++		process_transaction(client, &transaction, pending_events, &pending_fences,
++				    /*skip_err=*/false, /*check_transaction_limit=*/false,
++				    /*run_in_irq_context=*/true);
++	}
++
+ 	if (!list_empty(&client->transaction_process_queue))
+ 		lwis_queue_device_worker(client);
+ 
+@@ -1243,6 +1273,7 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
+ {
+ 	unsigned long flags = 0;
+ 	struct lwis_transaction *transaction;
++	struct lwis_transaction *cancel_tx = NULL;
+ 	int ret;
+ 	LIST_HEAD(pending_events);
+ 	LIST_HEAD(pending_fences);
+@@ -1270,13 +1301,16 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
+ 						    "dma_fence %p triggered transaction id %llu",
+ 						    fence, transaction->info.id);
+ 			} else {
+-				cancel_transaction(client, &transaction, -ECANCELED,
+-						   &pending_events, &pending_fences, false);
++				cancel_tx = transaction;
+ 			}
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&client->transaction_lock, flags);
+ 
++	if (cancel_tx)
++		cancel_transaction(client, &cancel_tx, -ECANCELED,
++				   &pending_events, &pending_fences, false);
++
+ 	if (!list_empty(&client->transaction_process_queue))
+ 		lwis_queue_device_worker(client);
+ 
+@@ -1284,10 +1318,12 @@ void lwis_transaction_fence_trigger(struct lwis_client *client, struct dma_fence
+ 	lwis_fences_pending_signal_emit(client->lwis_dev, &pending_fences);
+ }
+ 
++#define LWIS_MAX_NESTED_CANCEL_DEPTH 16
++
+ /*
+  * Calling this function requires holding the client's transaction_lock.
+  */
+-static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t id)
++static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t id, int depth)
+ {
+ 	int i;
+ 	struct hlist_node *tmp;
+@@ -1295,6 +1331,12 @@ static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t
+ 	struct lwis_transaction_event_list *it_evt_list;
+ 	struct lwis_transaction *transaction;
+ 
++	if (depth > LWIS_MAX_NESTED_CANCEL_DEPTH) {
++		dev_err(client->lwis_dev->dev,
++			"Nested transaction cancel depth limit reached for id %lld", id);
++		return -ELOOP;
++	}
++
+ 	/* Search transactions triggered by events. */
+ 	hash_for_each_safe(client->transaction_list, i, tmp, it_evt_list, node) {
+ 		list_for_each_safe(it_tran, it_tran_tmp, &it_evt_list->list) {
+@@ -1312,7 +1354,8 @@ static int cancel_waiting_transaction_locked(struct lwis_client *client, int64_t
+ 		if (transaction->info.id == id) {
+ 			for (i = 0; i < transaction->info.num_nested_transactions; ++i) {
+ 				if (cancel_waiting_transaction_locked(
+-					    client, transaction->info.nested_transaction_ids[i])) {
++					    client, transaction->info.nested_transaction_ids[i],
++					    depth + 1)) {
+ 					dev_err(client->lwis_dev->dev,
+ 						"Nested transaction with id %llu not found",
+ 						transaction->info.nested_transaction_ids[i]);
+@@ -1332,7 +1375,7 @@ int lwis_transaction_cancel(struct lwis_client *client, int64_t id)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&client->transaction_lock, flags);
+-	ret = cancel_waiting_transaction_locked(client, id);
++	ret = cancel_waiting_transaction_locked(client, id, 0);
+ 	spin_unlock_irqrestore(&client->transaction_lock, flags);
+ 
+ 	return ret;
+diff --git a/google-modules/lwis/lwis_util.c b/google-modules/lwis/lwis_util.c
+index 0290fbf90b43..26e125e06217 100644
+--- a/google-modules/lwis/lwis_util.c
++++ b/google-modules/lwis/lwis_util.c
+@@ -119,7 +119,7 @@ int lwis_create_kthread_workers(struct lwis_device *lwis_dev)
+ 
+ 	kthread_init_worker(&lwis_dev->transaction_worker);
+ 	lwis_dev->transaction_worker_thread =
+-		kthread_run(kthread_worker_fn, &lwis_dev->transaction_worker, t_name);
++		kthread_run(kthread_worker_fn, &lwis_dev->transaction_worker, "%s", t_name);
+ 	if (IS_ERR_OR_NULL(lwis_dev->transaction_worker_thread)) {
+ 		dev_err(lwis_dev->dev, "transaction kthread_run failed\n");
+ 		return -EINVAL;
+diff --git a/google-modules/video/gchips/bigo.c b/google-modules/video/gchips/bigo.c
+index 2d8ed594186b..b810b299217a 100644
+--- a/google-modules/video/gchips/bigo.c
++++ b/google-modules/video/gchips/bigo.c
+@@ -66,7 +66,6 @@ static void bigo_sscd_release(struct device *dev)
+ 
+ static struct platform_device bigo_sscd_dev = {
+ 	.name            = BIGO_CHRDEV_NAME,
+-	.driver_override = SSCD_NAME,
+ 	.id              = -1,
+ 	.dev             = {
+ 		.platform_data = &bigo_sscd_platdata,
+@@ -112,13 +111,19 @@ static inline int on_first_instance_open(struct bigo_core *core)
+ 	if (rc) {
+ 		pr_info("failed to enable SLC");
+ 		kthread_stop(core->worker_thread);
++		core->worker_thread = NULL;
+ 		goto exit;
+ 	}
+ #if IS_ENABLED(CONFIG_PM)
+ 	rc = pm_runtime_get_sync(core->dev);
+-	if (rc) {
++	if (rc < 0) {
+ 		pr_err("failed to resume: %d\n", rc);
++		pm_runtime_put_noidle(core->dev);
+ 		kthread_stop(core->worker_thread);
++		core->worker_thread = NULL;
++		bigo_pt_client_disable(core);
++	} else {
++		rc = 0;
+ 	}
+ #endif
+ 
+@@ -224,20 +229,28 @@ static void bigo_close(struct kref *ref)
+ static int bigo_release(struct inode *inode, struct file *file)
+ {
+ 	struct bigo_inst *inst = file->private_data;
+-	struct bigo_core *core = inst->core;
++	struct bigo_core *core;
++	struct task_struct *t = NULL;
++	bool is_last = false;
+ 
+-	if (!inst || !core)
++	if (!inst || !inst->core)
+ 		return -EINVAL;
++	core = inst->core;
+ 
+ 	mutex_lock(&core->lock);
+ 	list_del(&inst->list);
+-	if (list_empty(&core->instances))
+-	{
+-		kthread_stop(core->worker_thread);
+-		on_last_inst_close(core);
++	if (list_empty(&core->instances)) {
++		t = core->worker_thread;
++		core->worker_thread = NULL;
++		is_last = true;
+ 	}
+ 	mutex_unlock(&core->lock);
+ 
++	if (t)
++		kthread_stop(t);
++	if (is_last)
++		on_last_inst_close(core);
++
+ 	kref_put(&inst->refcount, bigo_close);
+ 	return 0;
+ }
+@@ -251,6 +264,7 @@ static int bigo_run_job(struct bigo_core *core, struct bigo_job *job)
+ 	struct bigo_inst* inst;
+ 
+ 	inst = container_of(job, struct bigo_inst, job);
++	reinit_completion(&core->frame_done);
+ 	bigo_bypass_ssmt_pid(core, inst->is_decoder_usage);
+ 	bigo_push_regs(core, job->regs);
+ 	bigo_core_enable(core);
+@@ -378,8 +392,6 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 	struct bigo_ioc_mapping mapping;
+ 	struct bigo_ioc_frmsize frmsize;
+ 	struct bigo_cache_info cinfo;
+-	struct bigo_inst *curr_inst;
+-	bool found = false;
+ 	int rc = 0;
+ 
+ 	if (_IOC_TYPE(cmd) != BIGO_IOC_MAGIC) {
+@@ -394,21 +406,7 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 		pr_err("No instance or core\n");
+ 		return -EINVAL;
+ 	}
+-	mutex_lock(&core->lock);
+-	list_for_each_entry(curr_inst, &core->instances, list) {
+-		if (curr_inst == inst) {
+-			found = true;
+-			break;
+-		}
+-	}
+-
+-	if (!found) {
+-		mutex_unlock(&core->lock);
+-		pr_err("this instance is invalid");
+-		return -EINVAL;
+-	}
+ 	kref_get(&inst->refcount);
+-	mutex_unlock(&core->lock);
+ 	switch (cmd) {
+ 	case BIGO_IOCX_PROCESS:
+ 	{
+@@ -418,9 +416,11 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 		u32 hbd;
+ 		u32 bpp;
+ 
++		mutex_lock(&inst->lock);
+ 		if (copy_regs_from_user(core, &desc, user_desc, job)) {
+ 			pr_err("Failed to copy regs from user\n");
+ 			rc = -EFAULT;
++			mutex_unlock(&inst->lock);
+ 			break;
+ 		}
+ 
+@@ -436,9 +436,11 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
+ #else
+ 		inst->is_decoder_usage = true;
+ #endif
++		reinit_completion(&inst->job_comp);
+ 		if(enqueue_prioq(core, inst)) {
+ 			pr_err("Failed enqueue frame\n");
+ 			rc = -EFAULT;
++			mutex_unlock(&inst->lock);
+ 			break;
+ 		}
+ 
+@@ -453,14 +455,17 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 			rc = (ret > 0) ? 0 : ret;
+ 		}
+ 
+-		if (rc)
++		if (rc) {
++			mutex_unlock(&inst->lock);
+ 			break;
++		}
+ 
+ 		rc = job->status;
+ 		if(copy_regs_to_user(&desc, job)) {
+ 			pr_err("Failed to copy regs to user\n");
+ 			rc = -EFAULT;
+ 		}
++		mutex_unlock(&inst->lock);
+ 		break;
+ 	}
+ 	case BIGO_IOCX_MAP:
+@@ -470,8 +475,10 @@ static long bigo_unlocked_ioctl(struct file *file, unsigned int cmd,
+ 			break;
+ 		}
+ 		rc = bigo_map(core, inst, &mapping);
+-		if (rc)
++		if (rc) {
+ 			pr_err("Error mapping: %d\n", mapping.fd);
++			break;
++		}
+ 		if (copy_to_user(user_desc, &mapping, sizeof(mapping))) {
+ 			pr_err("Failed to copy to user\n");
+ 			rc = -EFAULT;
+@@ -834,8 +841,12 @@ static int bigo_probe(struct platform_device *pdev)
+ 		rc = 0;
+ 	}
+ 
+-	if(platform_device_register(&bigo_sscd_dev))
++	device_initialize(&bigo_sscd_dev.dev);
++	if (device_set_driver_override(&bigo_sscd_dev.dev, SSCD_NAME) ||
++	    platform_device_add(&bigo_sscd_dev)) {
++		put_device(&bigo_sscd_dev.dev);
+ 		pr_warn("Failed to register bigo_sscd_dev.\n");
++	}
+ 
+ 	bigo_init_debugfs(core);
+ 
+@@ -895,4 +906,4 @@ module_platform_driver(bigo_driver);
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Vinay Kalia <vinaykalia@google.com>");
+ MODULE_DESCRIPTION("BigWave driver");
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/google-modules/video/gchips/bigo_iommu.c b/google-modules/video/gchips/bigo_iommu.c
+index 1f4bf255a8f1..58637f0d42c2 100644
+--- a/google-modules/video/gchips/bigo_iommu.c
++++ b/google-modules/video/gchips/bigo_iommu.c
+@@ -88,7 +88,7 @@ static int add_to_mapped_list(struct bigo_core *core, struct bigo_inst *inst,
+ 		binfo->attachment->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+ #endif
+ 
+-	binfo->sgt = dma_buf_map_attachment(binfo->attachment, DMA_BIDIRECTIONAL);
++	binfo->sgt = dma_buf_map_attachment_unlocked(binfo->attachment, DMA_BIDIRECTIONAL);
+ 	if (IS_ERR(binfo->sgt)) {
+ 		rc = PTR_ERR(binfo->sgt);
+ 		pr_err("failed to dma_buf_map_attachment: %d\n", rc);
+diff --git a/google-modules/video/gchips/bigo_pm.c b/google-modules/video/gchips/bigo_pm.c
+index 3757d8756a13..8289832339b6 100644
+--- a/google-modules/video/gchips/bigo_pm.c
++++ b/google-modules/video/gchips/bigo_pm.c
+@@ -48,24 +48,26 @@ static inline u32 bigo_get_total_load(struct bigo_core *core, bool use_bpp)
+ 
+ static inline u32 bigo_get_target_freq(struct bigo_core *core, u32 load)
+ {
+-	struct bigo_opp *opp;
++	struct bigo_opp *opp, *target = NULL;
+ 
+ 	list_for_each_entry(opp, &core->pm.opps, list) {
++		target = opp;
+ 		if (opp->load_pps >= load)
+ 			break;
+ 	}
+-	return opp->freq_khz;
++	return target ? target->freq_khz : 0;
+ }
+ 
+ static inline struct bigo_bw *bigo_get_target_bw(struct bigo_core *core, u32 load)
+ {
+-	struct bigo_bw *bw;
++	struct bigo_bw *bw, *target = NULL;
+ 
+ 	list_for_each_entry(bw, &core->pm.bw, list) {
++		target = bw;
+ 		if (bw->load_pps >= load)
+ 			break;
+ 	}
+-	return bw;
++	return target;
+ }
+ 
+ #if IS_ENABLED(CONFIG_SOC_ZUMA)
+@@ -104,6 +106,11 @@ static void bigo_get_bw(struct bigo_core *core, struct bts_bw *bw)
+ 		struct bigo_inst *inst;
+ 		bool afbc = true;
+ 
++		if (!bandwidth) {
++			memset(bw, 0, sizeof(*bw));
++			return;
++		}
++
+ 		/* Use AFBC BW table when all insts are AFBC */
+ 		list_for_each_entry(inst, &core->instances, list) {
+ 			if (!inst->afbc) {
+@@ -146,7 +153,7 @@ static inline void update_mif_floor(struct bigo_core *core)
+ 		list_for_each_entry(inst, &core->instances, list) {
+ 			if (inst->idle)
+ 				continue;
+-			curr_load = inst->width * inst->height * inst->fps * inst->bpp / 1024;
++			curr_load = (u64)inst->width * inst->height * inst->fps * inst->bpp / 1024;
+ 			load += curr_load;
+ 		}
+ 	}
+diff --git a/google-modules/video/gchips/bigo_prioq.c b/google-modules/video/gchips/bigo_prioq.c
+index c6e36ef7b484..c564f4b90ec0 100644
+--- a/google-modules/video/gchips/bigo_prioq.c
++++ b/google-modules/video/gchips/bigo_prioq.c
+@@ -74,6 +74,8 @@ void clear_job_from_prioq(struct bigo_core *core, struct bigo_inst *inst)
+ 			if (inst == curr_inst)
+ 				list_del(&curr->list);
+ 		}
++		if (list_empty(&core->prioq.queue[i]))
++			clear_bit(i, &core->prioq.bitmap);
+ 	}
+ 	mutex_unlock(&core->prioq.lock);
+ }

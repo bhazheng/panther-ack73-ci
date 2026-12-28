@@ -1,0 +1,1743 @@
+From b9fa35483957989c3db416e129a966dc3e7041a2 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:39 +0700
+Subject: [PATCH] net: cpif: port modem transport, DIT, and s51xx PCIe to 7.4
+
+Port Samsung CPIF modem transport, NAPI, page-fragment cache, IOMMU
+cleanup, bounds checks, and s51xx PCIe control interfaces to ACK 7.4.
+---
+ .../soc/google/cpif/bootdump_io_device.c      |  2 +-
+ .../soc/gs/drivers/soc/google/cpif/cp_btl.c   | 17 +++--
+ .../drivers/soc/google/cpif/cpif_netrx_mng.c  |  2 +
+ .../drivers/soc/google/cpif/cpif_tp_monitor.c | 68 +++++++++++------
+ .../drivers/soc/google/cpif/cpif_tp_monitor.h |  2 +
+ .../gs/drivers/soc/google/cpif/cpif_vmapper.c | 12 ++-
+ .../gs/drivers/soc/google/cpif/direct_dm.c    |  3 +-
+ .../soc/gs/drivers/soc/google/cpif/dit.c      | 74 ++++++++++++-------
+ .../soc/gs/drivers/soc/google/cpif/dit/dit.c  | 24 +++---
+ .../gs/drivers/soc/google/cpif/link_device.c  | 57 ++++++++------
+ .../soc/google/cpif/link_device_memory.h      |  2 +-
+ .../soc/google/cpif/link_device_pcie_iommu.c  | 48 ++++++------
+ .../drivers/soc/google/cpif/link_rx_pktproc.c | 31 +++++++-
+ .../drivers/soc/google/cpif/link_rx_pktproc.h |  2 +-
+ .../soc/google/cpif/link_rx_zerocopy.c        |  4 +-
+ .../drivers/soc/google/cpif/link_tx_pktproc.c | 29 ++++++--
+ .../soc/gs/drivers/soc/google/cpif/mcu_ipc.c  |  2 +-
+ .../gs/drivers/soc/google/cpif/modem_ctrl.c   |  1 +
+ .../soc/google/cpif/modem_ctrl_s5000ap.c      |  4 +-
+ .../soc/google/cpif/modem_ctrl_s5100.c        | 11 +--
+ .../gs/drivers/soc/google/cpif/modem_dump.c   |  1 +
+ .../drivers/soc/google/cpif/modem_io_device.c | 39 +++++++---
+ .../gs/drivers/soc/google/cpif/modem_utils.c  |  2 +-
+ .../drivers/soc/google/cpif/modem_variation.h |  6 +-
+ .../gs/drivers/soc/google/cpif/s51xx_pcie.c   | 64 +++++++++++-----
+ .../soc/gs/drivers/soc/google/cpif/shm_ipc.c  | 63 ++++++++++++++--
+ .../soc/google/modemctl/modem_notifier.c      |  1 +
+ 27 files changed, 387 insertions(+), 184 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/bootdump_io_device.c b/google-modules/soc/gs/drivers/soc/google/cpif/bootdump_io_device.c
+index c2a4ba7d1234..d3e296fbe336 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/bootdump_io_device.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/bootdump_io_device.c
+@@ -391,7 +391,7 @@ static long bootdump_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
+ 	case IOCTL_GET_CPIF_VERSION:
+ 		mif_info("%s: IOCTL_GET_CPIF_VERSION\n", iod->name);
+ 
+-		strncpy(version.string, get_cpif_driver_version(), sizeof(version.string) - 1);
++		strscpy_pad(version.string, get_cpif_driver_version(), sizeof(version.string));
+ 		ret = copy_to_user((void __user *)arg, &version, sizeof(version));
+ 		if (ret) {
+ 			mif_err("copy_to_user() error:%d\n", ret);
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c b/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c
+index da91ec6f1f31..eae9fd7e6087 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c
+@@ -148,8 +148,8 @@ static ssize_t btl_read(struct file *filep, char __user *buf, size_t count, loff
+ 			goto link_exit;
+ 		}
+ 
+-		btl->mem.v_base = devm_ioremap(ld->dev, btl->mem.p_base, BTL_MAP_SIZE);
+-		if (IS_ERR_OR_NULL(btl->mem.v_base)) {
++		btl->mem.v_base = ioremap(btl->mem.p_base, BTL_MAP_SIZE);
++		if (!btl->mem.v_base) {
+ 			mif_err("%s: failed to map\n", btl->name);
+ 			ret = -EFAULT;
+ 			goto link_exit;
+@@ -170,8 +170,8 @@ static ssize_t btl_read(struct file *filep, char __user *buf, size_t count, loff
+ link_exit:
+ 		if (btl_buf)
+ 			vfree(btl_buf);
+-		if (!IS_ERR_OR_NULL(btl->mem.v_base)) {
+-			devm_iounmap(ld->dev, btl->mem.v_base);
++		if (btl->mem.v_base) {
++			iounmap(btl->mem.v_base);
+ 			btl->mem.v_base = NULL;
+ 		}
+ 		mutex_unlock(&mc->pcie_check_lock);
+@@ -355,11 +355,11 @@ int cp_btl_create(struct cp_btl *btl, struct device *dev)
+ 		exynos_smc(SMC_ID_CLK, SSS_CLK_ENABLE, 0, 0);
+ 
+ 		ret = (int)exynos_smc(SMC_ID, CP_BOOT_REQ_CP_RAM_LOGGING, 0, 0);
++		exynos_smc(SMC_ID_CLK, SSS_CLK_DISABLE, 0, 0);
+ 		if (ret) {
+ 			mif_err("exynos_smc() error:%d\n", ret);
+ 			goto create_exit;
+ 		}
+-		exynos_smc(SMC_ID_CLK, SSS_CLK_DISABLE, 0, 0);
+ 		break;
+ 
+ 	case LINKDEV_PCIE:
+@@ -411,10 +411,13 @@ int cp_btl_destroy(struct cp_btl *btl)
+ 		return -ENODEV;
+ 	}
+ 
+-	if (btl->mem.v_base)
++	if (btl->mem.v_base) {
+ 		vunmap(btl->mem.v_base);
++		btl->mem.v_base = NULL;
++	}
+ 
+-	misc_deregister(&btl->miscdev);
++	if (btl->enabled)
++		misc_deregister(&btl->miscdev);
+ 
+ 	return 0;
+ }
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_netrx_mng.c b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_netrx_mng.c
+index 2657345090ac..577f9003ef71 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_netrx_mng.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_netrx_mng.c
+@@ -148,6 +148,7 @@ struct cpif_addr_pair *cpif_map_rx_buf(struct cpif_netrx_mng *cm)
+ 	ret = kzalloc(sizeof(struct cpif_addr_pair), GFP_ATOMIC);
+ 	if (!ret) {
+ 		mif_err_limited("failed to kzalloc for addr_pair\n");
++		put_page(page);
+ 		goto done;
+ 	}
+ 
+@@ -155,6 +156,7 @@ struct cpif_addr_pair *cpif_map_rx_buf(struct cpif_netrx_mng *cm)
+ 				     page_size, virt_to_phys(data));
+ 	if (!cp_addr) {  /* cp_addr cannot be allocated */
+ 		mif_err_limited("failed to vmap and get cp_addr\n");
++		put_page(page);
+ 		kfree(ret);
+ 		ret = NULL;
+ 		goto done;
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c
+index caa9ffc9d9df..2adaac156f37 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c
+@@ -472,7 +472,7 @@ static void tpmon_set_rps(struct tpmon_data *data)
+ 		if (!iod->ndev)
+ 			continue;
+ 
+-		for (i = 0; i < num_queue; i++) {
++		for (i = 0; i < min(num_queue, iod->ndev->num_rx_queues); i++) {
+ 			len = scnprintf(mask, MAX_RPS_STRING, "%x",
+ 					rxq_mask[i]);
+ 
+@@ -534,19 +534,22 @@ static void tpmon_set_gro(struct tpmon_data *data)
+ 		for (i = 0; i < ppa->num_queue; i++) {
+ 			struct pktproc_queue *q = ppa->q[i];
+ 
+-			q->netdev.gro_flush_timeout = timeout;
++			if (q && q->netdev)
++				q->netdev->gro_flush_timeout = timeout;
+ 		}
+-	} else {
+-		mld->dummy_net.gro_flush_timeout = timeout;
++	} else if (mld->dummy_net) {
++		mld->dummy_net->gro_flush_timeout = timeout;
+ 	}
+ #else
+-	mld->dummy_net.gro_flush_timeout = timeout;
++	if (mld->dummy_net)
++		mld->dummy_net->gro_flush_timeout = timeout;
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_EXYNOS_DIT)
+ 	if (dit_get_netdev()) {
+ 		dit_get_netdev()->gro_flush_timeout = timeout;
+-		mld->dummy_net.gro_flush_timeout = 0;
++		if (mld->dummy_net)
++			mld->dummy_net->gro_flush_timeout = 0;
+ 	}
+ #endif
+ 
+@@ -576,7 +579,6 @@ static void tpmon_set_irq_affinity_mbox(struct tpmon_data *data)
+ 	q_cpu = kzalloc(sizeof(u32) * num_queue, GFP_KERNEL);
+ 	if (!q_cpu)
+ 		return;
+-	}
+ 
+ 	val = tpmon_get_curr_level(data);
+ 	tpmon_get_cpu_per_queue(val, q_cpu, num_queue, false);
+@@ -898,19 +900,26 @@ void tpmon_add_rx_bytes(struct sk_buff *skb)
+ 	u16 proto = 0;
+ 	unsigned long flags;
+ 
+-	switch (ip_hdr(skb)->version) {
+-	case 4:
+-		proto = ip_hdr(skb)->protocol;
+-		break;
+-	case 6:
+-		proto = ipv6_hdr(skb)->nexthdr;
+-		if (proto == IPPROTO_FRAGMENT)
+-			proto = skb->data[sizeof(struct ipv6hdr)];
+-		break;
+-	default:
+-		mif_err_limited("Non IPv4/IPv6 packet:0x%x\n",
+-			ip_hdr(skb)->version);
+-		break;
++	int nh_off = skb_network_offset(skb);
++
++	if (nh_off >= 0 && skb_headlen(skb) >= nh_off + sizeof(struct iphdr)) {
++		switch (ip_hdr(skb)->version) {
++		case 4:
++			proto = ip_hdr(skb)->protocol;
++			break;
++		case 6:
++			if (skb_headlen(skb) >= nh_off + sizeof(struct ipv6hdr)) {
++				proto = ipv6_hdr(skb)->nexthdr;
++				if (proto == IPPROTO_FRAGMENT &&
++				    skb_headlen(skb) > nh_off + sizeof(struct ipv6hdr))
++					proto = skb_network_header(skb)[sizeof(struct ipv6hdr)];
++			}
++			break;
++		default:
++			mif_err_limited("Non IPv4/IPv6 packet:0x%x\n",
++				ip_hdr(skb)->version);
++			break;
++		}
+ 	}
+ 
+ 	spin_lock_irqsave(&tpmon->lock, flags);
+@@ -1341,7 +1350,7 @@ static ssize_t set_user_level_store(struct device *dev,
+ 	}
+ 
+ 	ret = sscanf(buf, "%19s %i", name, &level);
+-	if (ret < 1)
++	if (ret != 2)
+ 		return -EINVAL;
+ 
+ 	mif_info("Change %s to %d(0x%x)\n", name, level, level);
+@@ -1440,6 +1449,7 @@ static int tpmon_set_cpufreq(struct tpmon_data *data)
+ 			data->extra_data, qos_type, PM_QOS_DEFAULT_VALUE);
+ #endif
+ 	}
++	cpufreq_cpu_put(policy);
+ #endif /* CONFIG_CPU_FREQ */
+ 
+ 	return 0;
+@@ -1626,6 +1636,9 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
+ 		for_each_child_of_node(child_np, boost_np) {
+ 			if (count >= MAX_TPMON_DATA) {
+ 				mif_err("count is full:%d\n", count);
++				of_node_put(boost_np);
++				of_node_put(child_np);
++				of_node_put(tpmon_np);
+ 				return -EINVAL;
+ 			}
+ 
+@@ -1672,6 +1685,9 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
+ 				mif_err("%s measure error:%d %d\n",
+ 					data->name, count, data->measure);
+ 				spin_unlock_irqrestore(&tpmon->lock, flags);
++				of_node_put(boost_np);
++				of_node_put(child_np);
++				of_node_put(tpmon_np);
+ 				return -EINVAL;
+ 			}
+ 			list_add_tail(&data->data_node, &tpmon->all_data_list);
+@@ -1685,6 +1701,7 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
+ 		}
+ 	}
+ 
++	of_node_put(tpmon_np);
+ 	return 0;
+ }
+ 
+@@ -1695,7 +1712,7 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
+ 	struct mem_link_device *mld = ld_to_mem_link_device(ld);
+ 	int ret = 0;
+ #if IS_ENABLED(CONFIG_CPU_FREQ)
+-	struct cpufreq_policy pol;
++	struct cpufreq_policy *pol;
+ #endif
+ 
+ 	if (!np) {
+@@ -1723,7 +1740,10 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
+ 	INIT_LIST_HEAD(&tpmon->net_node_list);
+ 
+ #if IS_ENABLED(CONFIG_CPU_FREQ)
+-	if (cpufreq_get_policy(&pol, 0) != 0) {
++	pol = cpufreq_cpu_get(0);
++	if (pol)
++		cpufreq_cpu_put(pol);
++	else {
+ 		mif_info("register cpufreq notifier\n");
+ 		tpmon->cpufreq_nb.notifier_call = tpmon_cpufreq_nb;
+ 		cpufreq_register_notifier(&tpmon->cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);
+@@ -1766,6 +1786,8 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
+ 					__WQ_LEGACY | WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
+ 	if (!tpmon->boost_wq) {
+ 		mif_err("create_workqueue() boost_wq error\n");
++		destroy_workqueue(tpmon->monitor_wq);
++		tpmon->monitor_wq = NULL;
+ 		ret = -EINVAL;
+ 		goto create_error;
+ 	}
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.h b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.h
+index ab4929e77e1e..e0789f33ad5c 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.h
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.h
+@@ -178,4 +178,6 @@ static inline void tpmon_add_net_node(struct list_head *node) { return; }
+ static inline int tpmon_check_active(void) { return 0; }
+ #endif
+ 
++void tpmon_reset_data(char *name);
++
+ #endif /* __CPIF_TP_MONITOR_H__ */
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_vmapper.c b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_vmapper.c
+index 786288a38856..c567f35accb7 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_vmapper.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_vmapper.c
+@@ -104,8 +104,10 @@ u64 cpif_vmap_map_area(struct cpif_va_mapper *vmap, u64 item_paddr, u64 item_siz
+ 			return 0;
+ 		}
+ 		temp = kzalloc(sizeof(struct cpif_vmap_item), GFP_ATOMIC);
+-		if (!temp)
++		if (!temp) {
++			cpif_iommu_unmap(vmap->va_start, vmap->va_size);
+ 			return 0;
++		}
+ 		temp->vaddr_base = vmap->va_start;
+ 		temp->paddr_base = instance_paddr;
+ 		atomic_set(&temp->ref, 1);
+@@ -122,8 +124,10 @@ u64 cpif_vmap_map_area(struct cpif_va_mapper *vmap, u64 item_paddr, u64 item_siz
+ 			return 0;
+ 		}
+ 		temp = kzalloc(sizeof(struct cpif_vmap_item), GFP_ATOMIC);
+-		if (!temp)
++		if (!temp) {
++			cpif_iommu_unmap(vmap->va_start, item_size);
+ 			return 0;
++		}
+ 		temp->vaddr_base = vmap->va_start;
+ 		temp->paddr_base = item_paddr;
+ 		temp->item_size = item_size;
+@@ -147,8 +151,10 @@ u64 cpif_vmap_map_area(struct cpif_va_mapper *vmap, u64 item_paddr, u64 item_siz
+ 			return 0;
+ 		}
+ 		temp = kzalloc(sizeof(struct cpif_vmap_item), GFP_ATOMIC);
+-		if (!temp)
++		if (!temp) {
++			cpif_iommu_unmap(next_vaddr_base, item_size);
+ 			return 0;
++		}
+ 		temp->vaddr_base = next_vaddr_base;
+ 		temp->paddr_base = item_paddr;
+ 		temp->item_size = item_size;
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/direct_dm.c b/google-modules/soc/gs/drivers/soc/google/cpif/direct_dm.c
+index 46953712edc0..9575bdaa2a57 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/direct_dm.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/direct_dm.c
+@@ -1064,8 +1064,7 @@ int direct_dm_create(struct platform_device *pdev)
+ 	tasklet_init(&dc->rx_task, direct_dm_rx_func, (unsigned long)dc);
+ 
+ 	spin_lock_init(&dc->rx_timer_lock);
+-	hrtimer_init(&dc->rx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	dc->rx_timer.function = direct_dm_rx_timer;
++	hrtimer_setup(&dc->rx_timer, direct_dm_rx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	dev_set_drvdata(dev, dc);
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/dit.c b/google-modules/soc/gs/drivers/soc/google/cpif/dit.c
+index 278d096dbb5e..0f039c4b5d7a 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/dit.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/dit.c
+@@ -349,7 +349,7 @@ int dit_enqueue_reg_value_with_ext_lock(u32 value, u32 offset)
+ 	struct dit_reg_value_item *reg_item;
+ 
+ 	if (dit_is_kicked_any() || !dc->init_done || !list_empty(&dc->reg_value_q)) {
+-		reg_item = devm_kzalloc(dc->dev, sizeof(struct dit_reg_value_item), GFP_ATOMIC);
++		reg_item = kzalloc(sizeof(struct dit_reg_value_item), GFP_ATOMIC);
+ 		if (!reg_item) {
+ 			mif_err("set reg value 0x%08X at 0x%08X enqueue failed\n", value, offset);
+ 			return -ENOMEM;
+@@ -389,7 +389,7 @@ static void dit_clean_reg_value_with_ext_lock(void)
+ 		if (dit_is_reg_value_valid(reg_item->value, reg_item->offset))
+ 			WRITE_REG_VALUE(dc, reg_item->value, reg_item->offset);
+ 		list_del(&reg_item->list);
+-		devm_kfree(dc->dev, reg_item);
++		kfree(reg_item);
+ 	}
+ }
+ 
+@@ -443,6 +443,7 @@ static inline void dit_set_skb_checksum(struct dit_dst_desc *dst_desc,
+ static inline void dit_set_skb_udp_csum_zero(struct dit_dst_desc *dst_desc,
+ 		enum dit_desc_ring ring_num, struct sk_buff *skb)
+ {
++	const struct iphdr *iph;
+ 	struct udphdr *uh;
+ 	unsigned int off;
+ 
+@@ -452,9 +453,13 @@ static inline void dit_set_skb_udp_csum_zero(struct dit_dst_desc *dst_desc,
+ 	if (!dst_desc->udp_csum_zero)
+ 		return;
+ 
+-	/* it must be IPv4 */
++	/* it must be IPv4 UDP */
+ 	off = sizeof(struct ethhdr);
+-	if ((*(skb->data + off) & 0xFF) != 0x45)
++	if (skb->len < off + sizeof(struct iphdr) + sizeof(struct udphdr))
++		return;
++
++	iph = (const struct iphdr *)(skb->data + off);
++	if (((*(skb->data + off) & 0xFF) != 0x45) || (iph->protocol != IPPROTO_UDP))
+ 		return;
+ 
+ 	off += sizeof(struct iphdr);
+@@ -536,13 +541,16 @@ static inline void dit_set_src_desc_filter_bypass(
+ }
+ 
+ static inline void dit_set_src_desc_udp_csum_zero(struct dit_src_desc *src_desc,
+-		u8 *src)
++		u8 *src, unsigned int len)
+ {
+ 	const struct iphdr *iph = (struct iphdr *)src;
+ 	struct udphdr *uh;
+ 	unsigned int off;
+ 
+ 	/* check IPv4 UDP only */
++	if (len < sizeof(*iph) + sizeof(*uh))
++		return;
++
+ 	if (((src[0] & 0xFF) != 0x45) || (iph->protocol != IPPROTO_UDP))
+ 		return;
+ 
+@@ -735,7 +743,7 @@ static int dit_enqueue_src_desc_ring_internal(enum dit_direction dir,
+ 		if (upstream_netdev) {
+ 			iod = link_get_iod_with_channel(dc->ld, ch_id);
+ 			if (iod && (upstream_netdev == iod->ndev)) {
+-				dit_set_src_desc_udp_csum_zero(src_desc, src);
++				dit_set_src_desc_udp_csum_zero(src_desc, src, len);
+ 				filter_bypass = false;
+ 				break;
+ 			}
+@@ -1004,11 +1012,16 @@ int dit_read_rx_dst_poll(struct napi_struct *napi, int budget)
+ 			skb = desc_info->dst_skb_buf[ring_num][desc_info->dst_rp[ring_num]];
+ 
+ 			/* try to fill dst data buffers */
+-			desc_info->dst_skb_buf[ring_num][desc_info->dst_rp[ring_num]] = NULL;
+-			ret = dit_fill_rx_dst_data_buffer(ring_num, 1, false);
+-			if (ret) {
+-				desc_info->dst_skb_buf[ring_num][desc_info->dst_rp[ring_num]] = skb;
+-				break;
++			{
++				u64 orig_dst_addr = dst_desc->dst_addr;
++
++				desc_info->dst_skb_buf[ring_num][desc_info->dst_rp[ring_num]] = NULL;
++				ret = dit_fill_rx_dst_data_buffer(ring_num, 1, false);
++				if (ret) {
++					dst_desc->dst_addr = orig_dst_addr;
++					desc_info->dst_skb_buf[ring_num][desc_info->dst_rp[ring_num]] = skb;
++					break;
++				}
+ 			}
+ 
+ 			/* set skb */
+@@ -1021,7 +1034,8 @@ int dit_read_rx_dst_poll(struct napi_struct *napi, int budget)
+ 			skbpriv(skb)->napi = napi;
+ 
+ 			/* clat */
+-			if ((dst_desc->packet_info & BIT(DIT_PACKET_INFO_IPV6_BIT)) &&
++			if (skb->len > 0 &&
++					(dst_desc->packet_info & BIT(DIT_PACKET_INFO_IPV6_BIT)) &&
+ 					((skb->data[0] & 0xFF) == 0x45)) {
+ 				skbpriv(skb)->rx_clat = 1;
+ 				snapshot[DIT_DIR_RX][ring_num].clat_packets++;
+@@ -1125,7 +1139,7 @@ static void dit_update_dst_desc_pos(enum dit_direction dir, enum dit_desc_ring r
+ 		if (usage > snapshot[dir][ring_num].max_usage)
+ 			snapshot[dir][ring_num].max_usage = usage;
+ #endif
+-	} while (1);
++	} while (packets < desc_info->dst_desc_ring_len);
+ 
+ 	if (packets > 0) {
+ 		dit_set_dst_desc_int_range(dir, ring_num);
+@@ -1475,6 +1489,7 @@ static int dit_init_hw(void)
+ 	 * it requires 20us at 100MHz until DONE.
+ 	 */
+ 	for (dir = 0; dir < DIT_DIR_MAX; dir++) {
++		count = 0;
+ 		WRITE_REG_VALUE(dc, 0x0, port_offset_done[dir]);
+ 		WRITE_REG_VALUE(dc, 0x1, port_offset_start[dir]);
+ 		while (++count < 100) {
+@@ -1760,6 +1775,11 @@ static int dit_register_irq(struct platform_device *pdev)
+ 
+ 	for (i = 0; i < irq_len; i++) {
+ 		irq_num = platform_get_irq_byname(pdev, irq_name[i]);
++		if (irq_num < 0) {
++			mif_err("failed to get irq: %s, ret: %d\n", irq_name[i], irq_num);
++			ret = irq_num;
++			goto error;
++		}
+ 		ret = devm_request_irq(dev, irq_num, dit_irq_handler, 0, irq_name[i],
+ 				&irq_pending_bit[i]);
+ 		if (ret) {
+@@ -1776,7 +1796,7 @@ static int dit_register_irq(struct platform_device *pdev)
+ error:
+ 	if (dc->irq_buf) {
+ 		devm_kfree(dev, dc->irq_buf);
+-		dc = NULL;
++		dc->irq_buf = NULL;
+ 	}
+ 
+ 	return ret;
+@@ -1894,7 +1914,7 @@ static ssize_t debug_set_rx_port_store(struct device *dev,
+ 	int ret;
+ 
+ 	ret = sscanf(buf, "%u %x", &index, &local_port.hw_val);
+-	if (ret < 1)
++	if (ret != 2)
+ 		return -EINVAL;
+ 
+ 	if (index >= DIT_REG_NAT_LOCAL_PORT_MAX)
+@@ -1923,7 +1943,7 @@ static ssize_t debug_set_local_addr_store(struct device *dev,
+ 	 * from D6CFEB352CF4(rndis0) to 192.168.42.93/2AAD159CDE96(neigh)
+ 	 */
+ 	ret = sscanf(buf, "%u %12s %x %12s", &index, eth_src_str, &ip_addr, eth_dst_str);
+-	if (ret < 1)
++	if (ret != 4)
+ 		return -EINVAL;
+ 
+ 	ret = kstrtou64(eth_src_str, 16, &eth_src_addr);
+@@ -1963,7 +1983,7 @@ static ssize_t debug_reset_usage_store(struct device *dev,
+ 	int ret;
+ 
+ 	ret = sscanf(buf, "%u %u", &dir, &reset_ring);
+-	if (ret < 1)
++	if (ret != 2)
+ 		return -EINVAL;
+ 
+ 	if (dir >= DIT_DIR_MAX)
+@@ -2170,7 +2190,7 @@ int dit_set_irq_affinity(int affinity)
+ #else
+ 	num_cpu = 8;
+ #endif
+-	if (affinity >= num_cpu) {
++	if (affinity < 0 || affinity >= num_cpu) {
+ 		mif_err("affinity:%d error. cpu max:%d\n", affinity, num_cpu);
+ 		return -EINVAL;
+ 	}
+@@ -2339,17 +2359,19 @@ int dit_create(struct platform_device *pdev)
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dit");
+ 	dc->register_base = devm_ioremap_resource(dev, res);
+-	if (!dc->register_base) {
++	if (IS_ERR(dc->register_base)) {
+ 		mif_err("register devm_ioremap error\n");
+-		ret = -EFAULT;
++		ret = PTR_ERR(dc->register_base);
++		dc->register_base = NULL;
+ 		goto error;
+ 	}
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sysreg");
+ 	dc->sharability_base = devm_ioremap_resource(dev, res);
+-	if (!dc->sharability_base) {
++	if (IS_ERR(dc->sharability_base)) {
+ 		mif_err("sharability devm_ioremap error\n");
+-		ret = -EFAULT;
++		ret = PTR_ERR(dc->sharability_base);
++		dc->sharability_base = NULL;
+ 		goto error;
+ 	}
+ 
+@@ -2380,6 +2402,7 @@ int dit_create(struct platform_device *pdev)
+ 	if (dc->idle_ip_index < 0) {
+ 		mif_err("%s idle ip registration failed, ret: %d\n",
+ 			dev_name(&pdev->dev), dc->idle_ip_index);
++		ret = dc->idle_ip_index;
+ 		goto error;
+ 	}
+ 
+@@ -2392,9 +2415,10 @@ int dit_create(struct platform_device *pdev)
+ 		goto error;
+ 	}
+ 
+-	dit_hal_create(dc);
++	ret = dit_hal_create(dc);
+ 	if (ret) {
+ 		mif_err("dit hal create failed\n");
++		sysfs_remove_groups(&dev->kobj, dit_groups);
+ 		goto error;
+ 	}
+ 
+@@ -2405,10 +2429,10 @@ int dit_create(struct platform_device *pdev)
+ 	return 0;
+ 
+ error:
+-	if (dc->sharability_base)
++	if (!IS_ERR_OR_NULL(dc->sharability_base))
+ 		devm_iounmap(dev, dc->sharability_base);
+ 
+-	if (dc->register_base)
++	if (!IS_ERR_OR_NULL(dc->register_base))
+ 		devm_iounmap(dev, dc->register_base);
+ 
+ 	if (dc) {
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/dit/dit.c b/google-modules/soc/gs/drivers/soc/google/cpif/dit/dit.c
+index 7af54a814796..8bb96d538ec2 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/dit/dit.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/dit/dit.c
+@@ -1599,6 +1599,7 @@ static int dit_init_hw(void)
+ 	 * it requires 20us at 100MHz until DONE.
+ 	 */
+ 	for (dir = 0; dir < DIT_DIR_MAX; dir++) {
++		count = 0;
+ 		WRITE_REG_VALUE(dc, 0x0, port_offset_done[dir]);
+ 		WRITE_REG_VALUE(dc, 0x1, port_offset_start[dir]);
+ 		while (++count < 100) {
+@@ -1910,6 +1911,11 @@ static int dit_register_irq(struct platform_device *pdev)
+ 		int irq_num;
+ 
+ 		irq_num = platform_get_irq_byname(pdev, dc->irq_name[i]);
++		if (irq_num < 0) {
++			mif_err("failed to get irq: %d, ret: %d\n", i, irq_num);
++			ret = irq_num;
++			goto error;
++		}
+ 		ret = devm_request_irq(dev, irq_num, dit_irq_handler, 0, dc->irq_name[i],
+ 				       &dc->irq_pending_bit[i]);
+ 		if (ret) {
+@@ -1928,7 +1934,7 @@ static int dit_register_irq(struct platform_device *pdev)
+ error:
+ 	if (dc->irq_buf) {
+ 		devm_kfree(dev, dc->irq_buf);
+-		dc = NULL;
++		dc->irq_buf = NULL;
+ 	}
+ 
+ 	return ret;
+@@ -2052,7 +2058,7 @@ static ssize_t debug_set_rx_port_store(struct device *dev,
+ 	int ret;
+ 
+ 	ret = sscanf(buf, "%u %x", &index, &local_port.hw_val);
+-	if (ret < 1)
++	if (ret != 2)
+ 		return -EINVAL;
+ 
+ 	if (index >= DIT_REG_NAT_LOCAL_PORT_MAX)
+@@ -2081,7 +2087,7 @@ static ssize_t debug_set_local_addr_store(struct device *dev,
+ 	 * from D6CFEB352CF4(rndis0) to 192.168.42.93/2AAD159CDE96(neigh)
+ 	 */
+ 	ret = sscanf(buf, "%u %12s %x %12s", &index, eth_src_str, &ip_addr, eth_dst_str);
+-	if (ret < 1)
++	if (ret != 4)
+ 		return -EINVAL;
+ 
+ 	ret = kstrtou64(eth_src_str, 16, &eth_src_addr);
+@@ -2121,7 +2127,7 @@ static ssize_t debug_reset_usage_store(struct device *dev,
+ 	int ret;
+ 
+ 	ret = sscanf(buf, "%u %u", &dir, &reset_ring);
+-	if (ret < 1)
++	if (ret != 2)
+ 		return -EINVAL;
+ 
+ 	if (dir >= DIT_DIR_MAX)
+@@ -2674,13 +2680,13 @@ int dit_create(struct platform_device *pdev)
+ 	return 0;
+ 
+ error:
+-	if (!IS_ERR_OR_NULL(dc->sharability_base))
+-		devm_iounmap(dev, dc->sharability_base);
++	if (dc) {
++		if (!IS_ERR_OR_NULL(dc->sharability_base))
++			devm_iounmap(dev, dc->sharability_base);
+ 
+-	if (!IS_ERR_OR_NULL(dc->register_base))
+-		devm_iounmap(dev, dc->register_base);
++		if (!IS_ERR_OR_NULL(dc->register_base))
++			devm_iounmap(dev, dc->register_base);
+ 
+-	if (dc) {
+ 		devm_kfree(dev, dc);
+ 		dc = NULL;
+ 	}
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c b/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c
+index 31e2b0051885..78a8a9644bfa 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c
+@@ -28,6 +28,7 @@
+ #include <linux/soc/samsung/exynos-smc.h>
+ #include <trace/events/napi.h>
+ #include "modem_prj.h"
++#include "modem_variation.h"
+ #include "modem_utils.h"
+ #include "link_device.h"
+ #include "modem_dump.h"
+@@ -153,7 +154,7 @@ static void shmem_handle_cp_crash(struct mem_link_device *mld,
+ 
+ static void handle_no_cp_crash_ack(struct timer_list *t)
+ {
+-	struct mem_link_device *mld = from_timer(mld, t, crash_ack_timer);
++	struct mem_link_device *mld = timer_container_of(mld, t, crash_ack_timer);
+ 	struct link_device *ld = &mld->link_dev;
+ 	struct modem_ctl *mc = ld->mc;
+ 
+@@ -529,6 +530,7 @@ static void cmd_phone_start_handler(struct mem_link_device *mld)
+ 	struct link_device *ld = &mld->link_dev;
+ 	struct modem_ctl *mc = ld->mc;
+ 	unsigned long flags;
++	bool notify_online = false;
+ 	int err;
+ 
+ 	mif_info_limited("%s: PHONE_START <- %s (%s.state:%s init_end_cnt:%d)\n",
+@@ -632,12 +634,14 @@ static void cmd_phone_start_handler(struct mem_link_device *mld)
+ 
+ 	mld->state = LINK_STATE_IPC;
+ 	complete_all(&mc->init_cmpl);
+-	modem_notify_event(MODEM_EVENT_ONLINE, mc);
++	notify_online = true;
+ 
+ exit:
+ 	if (ld->sbd_ipc)
+ 		start_tx_timer(mld, &mld->sbd_print_timer);
+ 	spin_unlock_irqrestore(&mld->state_lock, flags);
++	if (notify_online)
++		modem_notify_event(MODEM_EVENT_ONLINE, mc);
+ 	return;
+ 
+ capability_failed:
+@@ -678,7 +682,7 @@ static void cmd_crash_exit_handler(struct mem_link_device *mld)
+ 	spin_unlock_irqrestore(&mld->state_lock, flags);
+ 
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 
+ 	if (atomic_read(&mld->forced_cp_crash))
+ 		mif_err("%s<-%s: CP_CRASH_ACK\n", ld->name, mc->name);
+@@ -2194,7 +2198,7 @@ static int link_read_gnss_image(struct link_device *ld,
+ 	return 0;
+ }
+ 
+-int shm_get_security_param2(u32 cp_num, unsigned long mode, u32 bl_size,
++static int shm_get_security_param2(u32 cp_num, unsigned long mode, u32 bl_size,
+ 		unsigned long *param)
+ {
+ 	int ret = 0;
+@@ -2218,7 +2222,7 @@ int shm_get_security_param2(u32 cp_num, unsigned long mode, u32 bl_size,
+ 	return ret;
+ }
+ 
+-int shm_get_security_param3(u32 cp_num, unsigned long mode, u32 main_size,
++static int shm_get_security_param3(u32 cp_num, unsigned long mode, u32 main_size,
+ 		unsigned long *param)
+ {
+ 	int ret = 0;
+@@ -2546,7 +2550,7 @@ static void sync_net_dev(struct link_device *ld)
+ 	struct mem_link_device *mld = to_mem_link_device(ld);
+ 
+ 	napi_synchronize(&mld->mld_napi);
+-	mif_info("%s\n", netdev_name(&mld->dummy_net));
++	mif_info("%s\n", mld->dummy_net ? netdev_name(mld->dummy_net) : "(null)");
+ }
+ 
+ static int link_start_normal_boot(struct link_device *ld, struct io_device *iod)
+@@ -2625,7 +2629,7 @@ static void shmem_close_tx(struct link_device *ld)
+ 	spin_unlock_irqrestore(&mld->state_lock, flags);
+ 
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 
+ 	stop_net_ifaces(ld, 0);
+ 	purge_txq(mld);
+@@ -2787,7 +2791,8 @@ static int shmem_ioctl(struct link_device *ld, struct io_device *iod,
+ 			return -EINVAL;
+ 		}
+ 
+-		strncpy(str, base + SHMEM_BOOTLOG_OFFSET, size);
++		memcpy(str, base + SHMEM_BOOTLOG_OFFSET, size);
++		str[size] = '\0';
+ 		mif_info("CP boot log[%d] : %s\n", size, str);
+ 		break;
+ 	}
+@@ -3152,7 +3157,7 @@ static int parse_ect(struct mem_link_device *mld, char *dvfs_domain_name)
+ static int shmem_rx_setup(struct link_device *ld)
+ {
+ 	ld->rx_wq = alloc_workqueue(
+-			"mem_rx_work", WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
++			"mem_rx_work", WQ_PERCPU | WQ_HIGHPRI | WQ_CPU_INTENSIVE, 1);
+ 	if (!ld->rx_wq) {
+ 		mif_err("%s: ERR! fail to create rx_wq\n", ld->name);
+ 		return -ENOMEM;
+@@ -3282,7 +3287,9 @@ static ssize_t rx_napi_list_show(struct device *dev,
+ 	ssize_t count = 0;
+ 
+ 	modem = (struct modem_data *)dev->platform_data;
+-	netdev = &modem->mld->dummy_net;
++	if (!modem || !modem->mld || !modem->mld->dummy_net)
++		return 0;
++	netdev = modem->mld->dummy_net;
+ 
+ 	count += scnprintf(&buf[count], PAGE_SIZE - count, "[%s's napi_list]\n",
+ 		netdev_name(netdev));
+@@ -3341,8 +3348,11 @@ static ssize_t rx_poll_count_show(struct device *dev,
+ 	modem = (struct modem_data *)dev->platform_data;
+ 	mld = modem->mld;
+ 
++	if (!mld || !mld->dummy_net)
++		return 0;
++
+ 	return sysfs_emit(buf, "%s: %d\n",
+-			netdev_name(&mld->dummy_net), mld->rx_poll_count);
++			netdev_name(mld->dummy_net), mld->rx_poll_count);
+ }
+ 
+ static ssize_t rx_poll_count_store(struct device *dev,
+@@ -3868,13 +3878,9 @@ static int init_shmem_maps(u32 link_type, struct modem_data *modem,
+ 	}
+ 
+ 	if (ld->sbd_ipc) {
+-		hrtimer_init(&mld->sbd_tx_timer,
+-				CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-		mld->sbd_tx_timer.function = sbd_tx_timer_func;
++		hrtimer_setup(&mld->sbd_tx_timer, sbd_tx_timer_func, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+-		hrtimer_init(&mld->sbd_print_timer,
+-				CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-		mld->sbd_print_timer.function = sbd_print;
++		hrtimer_setup(&mld->sbd_print_timer, sbd_print, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 		err = create_sbd_link_device(ld,
+ 				&mld->sbd_link_dev, mld->base, mld->size);
+@@ -4165,8 +4171,10 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+ 	if (err)
+ 		goto error;
+ 
+-	init_dummy_netdev(&mld->dummy_net);
+-	netif_napi_add(&mld->dummy_net, &mld->mld_napi, mld_rx_int_poll);
++	mld->dummy_net = alloc_netdev_dummy(0);
++	if (!mld->dummy_net)
++		goto error;
++	netif_napi_add(mld->dummy_net, &mld->mld_napi, mld_rx_int_poll);
+ 	napi_enable(&mld->mld_napi);
+ 
+ 	INIT_LIST_HEAD(&ld->list);
+@@ -4200,8 +4208,7 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+ 	msb_queue_head_init(&mld->msb_rxq);
+ 	msb_queue_head_init(&mld->msb_log);
+ 
+-	hrtimer_init(&mld->tx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	mld->tx_timer.function = tx_timer_func;
++	hrtimer_setup(&mld->tx_timer, tx_timer_func, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	INIT_WORK(&mld->page_reclaim_work, bootdump_oom_handler_work);
+ 
+@@ -4327,8 +4334,7 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+ 		mif_err("pktproc_create_ul() error %d\n", err);
+ 		goto error;
+ 	}
+-	hrtimer_init(&mld->pktproc_tx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	mld->pktproc_tx_timer.function = pktproc_tx_timer_func;
++	hrtimer_setup(&mld->pktproc_tx_timer, pktproc_tx_timer_func, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_CPIF_TP_MONITOR)
+@@ -4360,6 +4366,11 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+ 	return ld;
+ 
+ error:
++	if (mld && mld->dummy_net) {
++		napi_disable(&mld->mld_napi);
++		netif_napi_del(&mld->mld_napi);
++		free_netdev(mld->dummy_net);
++	}
+ 	kfree(mld);
+ 	mif_err("xxx\n");
+ 	return NULL;
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_device_memory.h b/google-modules/soc/gs/drivers/soc/google/cpif/link_device_memory.h
+index cf68e35e3ae2..35244beaefb1 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/link_device_memory.h
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_device_memory.h
+@@ -312,7 +312,7 @@ struct mem_link_device {
+ 	struct mutex vmap_lock;
+ 	enum link_state state;
+ 
+-	struct net_device dummy_net;
++	struct net_device *dummy_net;
+ 	struct napi_struct mld_napi;
+ 	unsigned int rx_int_enable;
+ 	unsigned int rx_int_count;
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_device_pcie_iommu.c b/google-modules/soc/gs/drivers/soc/google/cpif/link_device_pcie_iommu.c
+index a78e60d244f9..c1f49e4c4967 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/link_device_pcie_iommu.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_device_pcie_iommu.c
+@@ -86,6 +86,12 @@ void cpif_pcie_iommu_reset(struct pktproc_queue *q)
+ 		 q->done_ptr, ioc->curr_fore, usage, *q->fore_ptr);
+ 
+ 	while (usage--) {
++		if (!ioc->pf_buf[idx]) {
++			if (do_unmap && idx == *q->fore_ptr)
++				do_unmap = false;
++			idx = circ_new_ptr(q->num_desc, idx, 1);
++			continue;
++		}
+ 		if (do_unmap) {
+ 			unsigned long src_pa;
+ 
+@@ -104,10 +110,7 @@ void cpif_pcie_iommu_reset(struct pktproc_queue *q)
+ 
+ 	/* Initialize */
+ 	pcie_iommu_tlb_invalidate_all(PCIE_CH2HSI(mc->pcie_ch_num));
+-	if (ioc->pf_cache.va) {
+-		__page_frag_cache_drain(virt_to_page(ioc->pf_cache.va),
+-					ioc->pf_cache.pagecnt_bias);
+-	}
++	page_frag_cache_drain(&ioc->pf_cache);
+ 	memset(&q->ioc, 0, offsetof(struct cpif_pcie_iommu_ctrl, pf_buf));
+ }
+ 
+@@ -117,21 +120,20 @@ void *cpif_pcie_iommu_map_va(struct pktproc_queue *q, unsigned long src_pa,
+ 	struct modem_ctl *mc = dev_get_drvdata(q->ppa->dev);
+ 	struct cpif_pcie_iommu_ctrl *ioc = &q->ioc;
+ 	const size_t pf_size = q->ppa->true_packet_size;
+-	void *addr_des, *addr_asc;
++	void *frag, *page_va;
+ 
+-	/*
+-	 * Every page orders are compatible with IOMMU granularity.
+-	 * But the poped addrs are in descending order.
+-	 */
+-	addr_des = page_frag_alloc(&ioc->pf_cache, pf_size, GFP_ATOMIC);
+-	if (!addr_des) {
++	/* ACK allocates fragments in ascending order. */
++	frag = page_frag_alloc(&ioc->pf_cache, pf_size, GFP_ATOMIC);
++	if (!frag) {
+ 		mif_err_limited("failed to alloc page frag\n");
+ 		return NULL;
+ 	}
+ 
++	page_va = page_address(virt_to_head_page(frag));
++
+ 	/* Map the last page */
+ 	*map_cnt = 0;
+-	if (ioc->map_page_va != ioc->pf_cache.va) {
++	if (ioc->map_page_va != page_va) {
+ 		unsigned long map_size, tailroom;
+ 		int ret;
+ 
+@@ -153,6 +155,10 @@ void *cpif_pcie_iommu_map_va(struct pktproc_queue *q, unsigned long src_pa,
+ 		if (ret) {
+ 			mif_err("map failure idx:%u src_pa:0x%lX va:0x%p size:0x%lX\n",
+ 				ioc->map_idx, ioc->map_src_pa, ioc->map_page_va, map_size);
++			ioc->map_src_pa = 0;
++			ioc->map_page_va = NULL;
++			page_frag_free(frag);
++			page_frag_cache_drain(&ioc->pf_cache);
+ 			return NULL;
+ 		}
+ 		ioc->mapped_cnt++;
+@@ -166,29 +172,21 @@ void *cpif_pcie_iommu_map_va(struct pktproc_queue *q, unsigned long src_pa,
+ 
+ set_map:
+ 		ioc->map_src_pa = src_pa;
+-		ioc->map_page_va = ioc->pf_cache.va;
++		ioc->map_page_va = page_va;
+ 		ioc->map_idx = idx;
+-		ioc->pf_offset = 0;
+ 	}
+ 
+-	/* Convert an address in accending order */
+-	addr_asc = ioc->pf_cache.va + ioc->pf_offset;
+-
+-	ioc->pf_buf[idx] = addr_asc;
+-	ioc->pf_offset += pf_size;
++	ioc->pf_buf[idx] = frag;
+ 	ioc->curr_fore = idx;
+ 
+ 	/*
+ 	 * The first buffer should be mapped with a new page.
+ 	 * Drain the page frag cache at the last buffer.
+ 	 */
+-	if (idx == (q->num_desc - 1)) {
+-		__page_frag_cache_drain(virt_to_page(ioc->pf_cache.va),
+-					ioc->pf_cache.pagecnt_bias);
+-		ioc->pf_cache.va = NULL;
+-	}
++	if (idx == (q->num_desc - 1))
++		page_frag_cache_drain(&ioc->pf_cache);
+ 
+-	return addr_asc;
++	return frag;
+ }
+ 
+ void cpif_pcie_iommu_try_ummap_va(struct pktproc_queue *q, unsigned long src_pa,
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.c b/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.c
+index 948bfdccb585..82ebcf1a57a6 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.c
+@@ -881,8 +881,6 @@ static int pktproc_get_pkt_from_sktbuf_mode(struct pktproc_queue *q, struct sk_b
+ 		if (unlikely(!skb)) {
+ 			if (nomem) {
+ 				ret = -ENOMEM;
+-				if (buffer_count != 0) /* intermediate seg */
+-					q->done_ptr = circ_new_ptr(q->num_desc, q->done_ptr, 1);
+ 				goto rx_error;
+ 			} else {
+ 				ret = -EINVAL;
+@@ -1886,6 +1884,10 @@ int pktproc_create(struct platform_device *pdev, struct mem_link_device *mld,
+ 	mif_info("info + desc size:0x%08x\n", ppa->info_rgn_size + ppa->desc_rgn_size);
+ 
+ 	if (!ppa->use_netrx_mng) {
++		if (!ppa->num_queue) {
++			mif_err("invalid num_queue: 0\n");
++			return -EINVAL;
++		}
+ 		buff_size_by_q = ppa->buff_rgn_size / ppa->num_queue;
+ #if IS_ENABLED(CONFIG_LINK_DEVICE_PCIE_IOMMU)
+ 		mif_info("Rounded down queue size from 0x%08x to 0x%08x\n",
+@@ -1963,6 +1965,11 @@ int pktproc_create(struct platform_device *pdev, struct mem_link_device *mld,
+ 				dma_sync_single_for_device(ppa->dev,
+ 						q->q_buff_pbase, q->q_buff_size, DMA_FROM_DEVICE);
+ #endif
++			if (!ppa->true_packet_size) {
++				mif_err("invalid true_packet_size: 0\n");
++				ret = -EINVAL;
++				goto create_error;
++			}
+ 			q->num_desc = buff_size_by_q / ppa->true_packet_size;
+ 			q->q_info_ptr->num_desc = q->num_desc;
+ 
+@@ -1995,6 +2002,11 @@ int pktproc_create(struct platform_device *pdev, struct mem_link_device *mld,
+ 				q->cp_buff_pbase = ppa->cp_base + ppa->buff_rgn_offset +
+ 					(i * buff_size_by_q);
+ 				q->q_buff_size = buff_size_by_q;
++				if (!ppa->true_packet_size) {
++					mif_err("invalid true_packet_size: 0\n");
++					ret = -EINVAL;
++					goto create_error;
++				}
+ 				q->num_desc = buff_size_by_q / ppa->true_packet_size;
+ 				q->alloc_rx_buf = pktproc_fill_data_addr_without_bm;
+ 				q->clear_data_addr = pktproc_clear_data_addr_without_bm;
+@@ -2072,8 +2084,12 @@ int pktproc_create(struct platform_device *pdev, struct mem_link_device *mld,
+ 
+ 		/* NAPI */
+ 		if (ppa->use_exclusive_irq) {
+-			init_dummy_netdev(&q->netdev);
+-			netif_napi_add(&q->netdev, &q->napi, pktproc_poll);
++			q->netdev = alloc_netdev_dummy(0);
++			if (!q->netdev) {
++				ret = -ENOMEM;
++				goto create_error;
++			}
++			netif_napi_add(q->netdev, &q->napi, pktproc_poll);
+ 			napi_enable(&q->napi);
+ 			q->napi_ptr = &q->napi;
+ 		} else {
+@@ -2142,6 +2158,13 @@ int pktproc_create(struct platform_device *pdev, struct mem_link_device *mld,
+ 		if (!ppa->q[i])
+ 			continue;
+ 
++		if (ppa->q[i]->netdev) {
++			if (ppa->q[i]->napi_ptr == &ppa->q[i]->napi) {
++				napi_disable(&ppa->q[i]->napi);
++				netif_napi_del(&ppa->q[i]->napi);
++			}
++			free_netdev(ppa->q[i]->netdev);
++		}
+ 		if (ppa->q[i]->manager)
+ 			cpif_exit_netrx_mng(ppa->q[i]->manager);
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.h b/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.h
+index 0add65b75131..53dfbc3f37a3 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.h
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_pktproc.h
+@@ -211,7 +211,7 @@ struct pktproc_queue {
+ #endif
+ 
+ 	/* NAPI */
+-	struct net_device netdev;
++	struct net_device *netdev;
+ 	struct napi_struct napi;
+ 	struct napi_struct *napi_ptr;
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_zerocopy.c b/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_zerocopy.c
+index 62fa7df179f1..1aafa763efb1 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_zerocopy.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_rx_zerocopy.c
+@@ -315,9 +315,7 @@ int setup_zerocopy_adaptor(struct sbd_ipc_device *ipc_dev)
+ 		return -ENOMEM;
+ 	}
+ 
+-	hrtimer_init(&zdptr->datalloc_timer,
+-			CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	zdptr->datalloc_timer.function = datalloc_timer_func;
++	hrtimer_setup(&zdptr->datalloc_timer, datalloc_timer_func, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	allocate_data_in_advance(zdptr);
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_tx_pktproc.c b/google-modules/soc/gs/drivers/soc/google/cpif/link_tx_pktproc.c
+index d3d49925fd2e..c9f7448ff607 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/link_tx_pktproc.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_tx_pktproc.c
+@@ -48,6 +48,11 @@ static int pktproc_send_pkt_to_cp(struct pktproc_queue_ul *q, struct sk_buff *sk
+ 	if (!use_dit)
+ #endif
+ 	{
++		if (skb->len > q->max_packet_size) {
++			mif_err_limited("Invalid skb len:%u max:%u\n",
++					skb->len, q->max_packet_size);
++			return -EINVAL;
++		}
+ 		target_addr = (void *)(q->q_buff_vbase +
+ 			(q->done_ptr * q->max_packet_size));
+ 		skb_copy_from_linear_data(skb, target_addr, skb->len);
+@@ -84,7 +89,7 @@ static int pktproc_send_pkt_to_cp(struct pktproc_queue_ul *q, struct sk_buff *sk
+ 	q->done_ptr = circ_new_ptr(q->num_desc, q->done_ptr, 1);
+ 
+ 	/* ensure the done_ptr ordering */
+-	smp_mb();
++	smp_wmb();
+ 
+ 	return len;
+ }
+@@ -268,13 +273,16 @@ int pktproc_init_ul(struct pktproc_adaptor_ul *ppa_ul)
+ 	struct mem_link_device *mld;
+ 	struct pktproc_info_ul *info;
+ 
+-	mld = container_of(ppa_ul, struct mem_link_device, pktproc_ul);
+-
+ 	if (!ppa_ul) {
+ 		mif_err("ppa_ul is null\n");
+ 		return -EPERM;
+ 	}
+ 
++	if (!pktproc_check_support_ul(ppa_ul))
++		return 0;
++
++	mld = container_of(ppa_ul, struct mem_link_device, pktproc_ul);
++
+ 	info = (struct pktproc_info_ul *)ppa_ul->info_vbase;
+ 
+ 	if (info->end_bit_owner == END_BIT_AP && info->cp_quota <= 0) {
+@@ -286,9 +294,6 @@ int pktproc_init_ul(struct pktproc_adaptor_ul *ppa_ul)
+ 	ppa_ul->end_bit_owner = info->end_bit_owner;
+ 	mif_info("CP quota set to %d\n", ppa_ul->cp_quota);
+ 
+-	if (!pktproc_check_support_ul(ppa_ul))
+-		return 0;
+-
+ 
+ 	for (i = 0; i < ppa_ul->num_queue; i++) {
+ 		struct pktproc_queue_ul *q = ppa_ul->q[i];
+@@ -495,6 +500,12 @@ int pktproc_create_ul(struct platform_device *pdev, struct mem_link_device *mld,
+ 	mif_info("info + desc size:0x%08lx\n",
+ 			ppa_ul->info_rgn_size + ppa_ul->desc_rgn_size);
+ 
++	if (!ppa_ul->num_queue) {
++		mif_err("invalid num_queue: 0\n");
++		ret = -EINVAL;
++		goto create_error;
++	}
++
+ 	buff_size = ppa_ul->buff_rgn_size;
+ 	buff_size_by_q = buff_size / ppa_ul->num_queue;
+ 	if (ppa_ul->buff_rgn_cached) {
+@@ -554,6 +565,12 @@ int pktproc_create_ul(struct platform_device *pdev, struct mem_link_device *mld,
+ 			q->max_packet_size = ppa_ul->default_max_packet_size;
+ 		}
+ 
++		if (!q->max_packet_size) {
++			mif_err("invalid max_packet_size: 0\n");
++			ret = -EINVAL;
++			goto create_error;
++		}
++
+ 		q->q_buff_size = buff_size_by_q;
+ 		q->num_desc = buff_size_by_q / q->max_packet_size;
+ 		q->q_info->num_desc = q->num_desc;
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/mcu_ipc.c b/google-modules/soc/gs/drivers/soc/google/cpif/mcu_ipc.c
+index 06b4e8769325..1199680108c8 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/mcu_ipc.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/mcu_ipc.c
+@@ -540,7 +540,7 @@ static int cp_mbox_probe(struct platform_device *pdev)
+ 		/* Request IRQ */
+ 		irq = platform_get_irq(pdev, irq_data->idx);
+ 		err = devm_request_irq(&pdev->dev, irq, cp_mbox_irq_handler,
+-					IRQF_ONESHOT, irq_data->name, irq_data);
++					0, irq_data->name, irq_data);
+ 		if (err) {
+ 			mif_err("devm_request_irq() error:%d\n", err);
+ 			goto fail;
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.c
+index 819022fb9a7a..fd4f9212ae33 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "modem_prj.h"
++#include "modem_ctrl.h"
+ #include "modem_utils.h"
+ 
+ void modem_ctrl_set_kerneltime(struct modem_ctl *mc)
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5000ap.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5000ap.c
+index b7270d428e84..cc75c561e407 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5000ap.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5000ap.c
+@@ -398,7 +398,7 @@ static int power_reset_cp(struct modem_ctl *mc)
+ 
+ 	/* 2cp dump WA */
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 	atomic_set(&mld->forced_cp_crash, 0);
+ 
+ 	if (ld->sbd_ipc && hrtimer_active(&mld->sbd_print_timer))
+@@ -442,7 +442,7 @@ static int power_reset_dump_cp(struct modem_ctl *mc)
+ 
+ 	/* 2cp dump WA */
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 	atomic_set(&mld->forced_cp_crash, 0);
+ 
+ 	if (ld->sbd_ipc && hrtimer_active(&mld->sbd_print_timer))
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c
+index ea1a347c9c1f..83ba9f45dbb6 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c
+@@ -33,6 +33,7 @@
+ #include <linux/shm_ipc.h>
+ 
+ #include "modem_prj.h"
++#include "modem_variation.h"
+ #include "modem_utils.h"
+ #include "modem_ctrl.h"
+ #include "link_device.h"
+@@ -391,7 +392,7 @@ static irqreturn_t cp_active_handler(int irq, void *data)
+ 				cp_state_str(mc->phone_state), cp_active);
+ 
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 
+ 	mif_stop_logging();
+ 
+@@ -1199,7 +1200,7 @@ static int silent_reset_cp(struct modem_ctl *mc)
+ 
+ 	/* 2cp dump WA */
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 	atomic_set(&mld->forced_cp_crash, 0);
+ 
+ 	mif_info("Set link mode to LINK_MODE_BOOT.\n");
+@@ -1342,7 +1343,7 @@ static int start_normal_boot(struct modem_ctl *mc)
+ 
+ 	/* 2cp dump WA */
+ 	if (timer_pending(&mld->crash_ack_timer))
+-		del_timer(&mld->crash_ack_timer);
++		timer_delete(&mld->crash_ack_timer);
+ 	atomic_set(&mld->forced_cp_crash, 0);
+ 
+ 	mif_info("Set link mode to LINK_MODE_BOOT.\n");
+@@ -1560,7 +1561,7 @@ static int s5100_force_crash_exit_ext_reason(const char *buf)
+ 	struct link_device *ld = get_current_link(g_mc->bootd);
+ 
+ 	if (strlen(buf) > 0)
+-		strncpy(ld->crash_reason.string, buf, CP_CRASH_INFO_SIZE);
++		strscpy_pad(ld->crash_reason.string, buf, CP_CRASH_INFO_SIZE);
+ 
+ 	return s5100_force_crash_exit_ext(CRASH_REASON_MIF_FORCED);
+ }
+@@ -1573,7 +1574,7 @@ static int s5100_force_crash_notifier(struct notifier_block *nb,
+ 	return s5100_force_crash_exit_ext_reason(buf);
+ }
+ 
+-int s5100_send_panic_noti_ext(void)
++static int s5100_send_panic_noti_ext(void)
+ {
+ 	struct modem_data *modem;
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_dump.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_dump.c
+index f0ea5dfabd9a..655d5e9cb483 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_dump.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_dump.c
+@@ -11,6 +11,7 @@
+ #include <linux/shm_ipc.h>
+ 
+ #include "modem_prj.h"
++#include "modem_dump.h"
+ #include "modem_utils.h"
+ #include "link_device_memory.h"
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_io_device.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_io_device.c
+index 59e00a2debee..7717f08210ef 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_io_device.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_io_device.c
+@@ -112,17 +112,19 @@ static ssize_t loopback_store(struct device *dev,
+ static struct device_attribute attr_loopback =
+ 	__ATTR_RW(loopback);
+ 
++struct txlink_buf {
++	char *buf;
++	ssize_t len;
++};
++
+ static void iodev_showtxlink(struct io_device *iod, void *args)
+ {
+-	char **p = args;
++	struct txlink_buf *tb = args;
+ 	struct link_device *ld = get_current_link(iod);
+-	ssize_t count = 0;
+ 
+ 	if (iod->io_typ == IODEV_NET && IS_CONNECTED(iod, ld))
+-		count += scnprintf(*p + count, PAGE_SIZE - count,
+-				"%s<->%s\n", iod->name, ld->name);
+-
+-	*p += count;
++		tb->len += sysfs_emit_at(tb->buf, tb->len,
++					 "%s<->%s\n", iod->name, ld->name);
+ }
+ 
+ static ssize_t txlink_show(struct device *dev,
+@@ -130,11 +132,14 @@ static ssize_t txlink_show(struct device *dev,
+ {
+ 	struct io_device *iod = dev_get_drvdata(dev);
+ 	struct modem_shared *msd = iod->msd;
+-	char *p = buf;
++	struct txlink_buf tb = {
++		.buf = buf,
++		.len = 0,
++	};
+ 
+-	iodevs_for_each(msd, iodev_showtxlink, &p);
++	iodevs_for_each(msd, iodev_showtxlink, &tb);
+ 
+-	return p - buf;
++	return tb.len;
+ }
+ 
+ static ssize_t txlink_store(struct device *dev,
+@@ -166,10 +171,10 @@ static ssize_t gro_option_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t count)
+ {
+ 	int ret;
+-	int input;
++	unsigned int input;
+ 
+ 	ret = kstrtouint(buf, 0, &input);
+-	if (ret || input > MAX_GRO_OPTION) {
++	if (ret || input >= MAX_GRO_OPTION) {
+ 		mif_err("Error(%u) invalid value: gro support: %u\n",
+ 				input, gro_support);
+ 		return -EINVAL;
+@@ -288,7 +293,6 @@ static int gather_multi_frame_sit(struct exynos_link_header *hdr, struct sk_buff
+ 	skb_new = dev_alloc_skb(total_len);
+ 	if (unlikely(!skb_new)) {
+ 		mif_err("ERR - alloc_skb fail\n");
+-		skb_dequeue_tail(multi_q);
+ 		ret = -ENOMEM;
+ 
+ 		goto out;
+@@ -376,11 +380,18 @@ static bool check_gro_support(struct sk_buff *skb)
+ 	if (gro_support == GRO_NONE)
+ 		return false;
+ 
++	if (skb->len < 1)
++		return false;
++
+ 	switch (skb->data[0] & 0xF0) {
+ 	case 0x40:
++		if (skb->len < sizeof(struct iphdr))
++			return false;
+ 		proto = ip_hdr(skb)->protocol;
+ 		break;
+ 	case 0x60:
++		if (skb->len < sizeof(struct ipv6hdr))
++			return false;
+ 		proto = ipv6_hdr(skb)->nexthdr;
+ 		break;
+ 	default:
+@@ -739,6 +750,8 @@ int sipc5_init_io_device(struct io_device *iod, struct mem_link_device *mld)
+ 			if (ret) {
+ 				mif_info("%s: ERR! register_netdev fail\n", iod->name);
+ 				free_netdev(iod->ndev);
++				iod->ndev = NULL;
++				return ret;
+ 			}
+ 
+ 			vnet = netdev_priv(iod->ndev);
+@@ -769,6 +782,8 @@ int sipc5_init_io_device(struct io_device *iod, struct mem_link_device *mld)
+ 		if (ret) {
+ 			mif_info("%s: ERR! register_netdev fail\n", iod->name);
+ 			free_netdev(iod->ndev);
++			iod->ndev = NULL;
++			return ret;
+ 		}
+ 
+ 		mif_debug("iod 0x%pK\n", iod);
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
+index c11a2b631f3f..76d479e844d1 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
+@@ -513,7 +513,7 @@ void mif_init_irq(struct modem_irq *irq, unsigned int num, const char *name,
+ {
+ 	spin_lock_init(&irq->lock);
+ 	irq->num = num;
+-	strncpy(irq->name, name, (MAX_NAME_LEN - 1));
++	strscpy_pad(irq->name, name, (MAX_NAME_LEN));
+ 	irq->flags = flags;
+ 	mif_info("name:%s num:%d flags:%#08lX\n", name, num, flags);
+ }
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_variation.h b/google-modules/soc/gs/drivers/soc/google/cpif/modem_variation.h
+index 523e7ebe0645..fb852dd9245f 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_variation.h
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_variation.h
+@@ -21,13 +21,13 @@
+ 
+ 
+ #define DECLARE_MODEM_INIT_DUMMY(type)					\
+-	int type ## _init_modemctl_device(				\
++	static int type ## _init_modemctl_device(				\
+ 				struct modem_ctl *mc,			\
+ 				struct modem_data *pdata)		\
+ 	{ return 0; }
+ 
+ #define DECLARE_MODEM_UNINIT_DUMMY(type)				\
+-	void type ## _uninit_modemctl_device(				\
++	static void type ## _uninit_modemctl_device(				\
+ 				struct modem_ctl *mc,			\
+ 				struct modem_data *pdata)		\
+ 	{ return; }
+@@ -39,7 +39,7 @@
+ 				u32 link_type)
+ 
+ #define DECLARE_LINK_INIT_DUMMY()					\
+-	struct link_device *dummy_create_link_device(			\
++	static struct link_device *dummy_create_link_device(			\
+ 				struct platform_device *pdev,		\
+ 				u32 link_type)				\
+ 	{ return NULL; }
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
+index 26c979e54ffd..01ac726eaa3e 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
+@@ -38,7 +38,7 @@
+ #include "modem_ctrl.h"
+ #include "s51xx_pcie.h"
+ 
+-void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
++static void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
+ {
+ 	int i;
+ 	u32 val1, val2, val3, val4;
+@@ -68,6 +68,11 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
+ 		return -EAGAIN;
+ 	}
+ 
++	if (!s51xx_pcie->doorbell_addr) {
++		mif_err_limited("Can't send Interrupt(doorbell_addr is NULL)!!!\n");
++		return -ENODEV;
++	}
++
+ 	if (exynos_pcie_rc_get_cpl_timeout_state(s51xx_pcie->pcie_channel_num)) {
+ 		mif_err_limited("Can't send Interrupt(cto_retry_cnt: %d)!!!\n",
+ 				mc->pcie_cto_retry_cnt);
+@@ -127,7 +132,9 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
+ 	if (reg == 0xffffffff) {
+ 		count++;
+ 		if (count < 100) {
+-			if (!in_interrupt())
++			if (!in_atomic() && !irqs_disabled())
++				usleep_range(1000, 1200); /* 1ms */
++			else if (!in_interrupt())
+ 				udelay(1000); /* 1ms */
+ 			else {
+ 				mif_err_limited("Can't send doorbell in interrupt mode (0x%08X)\n",
+@@ -253,14 +260,6 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
+ 	/* DBG: print out EP config values after restore_state */
+ 	s51xx_pcie_chk_ep_conf(pdev);
+ 
+-	if (boot_on) {
+-		/* Disable L1.2 after PCIe power on when booting */
+-		s51xx_pcie_l1ss_ctrl(0, s51xx_pcie->pcie_channel_num);
+-	} else {
+-		/* Enable L1.2 after PCIe power on */
+-		s51xx_pcie_l1ss_ctrl(1, s51xx_pcie->pcie_channel_num);
+-	}
+-
+ 	/* BAR0 value correction  */
+ 	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &val);
+ 	dev_dbg(&pdev->dev, "restored:PCI_BASE_ADDRESS_0 = %#x\n", val);
+@@ -272,8 +271,13 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
+ 		s51xx_pcie_chk_ep_conf(pdev);
+ 	}
+ 
+-	/* Enable L1.2 after PCIe power on */
+-	s51xx_pcie_l1ss_ctrl(1, s51xx_pcie->pcie_channel_num);
++	if (boot_on) {
++		/* Disable L1.2 after PCIe power on when booting */
++		s51xx_pcie_l1ss_ctrl(0, s51xx_pcie->pcie_channel_num);
++	} else {
++		/* Enable L1.2 after PCIe power on */
++		s51xx_pcie_l1ss_ctrl(1, s51xx_pcie->pcie_channel_num);
++	}
+ 
+ 	s51xx_pcie->link_status = 1;
+ 	/* pci_pme_active(s51xx_pcie.s51xx_pdev, 1); */
+@@ -386,6 +390,9 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+ 			driver->name, __func__, mc->pcie_ch_num);
+ 
+ 	s51xx_pcie = devm_kzalloc(dev, sizeof(*s51xx_pcie), GFP_KERNEL);
++	if (!s51xx_pcie)
++		return -ENOMEM;
++
+ 	s51xx_pcie->s51xx_pdev = pdev;
+ 	s51xx_pcie->irq_num_base = pdev->irq;
+ 	s51xx_pcie->link_status = 1;
+@@ -407,16 +414,20 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+ 			db_addr, val, (unsigned int)s51xx_pcie->dbaddr_offset);
+ 
+ 	mif_info("Disable BAR resources.\n");
+-	for (i = 0; i < 6; i++) {
+-		pdev->resource[i].start = 0x0;
+-		pdev->resource[i].end = 0x0;
++	for (i = 0; i < PCI_STD_NUM_BARS; i++) {
++		struct resource *res = &pdev->resource[i];
++
++		if (!res->flags || !resource_size(res))
++			continue;
+ 		if (pci_assign_resource(pdev, i))
+ 			pr_warn("%s: failed to assign pci resource (i=%d)\n", __func__, i);
++		if (res->flags & IORESOURCE_MEM_64)
++			i++;
+ 	}
+ 
+ 	/* EP BAR setup: BAR0 (4kB) */
+ 	pdev->resource[0].start = val;
+-	pdev->resource[0].end = val + SZ_4K;
++	pdev->resource[0].end = val + SZ_4K - 1;
+ 	if (pci_assign_resource(pdev, 0))
+ 		pr_warn("%s: failed to assign EP BAR0 pci resource\n", __func__);
+ 
+@@ -440,8 +451,12 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+ 		s51xx_pcie->doorbell_addr, (unsigned long)s51xx_pcie->dbaddr_base,
+ 					(unsigned long)s51xx_pcie->dbaddr_offset);
+ 
+-	if (s51xx_pcie->doorbell_addr == NULL)
++	if (s51xx_pcie->doorbell_addr == NULL) {
+ 		mif_err("Can't ioremap doorbell address!!!\n");
++		return -ENOMEM;
++	}
++
++	pci_set_drvdata(pdev, s51xx_pcie);
+ 
+ 	mif_info("Register PCIE notification LINKDOWN, CPL_TIMEOUT and LINKDOWN_RECOVERY_FAIL events...\n");
+ 	s51xx_pcie->pcie_event.events =
+@@ -455,12 +470,13 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+ 	ret = pci_enable_device(pdev);
+ 	if (ret < 0) {
+ 		mif_err("pci_enable_device() failed, rc:%d\n", ret);
++		exynos_pcie_deregister_event(&s51xx_pcie->pcie_event);
++		pci_set_drvdata(pdev, NULL);
++		return ret;
+ 	}
+ 
+ 	pci_set_master(pdev);
+ 
+-	pci_set_drvdata(pdev, s51xx_pcie);
+-
+ 	return 0;
+ }
+ 
+@@ -504,10 +520,18 @@ static void s51xx_pcie_remove(struct pci_dev *pdev)
+ 
+ 	mif_err("s51xx PCIe Remove!!!\n");
+ 
++	if (!s51xx_pcie)
++		return;
++
++	exynos_pcie_deregister_event(&s51xx_pcie->pcie_event);
++
+ 	if (s51xx_pcie->pci_saved_configs)
+ 		kfree(s51xx_pcie->pci_saved_configs);
+ 
+-	pci_release_regions(pdev);
++	if (pci_is_enabled(pdev))
++		pci_disable_device(pdev);
++
++	pci_set_drvdata(pdev, NULL);
+ }
+ 
+ /* For Test */
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/shm_ipc.c b/google-modules/soc/gs/drivers/soc/google/cpif/shm_ipc.c
+index a3738300044c..9c9534263319 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/shm_ipc.c
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/shm_ipc.c
+@@ -46,10 +46,16 @@ static int cp_rmem_setup_latecall(struct platform_device *pdev)
+ 			break;
+ 
+ 		mif_dt_read_u32(np, "rmem_index", rmem_index);
++		if (rmem_index >= MAX_CP_RMEM) {
++			mif_err("Invalid rmem_index %u\n", rmem_index);
++			of_node_put(np);
++			return -EINVAL;
++		}
+ 
+ 		rmem = of_reserved_mem_lookup(np);
+ 		if (!rmem) {
+ 			mif_err("of_reserved_mem_lookup() failed\n");
++			of_node_put(np);
+ 			break;
+ 		}
+ 
+@@ -61,6 +67,7 @@ static int cp_rmem_setup_latecall(struct platform_device *pdev)
+ 		mif_info("rmem %d %s 0x%08lx 0x%08x\n",
+ 				_cp_rmem[i].index, _cp_rmem[i].name,
+ 				_cp_rmem[i].p_base, _cp_rmem[i].size);
++		of_node_put(np);
+ 	}
+ 
+ 	return 0;
+@@ -123,6 +130,10 @@ static int cp_shmem_setup(struct device *dev)
+ 	u32 count = 0;
+ 
+ 	mif_dt_read_u32(dev->of_node, "cp_num", cp_num);
++	if (cp_num >= MAX_CP_NUM) {
++		mif_err("Invalid cp_num %u\n", cp_num);
++		return -EINVAL;
++	}
+ 
+ 	regions = of_get_child_by_name(dev->of_node, "regions");
+ 	if (!regions) {
+@@ -131,19 +142,37 @@ static int cp_shmem_setup(struct device *dev)
+ 	}
+ 
+ 	for_each_child_of_node(regions, child) {
++		u32 cached_val = 0;
++
+ 		if (count >= MAX_CP_SHMEM) {
+ 			mif_err("_cp_shmem is full for %d\n", count);
++			of_node_put(child);
++			of_node_put(regions);
+ 			return -ENOMEM;
+ 		}
+ 		mif_dt_read_u32(child, "region,index", shmem_index);
++		if (shmem_index >= MAX_CP_SHMEM) {
++			mif_err("Invalid shmem_index %u\n", shmem_index);
++			of_node_put(child);
++			of_node_put(regions);
++			return -EINVAL;
++		}
+ 		_cp_shmem[cp_num][shmem_index].index = shmem_index;
+ 		_cp_shmem[cp_num][shmem_index].cp_num = cp_num;
+ 		mif_dt_read_string(child, "region,name", _cp_shmem[cp_num][shmem_index].name);
+ 
+-		mif_dt_read_u32(child, "region,rmem", _cp_shmem[cp_num][shmem_index].rmem);
+-		rmem_index = _cp_shmem[cp_num][shmem_index].rmem;
++		mif_dt_read_u32(child, "region,rmem", rmem_index);
++		if (rmem_index >= MAX_CP_RMEM) {
++			mif_err("Invalid rmem_index %u\n", rmem_index);
++			of_node_put(child);
++			of_node_put(regions);
++			return -EINVAL;
++		}
++		_cp_shmem[cp_num][shmem_index].rmem = rmem_index;
+ 		if (!_cp_rmem[rmem_index].p_base) {
+ 			mif_err("_cp_rmem[%d].p_base is null\n", rmem_index);
++			of_node_put(child);
++			of_node_put(regions);
+ 			return -ENOMEM;
+ 		}
+ 		mif_dt_read_u32(child, "region,offset", offset);
+@@ -157,14 +186,17 @@ static int cp_shmem_setup(struct device *dev)
+ 				_cp_shmem[cp_num][shmem_index].p_base,
+ 				_cp_shmem[cp_num][shmem_index].size,
+ 				_cp_rmem[rmem_index].p_base, _cp_rmem[rmem_index].size);
++			of_node_put(child);
++			of_node_put(regions);
+ 			return -ENOMEM;
+ 		}
+ 
+-		mif_dt_read_u32_noerr(child, "region,cached",
+-				_cp_shmem[cp_num][shmem_index].cached);
++		mif_dt_read_u32_noerr(child, "region,cached", cached_val);
++		_cp_shmem[cp_num][shmem_index].cached = !!cached_val;
+ 		count++;
+ 	}
+ 
++	of_node_put(regions);
+ 	return 0;
+ }
+ 
+@@ -210,9 +242,14 @@ static int cp_shmem_check_mem_map_on_cp(struct device *dev)
+ 	int i;
+ 	u32 rmem_index = 0;
+ 	u32 shmem_index = 0;
++	u32 cp_size = 0;
+ 	long long base_diff = 0;
+ 
+ 	mif_dt_read_u32(dev->of_node, "cp_num", cp_num);
++	if (cp_num >= MAX_CP_NUM) {
++		mif_err("Invalid cp_num %u\n", cp_num);
++		return -EINVAL;
++	}
+ 	base = phys_to_virt(cp_shmem_get_base(cp_num, SHMEM_CP));
+ 	if (!base) {
+ 		mif_err("base is null\n");
+@@ -226,12 +263,18 @@ static int cp_shmem_check_mem_map_on_cp(struct device *dev)
+ 	}
+ 	mif_info("offset:0x%08x\n", toc->img_offset);
+ 
+-	if (toc->img_offset > (cp_shmem_get_size(cp_num, SHMEM_CP) - MAP_ON_CP_OFFSET)) {
++	cp_size = cp_shmem_get_size(cp_num, SHMEM_CP);
++	if (cp_size < MAP_ON_CP_OFFSET + sizeof(struct cp_mem_map) ||
++	    toc->img_offset > (cp_size - MAP_ON_CP_OFFSET - sizeof(struct cp_mem_map))) {
+ 		mif_info("Invalid img_offset:0x%08x. Use dt information\n", toc->img_offset);
+ 		return 0;
+ 	}
+ 
+ 	memcpy(&map, base + toc->img_offset + MAP_ON_CP_OFFSET, sizeof(struct cp_mem_map));
++	if (map.ns_map_count > MAX_MAP_ON_CP) {
++		mif_err("Invalid ns_map_count:%u\n", map.ns_map_count);
++		return -EINVAL;
++	}
+ 	name = ntohl(map.version);
+ 	if (strncmp((const char *)&name, "MEM\0", sizeof(name))) {
+ 		mif_err("map.version error:0x%08x. Use dt information\n", map.version);
+@@ -397,8 +440,14 @@ EXPORT_SYMBOL(cp_shmem_get_region);
+ 
+ void cp_shmem_release_region(u32 cp, u32 idx)
+ {
+-	if (_cp_shmem[cp][idx].v_base)
+-		vunmap(_cp_shmem[cp][idx].v_base);
++	if (cp >= MAX_CP_NUM || idx >= MAX_CP_SHMEM)
++		return;
++
++	if (_cp_shmem[cp][idx].v_base) {
++		if (!_cp_shmem[cp][idx].cached)
++			vunmap(_cp_shmem[cp][idx].v_base);
++		_cp_shmem[cp][idx].v_base = NULL;
++	}
+ }
+ EXPORT_SYMBOL(cp_shmem_release_region);
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/modemctl/modem_notifier.c b/google-modules/soc/gs/drivers/soc/google/modemctl/modem_notifier.c
+index 33aa4d5b5b22..cac310300c74 100644
+--- a/google-modules/soc/gs/drivers/soc/google/modemctl/modem_notifier.c
++++ b/google-modules/soc/gs/drivers/soc/google/modemctl/modem_notifier.c
+@@ -69,4 +69,5 @@ int modem_force_crash_exit_ext(const char *buf)
+ }
+ EXPORT_SYMBOL(modem_force_crash_exit_ext);
+ 
++MODULE_DESCRIPTION("Google modem control notifications");
+ MODULE_LICENSE("GPL");

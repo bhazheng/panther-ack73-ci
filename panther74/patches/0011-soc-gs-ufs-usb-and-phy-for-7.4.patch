@@ -1,0 +1,2251 @@
+From 9200e74d68f9f18f3e5afe057a404290613a0299 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:39 +0700
+Subject: [PATCH] soc: gs: port UFS, USB host/gadget, Type-C, and PHY drivers
+ to 7.4
+
+Adapt Exynos GS UFS variant ops, xHCI Exynos, DWC3, USB/MIPI PHYs, and
+Google Type-C / TCPCI / USB offload drivers to Linux 7.4.
+---
+ .../drivers/phy/samsung/phy-exynos-usbdrd.c   | 160 ++++++++-----
+ .../drivers/phy/samsung/phy-exynos-usbdrd.h   |   2 +
+ .../soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h   |   4 +
+ .../soc/gs/drivers/scsi/ufs/ufs-exynos.c      |  99 ++++++--
+ .../gs/drivers/scsi/ufs/ufs-pixel-crypto.c    |  46 ++--
+ .../soc/gs/drivers/scsi/ufs/ufs-pixel.c       | 218 ++++++++++--------
+ .../soc/gs/drivers/usb/dwc3/core-exynos.h     |   2 +-
+ .../soc/gs/drivers/usb/dwc3/dwc3-exynos-otg.c |  50 ++--
+ .../soc/gs/drivers/usb/dwc3/dwc3-exynos.c     |  12 +-
+ .../soc/gs/drivers/usb/dwc3/dwc3-exynos.h     |   2 +-
+ .../soc/gs/drivers/usb/gadget/function/f_dm.c |   1 +
+ .../gs/drivers/usb/gadget/function/f_dm1.c    |   1 +
+ .../soc/gs/drivers/usb/host/xhci-exynos.c     | 201 ++++++++--------
+ .../usb/typec/tcpm/google/tcpci_fusb307.c     |   2 +-
+ .../usb/typec/tcpm/google/tcpci_max77759.c    |  80 +++++--
+ .../drivers/usb/typec/tcpm/google/usb_psy.c   |  15 +-
+ .../usb/typec/tcpm/google/usbc_cooling_dev.c  |  11 +-
+ 17 files changed, 558 insertions(+), 348 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.c b/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.c
+index a043ae80e7c3..1e39babc6a7a 100644
+--- a/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.c
++++ b/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.c
+@@ -60,31 +60,34 @@ eom_show(struct device *dev,
+ 	struct exynos_usbdrd_phy *phy_drd = dev_get_drvdata(dev);
+ 	int len = 0;
+ 	u32 test_cnt = 0;
+-	static int current_cnt;
++	const int max_cnt = EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX;
++
++	mutex_lock(&phy_drd->eom_lock);
+ 
+ 	if (!phy_drd->eom_result) {
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"eom_result structure is NULL!!!\n");
++		len += sysfs_emit_at(buf, len,
++				     "eom_result structure is NULL!!!\n");
+ 		goto exit;
+ 	}
+ 
+-	while (current_cnt != EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX) {
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"phase %d vref %d err %lu\n",
+-				phy_drd->eom_result[current_cnt].phase,
+-				phy_drd->eom_result[current_cnt].vref,
+-				(unsigned long) phy_drd->eom_result[current_cnt].err);
++	while (phy_drd->eom_cnt < max_cnt && len < PAGE_SIZE) {
++		len += sysfs_emit_at(buf, len,
++				     "phase %d vref %d err %lu\n",
++				     phy_drd->eom_result[phy_drd->eom_cnt].phase,
++				     phy_drd->eom_result[phy_drd->eom_cnt].vref,
++				     (unsigned long)phy_drd->eom_result[phy_drd->eom_cnt].err);
+ 
+-		current_cnt++;
++		phy_drd->eom_cnt++;
+ 		test_cnt++;
+ 		if (test_cnt == 100)
+ 			break;
+ 	}
+ 
+-	if (current_cnt == EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX)
+-		current_cnt = 0;
++	if (phy_drd->eom_cnt >= max_cnt)
++		phy_drd->eom_cnt = 0;
+ 
+ exit:
++	mutex_unlock(&phy_drd->eom_lock);
+ 	return len;
+ }
+ 
+@@ -182,23 +185,29 @@ hs_phy_tune_show(struct device *dev,
+ 	struct device_node *tune_node;
+ 
+ 	tune_node = of_parse_phandle(dev->of_node, "hs_tune_param", 0);
++	if (!tune_node) {
++		len += sysfs_emit_at(buf, len, "Can't get tune value!!!\n");
++		goto exit;
++	}
+ 
+ 	ret = of_property_read_u32_array(tune_node, "hs_tune_cnt", &tune_num, 1);
+ 	of_node_put(tune_node);
+-	if (ret) {
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"Can't get tune value!!!\n");
++	if (ret || !phy_drd->usbphy_info.tune_param) {
++		len += sysfs_emit_at(buf, len, "Can't get tune value!!!\n");
+ 		goto exit;
+ 	}
+ 
+-	len += snprintf(buf + len, PAGE_SIZE, "\t==== Print USB Tune Value ====\n");
+-	len += snprintf(buf + len, PAGE_SIZE, "Tune value count : %d\n", tune_num);
++	if (tune_num > EXYNOS_DRD_MAX_TUNEPARAM_NUM)
++		tune_num = EXYNOS_DRD_MAX_TUNEPARAM_NUM;
++
++	len += sysfs_emit_at(buf, len, "\t==== Print USB Tune Value ====\n");
++	len += sysfs_emit_at(buf, len, "Tune value count : %d\n", tune_num);
+ 
+ 	for (i = 0; i < tune_num; i++) {
+-		len += snprintf(buf + len, PAGE_SIZE, "%s\t\t\t: 0x%x, 0x%x\n",
+-				phy_drd->usbphy_info.tune_param[i].name,
+-				phy_drd->hs_tune_param_value[i][0],
+-				phy_drd->hs_tune_param_value[i][1]);
++		len += sysfs_emit_at(buf, len, "%s\t\t\t: 0x%x, 0x%x\n",
++				     phy_drd->usbphy_info.tune_param[i].name,
++				     phy_drd->hs_tune_param_value[i][0],
++				     phy_drd->hs_tune_param_value[i][1]);
+ 	}
+ 
+ exit:
+@@ -251,23 +260,29 @@ phy_tune_show(struct device *dev,
+ 	struct device_node *tune_node;
+ 
+ 	tune_node = of_parse_phandle(dev->of_node, "ss_tune_param", 0);
++	if (!tune_node) {
++		len += sysfs_emit_at(buf, len, "Can't get tune value!!!\n");
++		goto exit;
++	}
+ 
+ 	ret = of_property_read_u32_array(tune_node, "ss_tune_cnt", &tune_num, 1);
+ 	of_node_put(tune_node);
+-	if (ret) {
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"Can't get tune value!!!\n");
++	if (ret || !phy_drd->usbphy_sub_info.tune_param) {
++		len += sysfs_emit_at(buf, len, "Can't get tune value!!!\n");
+ 		goto exit;
+ 	}
+ 
+-	len += snprintf(buf + len, PAGE_SIZE, "\t==== Print USB Tune Value ====\n");
+-	len += snprintf(buf + len, PAGE_SIZE, "Tune value count : %d\n", tune_num);
++	if (tune_num > EXYNOS_DRD_MAX_TUNEPARAM_NUM)
++		tune_num = EXYNOS_DRD_MAX_TUNEPARAM_NUM;
++
++	len += sysfs_emit_at(buf, len, "\t==== Print USB Tune Value ====\n");
++	len += sysfs_emit_at(buf, len, "Tune value count : %d\n", tune_num);
+ 
+ 	for (i = 0; i < tune_num; i++) {
+-		len += snprintf(buf + len, PAGE_SIZE, "%s\t\t\t: 0x%x, 0x%x\n",
+-				phy_drd->usbphy_sub_info.tune_param[i].name,
+-				phy_drd->ss_tune_param_value[i][0],
+-				phy_drd->ss_tune_param_value[i][1]);
++		len += sysfs_emit_at(buf, len, "%s\t\t\t: 0x%x, 0x%x\n",
++				     phy_drd->usbphy_sub_info.tune_param[i].name,
++				     phy_drd->ss_tune_param_value[i][0],
++				     phy_drd->ss_tune_param_value[i][1]);
+ 	}
+ 
+ exit:
+@@ -367,7 +382,7 @@ static int exynos_usbdrd_phyclk_get(struct exynos_usbdrd_phy *phy_drd)
+ 	int i, j, ret;
+ 
+ 	phyclk_count = of_property_count_strings(dev->of_node, "phyclk_mux");
+-	if (IS_ERR_VALUE((unsigned long)phyclk_count)) {
++	if (phyclk_count <= 0) {
+ 		dev_err(dev, "invalid phyclk list in %s node\n",
+ 			dev->of_node->name);
+ 		return -EINVAL;
+@@ -376,6 +391,8 @@ static int exynos_usbdrd_phyclk_get(struct exynos_usbdrd_phy *phy_drd)
+ 	phyclk_ids = devm_kmalloc(dev,
+ 				  (phyclk_count + 1) * sizeof(const char *),
+ 				GFP_KERNEL);
++	if (!phyclk_ids)
++		return -ENOMEM;
+ 	for (i = 0; i < phyclk_count; i++) {
+ 		ret = of_property_read_string_index(dev->of_node,
+ 						    "phyclk_mux", i, &phyclk_ids[i]);
+@@ -422,6 +439,8 @@ static int exynos_usbdrd_phyclk_get(struct exynos_usbdrd_phy *phy_drd)
+ 	}
+ 	clk_ids = devm_kmalloc(dev, (clk_count + 1) * sizeof(const char *),
+ 			       GFP_KERNEL);
++	if (!clk_ids)
++		return -ENOMEM;
+ 	for (i = 0; i < clk_count; i++) {
+ 		ret = of_property_read_string_index(dev->of_node, "clock-names",
+ 						    i, &clk_ids[i]);
+@@ -1021,8 +1040,12 @@ static int exynos_usbdrd_fill_hstune_param(struct exynos_usbdrd_phy *phy_drd,
+ 	const char *name;
+ 
+ 	ret = of_property_read_u32_array(node, "hs_tune_cnt", &res[0], 1);
++	if (ret) {
++		dev_err(dev, "failed to read hs_tune_cnt\n");
++		return ret;
++	}
+ 
+-	if (res[0] > 100 || res[0] < 0)
++	if (res[0] > EXYNOS_DRD_MAX_TUNEPARAM_NUM)
+ 		return -EINVAL;
+ 
+ 	dev_info(dev, "%s hs tune cnt = %d\n", __func__, res[0]);
+@@ -1033,9 +1056,12 @@ static int exynos_usbdrd_fill_hstune_param(struct exynos_usbdrd_phy *phy_drd,
+ 	phy_drd->usbphy_info.tune_param = hs_tune_param;
+ 
+ 	for_each_child_of_node_scoped(node, child) {
++		if (param_index >= res[0])
++			break;
+ 		ret = of_property_read_string(child, "tune_name", &name);
+ 		if (ret == 0) {
+-			memcpy(hs_tune_param[param_index].name, name, strlen(name));
++			strscpy(hs_tune_param[param_index].name, name,
++				sizeof(hs_tune_param[param_index].name));
+ 		} else {
+ 			dev_err(dev, "failed to read hs tune name from %s node\n", child->name);
+ 			return ret;
+@@ -1072,6 +1098,13 @@ static int exynos_usbdrd_fill_sstune_param(struct exynos_usbdrd_phy *phy_drd,
+ 	const char *name;
+ 
+ 	ret = of_property_read_u32_array(node, "ss_tune_cnt", &res[0], 1);
++	if (ret) {
++		dev_err(dev, "failed to read ss_tune_cnt\n");
++		return ret;
++	}
++
++	if (res[0] > EXYNOS_DRD_MAX_TUNEPARAM_NUM)
++		return -EINVAL;
+ 
+ 	dev_info(dev, "%s ss tune cnt = %d\n", __func__, res[0]);
+ 
+@@ -1081,9 +1114,12 @@ static int exynos_usbdrd_fill_sstune_param(struct exynos_usbdrd_phy *phy_drd,
+ 	phy_drd->usbphy_sub_info.tune_param = ss_tune_param;
+ 
+ 	for_each_child_of_node_scoped(node, child) {
++		if (idx >= res[0])
++			break;
+ 		ret = of_property_read_string(child, "tune_name", &name);
+ 		if (ret == 0) {
+-			memcpy(ss_tune_param[idx].name, name, strlen(name));
++			strscpy(ss_tune_param[idx].name, name,
++				sizeof(ss_tune_param[idx].name));
+ 		} else {
+ 			dev_err(dev, "failed to read ss tune name from %s node\n", child->name);
+ 			return ret;
+@@ -1397,7 +1433,7 @@ static int exynos_usbdrd_extcon_register(struct exynos_usbdrd_phy *phy_drd)
+ 	struct device *dev = phy_drd->dev;
+ 	int ret = 0;
+ 
+-	if (!of_property_read_bool(dev->of_node, "extcon"))
++	if (!of_property_present(dev->of_node, "extcon"))
+ 		return -EINVAL;
+ 
+ 	phy_drd->edev = extcon_get_edev_by_phandle(dev, 0);
+@@ -1551,12 +1587,14 @@ static void exynos_usbdrd_pipe3_init(struct exynos_usbdrd_phy *phy_drd)
+ 		if (ret < 0)
+ 			dev_err(phy_drd->dev, "%s: extcon register failed\n", __func__);
+ 
+-		if (extcon_get_state(phy_drd->edev, EXTCON_USB)) {
+-			ret = extcon_get_property(phy_drd->edev, EXTCON_USB,
+-						  EXTCON_PROP_USB_TYPEC_POLARITY, &property);
+-		} else if (extcon_get_state(phy_drd->edev, EXTCON_USB_HOST)) {
+-			ret = extcon_get_property(phy_drd->edev, EXTCON_USB_HOST,
+-						  EXTCON_PROP_USB_TYPEC_POLARITY, &property);
++		if (!IS_ERR_OR_NULL(phy_drd->edev)) {
++			if (extcon_get_state(phy_drd->edev, EXTCON_USB)) {
++				ret = extcon_get_property(phy_drd->edev, EXTCON_USB,
++							  EXTCON_PROP_USB_TYPEC_POLARITY, &property);
++			} else if (extcon_get_state(phy_drd->edev, EXTCON_USB_HOST)) {
++				ret = extcon_get_property(phy_drd->edev, EXTCON_USB_HOST,
++							  EXTCON_PROP_USB_TYPEC_POLARITY, &property);
++			}
+ 		}
+ 
+ 		if (ret) {
+@@ -1932,10 +1970,11 @@ static struct exynos_usbdrd_phy *exynos_usbdrd_get_struct(void)
+ 	np = exynos_usbdrd_parse_dt();
+ 	if (np) {
+ 		pdev = of_find_device_by_node(np);
+-		dev = &pdev->dev;
+ 		of_node_put(np);
+ 		if (pdev) {
++			dev = &pdev->dev;
+ 			phy_drd = dev->driver_data;
++			put_device(&pdev->dev);
+ 			return phy_drd;
+ 		}
+ 	}
+@@ -2054,7 +2093,7 @@ static struct phy *exynos_usbdrd_phy_xlate(struct device *dev,
+ {
+ 	struct exynos_usbdrd_phy *phy_drd = dev_get_drvdata(dev);
+ 
+-	if (WARN_ON(args->args[0] > EXYNOS_DRDPHYS_NUM))
++	if (WARN_ON(args->args[0] >= EXYNOS_DRDPHYS_NUM))
+ 		return ERR_PTR(-ENODEV);
+ 
+ 	return phy_drd->phys[args->args[0]].phy;
+@@ -2148,7 +2187,7 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	struct device_node *syscon_np __free(device_node) = NULL;
+ 	struct resource pmu_res;
+ 	struct device *s2mpu = NULL;
+-	u32 pmu_offset, pmu_offset_dp, pmu_offset_tcxo;
++	u32 pmu_offset = 0, pmu_offset_dp = 0, pmu_offset_tcxo = 0;
+ 	u32 pmu_mask, pmu_mask_tcxo, pmu_mask_pll;
+ 	int i, ret;
+ 
+@@ -2173,6 +2212,7 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	dev_set_drvdata(dev, phy_drd);
+ 	phy_drd->dev = dev;
+ 	phy_drd->s2mpu = s2mpu;
++	mutex_init(&phy_drd->eom_lock);
+ 
+ 	if (!IS_ENABLED(CONFIG_PKVM_S2MPU)) {
+ 		struct device_node *s2mpu_np __free(device_node) =
+@@ -2194,6 +2234,8 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	phy_drd->drv_data = drv_data;
+ 
+ 	phy_drd->irq_wakeup = platform_get_irq(pdev, 0);
++	if (phy_drd->irq_wakeup < 0)
++		return phy_drd->irq_wakeup;
+ 	irq_set_status_flags(phy_drd->irq_wakeup, IRQ_NOAUTOEN);
+ 	ret = devm_request_irq(dev, phy_drd->irq_wakeup, exynos_usbdrd_phy_wakeup_interrupt,
+ 			       0, "phydrd-wakeup", phy_drd);
+@@ -2205,6 +2247,8 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	irq_set_irq_wake(phy_drd->irq_wakeup, 1);
+ 
+ 	phy_drd->irq_conn = platform_get_irq(pdev, 1);
++	if (phy_drd->irq_conn < 0)
++		return phy_drd->irq_conn;
+ 	irq_set_status_flags(phy_drd->irq_conn, IRQ_NOAUTOEN);
+ 	ret = devm_request_irq(dev, phy_drd->irq_conn, exynos_usbdrd_phy_conn_interrupt,
+ 			       0, "usb2-phydrd-conn", phy_drd);
+@@ -2263,7 +2307,7 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	reg_pmu = syscon_node_to_regmap(syscon_np);
+ 	if (IS_ERR(reg_pmu)) {
+ 		dev_err(dev, "Failed to lookup PMU regmap\n");
+-		return ret;
++		return PTR_ERR(reg_pmu);
+ 	}
+ 
+ 	if (of_address_to_resource(syscon_np, 0, &pmu_res)) {
+@@ -2372,13 +2416,15 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 				return PTR_ERR(phy_drd->reg_phy3);
+ 
+ 			res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
++			if (!res)
++				return -EINVAL;
+ 			/* In case of phy driver, we use ioremap() function
+ 			 * because same address will be used at USB driver.
+ 			 */
+ 			phy_drd->reg_link =
+ 				ioremap(res->start, resource_size(res));
+-			if (IS_ERR(phy_drd->reg_link))
+-				return PTR_ERR(phy_drd->reg_link);
++			if (!phy_drd->reg_link)
++				return -ENOMEM;
+ 
+ 			phy_drd->usbphy_sub_info.ctrl_base = phy_drd->reg_phy;
+ 			phy_drd->usbphy_sub_info.pma_base = phy_drd->reg_phy2;
+@@ -2399,7 +2445,8 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 						  &exynos_usbdrd_phy_ops);
+ 		if (IS_ERR(phy)) {
+ 			dev_err(dev, "Failed to create usbdrd_phy phy\n");
+-			return ret;
++			ret = PTR_ERR(phy);
++			goto err_unmap_link;
+ 		}
+ 
+ 		phy_drd->phys[i].phy = phy;
+@@ -2418,7 +2465,7 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	ret = exynos_usbdrd_debugfs_init(phy_drd);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to initialize debugfs\n");
+-		return ret;
++		goto err_unmap_link;
+ 	}
+ #endif
+ 
+@@ -2426,7 +2473,7 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	ret = exynos_usbdrd_dp_debugfs_init(phy_drd);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to initialize dp debugfs\n");
+-		return ret;
++		goto err_unmap_link;
+ 	}
+ #endif
+ 
+@@ -2437,8 +2484,10 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 	 */
+ 	phy_provider = devm_of_phy_provider_register(dev,
+ 						     exynos_usbdrd_phy_xlate);
+-	if (IS_ERR(phy_provider))
+-		return ret;
++	if (IS_ERR(phy_provider)) {
++		ret = PTR_ERR(phy_provider);
++		goto err_unmap_link;
++	}
+ 
+ 	spin_lock_init(&phy_drd->lock);
+ 
+@@ -2469,6 +2518,13 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
+ 
+ 	pr_info("%s: ---\n", __func__);
+ 	return 0;
++
++err_unmap_link:
++	if (phy_drd->reg_link) {
++		iounmap(phy_drd->reg_link);
++		phy_drd->reg_link = NULL;
++	}
++	return ret;
+ }
+ 
+ #ifdef CONFIG_PM
+diff --git a/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.h b/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.h
+index 6e5bdc7b754d..a8cc1fe1e6dd 100644
+--- a/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.h
++++ b/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.h
+@@ -211,6 +211,8 @@ struct exynos_usbdrd_phy {
+ 	void __iomem *s2mpu_base; /* only used without pKVM */
+ 
+ 	/* eom related parameters */
++	struct mutex eom_lock;
++	int eom_cnt;
+ 	struct usb_eom_result_s *eom_result;
+ 	int pass_cnt;
+ 	int fail_cnt;
+diff --git a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h b/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h
+index bd72780aca2e..d562d13fcddc 100644
+--- a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h
++++ b/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h
+@@ -114,6 +114,10 @@ struct exynos_ufs {
+ 	spinlock_t dbg_lock;
+ 	int under_dump;
+ 
++	/* serialize updates to HCI_UTRL_NEXUS_TYPE */
++	spinlock_t nexus_lock;
++	u32 utrl_nexus_type;
++
+ 	/* Support system power mode */
+ 	int idle_ip_index;
+ 
+diff --git a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos.c b/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos.c
+index 0b49932783f0..2a47718f7b0f 100644
+--- a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos.c
++++ b/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos.c
+@@ -169,7 +169,7 @@ static void exynos_ufs_get_caps_after_link(struct ufs_hba *hba)
+ 			__func__, connected_rx_lane, connected_tx_lane);
+ 
+ 	/* set variables for CAL */
+-	p->connected_tx_lane = (u8)connected_rx_lane;
++	p->connected_tx_lane = (u8)connected_tx_lane;
+ 	p->connected_rx_lane = (u8)connected_rx_lane;
+ 	p->max_gear = min_t(u8, max_rx_hs_gear, pmd->gear);
+ 
+@@ -295,7 +295,7 @@ static void exynos_ufs_fit_aggr_timeout(struct exynos_ufs *ufs)
+ }
+ 
+ static void exynos_ufs_init_pmc_req(struct ufs_hba *hba,
+-				    struct ufs_pa_layer_attr *pwr_max,
++				    const struct ufs_pa_layer_attr *pwr_max,
+ 				    struct ufs_pa_layer_attr *pwr_req)
+ {
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+@@ -347,6 +347,7 @@ static void exynos_ufs_dev_hw_reset(struct ufs_hba *hba)
+ static void exynos_ufs_config_host(struct exynos_ufs *ufs)
+ {
+ 	u32 reg;
++	unsigned long flags;
+ 
+ 	/* internal clock control */
+ 	exynos_ufs_ctrl_auto_hci_clk(ufs, false);
+@@ -360,7 +361,10 @@ static void exynos_ufs_config_host(struct exynos_ufs *ufs)
+ 	hci_writel(&ufs->handle, PRDT_PREFECT_EN | PRDT_SET_SIZE(12),
+ 		   HCI_TXPRDT_ENTRY_SIZE);
+ 	hci_writel(&ufs->handle, PRDT_SET_SIZE(12), HCI_RXPRDT_ENTRY_SIZE);
+-	hci_writel(&ufs->handle, 0xFFFFFFFF, HCI_UTRL_NEXUS_TYPE);
++	spin_lock_irqsave(&ufs->nexus_lock, flags);
++	ufs->utrl_nexus_type = 0xFFFFFFFF;
++	hci_writel(&ufs->handle, ufs->utrl_nexus_type, HCI_UTRL_NEXUS_TYPE);
++	spin_unlock_irqrestore(&ufs->nexus_lock, flags);
+ 	hci_writel(&ufs->handle, 0xFFFFFFFF, HCI_UTMRL_NEXUS_TYPE);
+ 
+ 	reg = hci_readl(&ufs->handle,
+@@ -521,6 +525,7 @@ static void exynos_ufs_init_host(struct ufs_hba *hba)
+ 	do {
+ 		if (!(hci_readl(&ufs->handle, HCI_SW_RST) & UFS_SW_RST_MASK))
+ 			goto success;
++		cpu_relax();
+ 	} while (time_before(jiffies, timeout));
+ 
+ 	dev_err(ufs->dev, "timeout host sw-reset\n");
+@@ -717,9 +722,17 @@ static int exynos_ufs_link_startup_notify(struct ufs_hba *hba,
+ 	return ret;
+ }
+ 
++static int exynos_ufs_negotiate_pwr_mode(struct ufs_hba *hba,
++					 const struct ufs_pa_layer_attr *pwr_max,
++					 struct ufs_pa_layer_attr *pwr_req)
++{
++	/* Set PMC parameters to be requested */
++	exynos_ufs_init_pmc_req(hba, pwr_max, pwr_req);
++	return 0;
++}
++
+ static int exynos_ufs_pwr_change_notify(struct ufs_hba *hba,
+ 					enum ufs_notify_change_status notify,
+-					struct ufs_pa_layer_attr *pwr_max,
+ 					struct ufs_pa_layer_attr *pwr_req)
+ {
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+@@ -738,8 +751,12 @@ static int exynos_ufs_pwr_change_notify(struct ufs_hba *hba,
+ 		if (!IS_C_STATE_ON(ufs) || ufs->h_state != H_REQ_BUSY)
+ 			PRINT_STATES(ufs);
+ 
+-		/* Set PMC parameters to be requested */
+-		exynos_ufs_init_pmc_req(hba, pwr_max, pwr_req);
++		if (pwr_req) {
++			act_pmd->gear = min_t(u8, pwr_req->gear_rx, pwr_req->gear_tx);
++			act_pmd->lane = min_t(u8, pwr_req->lane_rx, pwr_req->lane_tx);
++			act_pmd->mode = pwr_req->pwr_rx;
++			act_pmd->hs_series = pwr_req->hs_rate;
++		}
+ 
+ 		/* cal */
+ 		ufs->cal_param.pmd = act_pmd;
+@@ -783,7 +800,7 @@ static void exynos_ufs_set_nexus_t_xfer_req(struct ufs_hba *hba,
+ 					    int tag, bool cmd)
+ {
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+-	u32 type;
++	unsigned long flags;
+ 
+ 	if (!IS_C_STATE_ON(ufs) ||
+ 	    (ufs->h_state != H_LINK_UP &&
+@@ -791,14 +808,14 @@ static void exynos_ufs_set_nexus_t_xfer_req(struct ufs_hba *hba,
+ 	     ufs->h_state != H_REQ_BUSY))
+ 		PRINT_STATES(ufs);
+ 
+-	type =  hci_readl(&ufs->handle, HCI_UTRL_NEXUS_TYPE);
+-
++	spin_lock_irqsave(&ufs->nexus_lock, flags);
+ 	if (cmd)
+-		type |= (1 << tag);
++		ufs->utrl_nexus_type |= BIT(tag);
+ 	else
+-		type &= ~(1 << tag);
++		ufs->utrl_nexus_type &= ~BIT(tag);
+ 
+-	hci_writel(&ufs->handle, type, HCI_UTRL_NEXUS_TYPE);
++	hci_writel(&ufs->handle, ufs->utrl_nexus_type, HCI_UTRL_NEXUS_TYPE);
++	spin_unlock_irqrestore(&ufs->nexus_lock, flags);
+ 
+ 	ufs->h_state = H_REQ_BUSY;
+ }
+@@ -969,6 +986,7 @@ static struct ufs_hba_variant_ops exynos_ufs_ops = {
+ 	.setup_clocks = exynos_ufs_setup_clocks,
+ 	.hce_enable_notify = exynos_ufs_hce_enable_notify,
+ 	.link_startup_notify = exynos_ufs_link_startup_notify,
++	.negotiate_pwr_mode = exynos_ufs_negotiate_pwr_mode,
+ 	.pwr_change_notify = exynos_ufs_pwr_change_notify,
+ 	.setup_xfer_req = exynos_ufs_set_nexus_t_xfer_req,
+ 	.setup_task_mgmt = exynos_ufs_set_nexus_t_task_mgmt,
+@@ -1172,8 +1190,9 @@ static int exynos_ufs_ioremap(struct exynos_ufs *ufs, struct platform_device *pd
+ 			break;
+ 		}
+ 		*p = devm_ioremap_resource(dev, res);
+-		if (!*p) {
+-			ret = -ENOMEM;
++		if (IS_ERR(*p)) {
++			ret = PTR_ERR(*p);
++			*p = NULL;
+ 			break;
+ 		}
+ 		dev_info(dev, "%-10s %pK\n", ufs_region_names[i], *p);
+@@ -1209,7 +1228,7 @@ static ssize_t exynos_ufs_sysfs_default_show(struct exynos_ufs *ufs, char *buf,
+ 
+ #define UFS_S_RW(_name, _id)						\
+ 	static struct exynos_ufs_sysfs_attr ufs_s_##_name = {		\
+-		.attr = { .name = #_name, .mode = 0666 },		\
++		.attr = { .name = #_name, .mode = 0644 },		\
+ 		.id = _id,						\
+ 		.show = exynos_ufs_sysfs_default_show,			\
+ 	}
+@@ -1232,7 +1251,7 @@ static int exynos_ufs_sysfs_lane_store(struct exynos_ufs *ufs, u32 value,
+ }
+ 
+ static struct exynos_ufs_sysfs_attr ufs_s_lane = {
+-	.attr = { .name = "lane", .mode = 0666 },
++	.attr = { .name = "lane", .mode = 0644 },
+ 	.id = UFS_S_PARAM_LANE,
+ 	.show = exynos_ufs_sysfs_default_show,
+ 	.store = exynos_ufs_sysfs_lane_store,
+@@ -1246,7 +1265,7 @@ static int exynos_ufs_sysfs_mon_store(struct exynos_ufs *ufs, u32 value,
+ 	if (value & UFS_S_MON_LV1) {
+ 		/* Trigger HCI error */
+ 		dev_info(ufs->dev, "Interface error test\n");
+-		unipro_writel(handle, ((0x1F < 24) | (0x14 << 18)),
++		unipro_writel(handle, ((0x1F << 24) | (0x14 << 18)),
+ 			      UNIP_DBG_RX_INFO_CONTROL_DIRECT);
+ 	} else if (value & UFS_S_MON_LV2) {
+ 		/* Block all the interrupts */
+@@ -1262,7 +1281,7 @@ static int exynos_ufs_sysfs_mon_store(struct exynos_ufs *ufs, u32 value,
+ }
+ 
+ static struct exynos_ufs_sysfs_attr ufs_s_monitor = {
+-	.attr = { .name = "monitor", .mode = 0666 },
++	.attr = { .name = "monitor", .mode = 0644 },
+ 	.id = UFS_S_PARAM_MON,
+ 	.show = exynos_ufs_sysfs_default_show,
+ 	.store = exynos_ufs_sysfs_mon_store,
+@@ -1287,7 +1306,7 @@ static int exynos_ufs_sysfs_eom_offset_store(struct exynos_ufs *ufs, u32 offset,
+ }
+ 
+ static struct exynos_ufs_sysfs_attr ufs_s_eom_offset = {
+-	.attr = { .name = "eom_offset", .mode = 0666 },
++	.attr = { .name = "eom_offset", .mode = 0644 },
+ 	.id = UFS_S_PARAM_EOM_OFS,
+ 	.show = exynos_ufs_sysfs_default_show,
+ 	.store = exynos_ufs_sysfs_eom_offset_store,
+@@ -1301,7 +1320,7 @@ static ssize_t exynos_ufs_sysfs_show_h8_delay(struct exynos_ufs *ufs,
+ }
+ 
+ static struct exynos_ufs_sysfs_attr ufs_s_h8_delay_ms = {
+-	.attr = { .name = "h8_delay_ms", .mode = 0666 },
++	.attr = { .name = "h8_delay_ms", .mode = 0644 },
+ 	.id = UFS_S_PARAM_H8_D_MS,
+ 	.show = exynos_ufs_sysfs_show_h8_delay,
+ };
+@@ -1321,7 +1340,7 @@ static int exynos_ufs_sysfs_eom_store(struct exynos_ufs *ufs, u32 value,
+ }
+ 
+ static struct exynos_ufs_sysfs_attr ufs_s_eom = {
+-	.attr = { .name = "eom", .mode = 0222 },
++	.attr = { .name = "eom", .mode = 0200 },
+ 	.store = exynos_ufs_sysfs_eom_store,
+ };
+ 
+@@ -1391,6 +1410,8 @@ static ssize_t exynos_ufs_sysfs_store(struct kobject *kobj,
+ 		return -EINVAL;
+ 
+ 	if (!param->store) {
++		if (param->id < 0 || param->id >= UFS_S_PARAM_NUM)
++			return -EINVAL;
+ 		ufs->params[param->id] = val;
+ 		return length;
+ 	}
+@@ -1404,9 +1425,13 @@ static const struct sysfs_ops exynos_ufs_sysfs_ops = {
+ 	.store	= exynos_ufs_sysfs_store,
+ };
+ 
++static void exynos_ufs_sysfs_release(struct kobject *kobj)
++{
++}
++
+ static struct kobj_type ufs_s_ktype = {
+ 	.sysfs_ops	= &exynos_ufs_sysfs_ops,
+-	.release	= NULL,
++	.release	= exynos_ufs_sysfs_release,
+ };
+ 
+ static int exynos_ufs_sysfs_init(struct exynos_ufs *ufs)
+@@ -1529,15 +1554,24 @@ static int exynos_ufs_probe(struct platform_device *pdev)
+ 	/* init dbg */
+ 	ret = exynos_ufs_init_dbg(&ufs->handle, dev);
+ 	if (ret)
+-		return ret;
++		goto err_pm_qos;
+ 	spin_lock_init(&ufs->dbg_lock);
++	spin_lock_init(&ufs->nexus_lock);
++	ufs->utrl_nexus_type = 0xFFFFFFFF;
+ 
+ 	/* store ufs host symbols to analyse later */
++	if (ufs_host_index >= ARRAY_SIZE(ufs_host_backup)) {
++		dev_err(dev, "too many UFS hosts (%d)\n", ufs_host_index);
++		ret = -EBUSY;
++		goto err_pm_qos;
++	}
+ 	ufs->id = ufs_host_index++;
+ 	ufs_host_backup[ufs->id] = ufs;
+ 
+ 	/* init sysfs */
+-	exynos_ufs_sysfs_init(ufs);
++	ret = exynos_ufs_sysfs_init(ufs);
++	if (ret)
++		goto err_host_index;
+ 
+ 	/* init specific states */
+ 	ufs->h_state = H_DISABLED;
+@@ -1545,6 +1579,18 @@ static int exynos_ufs_probe(struct platform_device *pdev)
+ 
+ 	/* go to core driver through the glue driver */
+ 	ret = ufshcd_pltfrm_init(pdev, &exynos_ufs_ops);
++	if (ret)
++		goto err_sysfs;
++
++	return 0;
++
++err_sysfs:
++	exynos_ufs_sysfs_exit(ufs);
++err_host_index:
++	ufs_host_backup[ufs->id] = NULL;
++	ufs_host_index--;
++err_pm_qos:
++	exynos_pm_qos_remove_request(&ufs->pm_qos_int);
+ out:
+ 	return ret;
+ }
+@@ -1554,7 +1600,10 @@ static void exynos_ufs_remove(struct platform_device *pdev)
+ 	struct exynos_ufs *ufs = dev_get_platdata(&pdev->dev);
+ 	struct ufs_hba *hba =  platform_get_drvdata(pdev);
+ 
+-	ufs_host_index--;
++	if (ufs->id >= 0 && ufs->id < ARRAY_SIZE(ufs_host_backup))
++		ufs_host_backup[ufs->id] = NULL;
++	if (ufs_host_index > 0)
++		ufs_host_index--;
+ 
+ 	exynos_ufs_sysfs_exit(ufs);
+ 	pixel_exit(hba);
+diff --git a/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c b/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c
+index cf398e8ce713..593d8f284a0a 100644
+--- a/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c
++++ b/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel-crypto.c
+@@ -22,7 +22,7 @@
+ #include <trace/hooks/ufshcd.h>
+ 
+ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
+-				       struct ufshcd_lrb *lrbp,
++				       struct scsi_cmnd *cmd,
+ 				       unsigned int segments, int *err);
+ 
+ #define CRYPTO_DATA_UNIT_SIZE 4096
+@@ -62,7 +62,7 @@ struct pixel_ufs_prdt_entry {
+  * requests to complete.   Modified from ufshcd_clock_scaling_prepare().
+  * Must be paired with ufshcd_put_exclusive_access().
+  */
+-static void ufshcd_get_exclusive_access(struct ufs_hba *hba)
++static bool ufshcd_get_exclusive_access(struct ufs_hba *hba)
+ {
+ 	#define DOORBELL_CLR_WARN_US		(5 * 1000 * 1000) /* 5 secs */
+ 	#define	DEFAULT_IO_TIMEOUT		(msecs_to_jiffies(20))
+@@ -70,14 +70,19 @@ static void ufshcd_get_exclusive_access(struct ufs_hba *hba)
+ 	u32 tr_doorbell;
+ 	ktime_t start;
+ 	unsigned long flags;
++	bool quiesced = false;
+ 
+-	if (atomic_inc_return(&hba->scsi_block_reqs_cnt) == 1)
+-		scsi_block_requests(hba->host);
++	mutex_lock(&hba->host->scan_mutex);
++	/* No I/O can be issued before SCSI allocates the tag set. */
++	if (hba->host->tag_set.tags) {
++		blk_mq_quiesce_tagset(&hba->host->tag_set);
++		quiesced = true;
++	}
+ 
+ 	down_write(&hba->clk_scaling_lock);
+ 
+ 	ufshcd_hold(hba);
+-	spin_lock_irqsave(hba->host->host_lock, flags);
++	spin_lock_irqsave(&hba->host->host_lock, flags);
+ 	start = ktime_get();
+ 	do {
+ 		tm_doorbell = ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL);
+@@ -85,7 +90,7 @@ static void ufshcd_get_exclusive_access(struct ufs_hba *hba)
+ 		if (!tm_doorbell && !tr_doorbell)
+ 			break;
+ 
+-		spin_unlock_irqrestore(hba->host->host_lock, flags);
++		spin_unlock_irqrestore(&hba->host->host_lock, flags);
+ 		io_schedule_timeout(DEFAULT_IO_TIMEOUT);
+ 		if (ktime_to_us(ktime_sub(ktime_get(), start)) >
+ 					DOORBELL_CLR_WARN_US) {
+@@ -94,18 +99,20 @@ static void ufshcd_get_exclusive_access(struct ufs_hba *hba)
+ 				"%s: warning: waiting too much for doorbell to clear (tm=0x%x, tr=0x%x)\n",
+ 				__func__, tm_doorbell, tr_doorbell);
+ 		}
+-		spin_lock_irqsave(hba->host->host_lock, flags);
++		spin_lock_irqsave(&hba->host->host_lock, flags);
+ 	} while (tm_doorbell || tr_doorbell);
+ 
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);
+ 	ufshcd_release(hba);
++	return quiesced;
+ }
+ 
+-static void ufshcd_put_exclusive_access(struct ufs_hba *hba)
++static void ufshcd_put_exclusive_access(struct ufs_hba *hba, bool quiesced)
+ {
+ 	up_write(&hba->clk_scaling_lock);
+-	if (atomic_dec_and_test(&hba->scsi_block_reqs_cnt))
+-		scsi_unblock_requests(hba->host);
++	if (quiesced && hba->host->tag_set.tags)
++		blk_mq_unquiesce_tagset(&hba->host->tag_set);
++	mutex_unlock(&hba->host->scan_mutex);
+ }
+ 
+ static int pixel_ufs_keyslot_program(struct blk_crypto_profile *profile,
+@@ -124,13 +131,13 @@ static int pixel_ufs_keyslot_program(struct blk_crypto_profile *profile,
+ 	 * This hardware doesn't allow any encrypted I/O at all while a keyslot
+ 	 * is being modified.
+ 	 */
+-	ufshcd_get_exclusive_access(hba);
++	bool quiesced = ufshcd_get_exclusive_access(hba);
+ 
+-	err = gsa_kdn_program_key(ufs->gsa_dev, slot, key->raw, key->size);
++	err = gsa_kdn_program_key(ufs->gsa_dev, slot, key->bytes, key->size);
+ 	if (err)
+ 		dev_err(ufs->dev, "kdn: failed to program key; err=%d\n", err);
+ 
+-	ufshcd_put_exclusive_access(hba);
++	ufshcd_put_exclusive_access(hba, quiesced);
+ 
+ 	return err;
+ }
+@@ -149,13 +156,13 @@ static int pixel_ufs_keyslot_evict(struct blk_crypto_profile *profile,
+ 	 * This hardware doesn't allow any encrypted I/O at all while a keyslot
+ 	 * is being modified.
+ 	 */
+-	ufshcd_get_exclusive_access(hba);
++	bool quiesced = ufshcd_get_exclusive_access(hba);
+ 
+ 	err = gsa_kdn_program_key(ufs->gsa_dev, slot, NULL, 0);
+ 	if (err)
+ 		dev_err(ufs->dev, "kdn: failed to evict key; err=%d\n", err);
+ 
+-	ufshcd_put_exclusive_access(hba);
++	ufshcd_put_exclusive_access(hba, quiesced);
+ 
+ 	return err;
+ }
+@@ -425,9 +432,14 @@ void pixel_ufs_crypto_resume(struct ufs_hba *hba)
+ 
+ /* Configure inline encryption (or decryption) on requests that require it. */
+ static void pixel_ufs_crypto_fill_prdt(void *unused, struct ufs_hba *hba,
+-				       struct ufshcd_lrb *lrbp,
++				       struct scsi_cmnd *cmd,
+ 				       unsigned int segments, int *err)
+ {
++	struct ufshcd_lrb *lrbp;
++
++	if (!cmd)
++		return;
++	lrbp = scsi_cmd_priv(cmd);
+ 	struct pixel_ufs_prdt_entry *prdt =
+ 		(struct pixel_ufs_prdt_entry *)lrbp->ucd_prdt_ptr;
+ 	unsigned int i;
+diff --git a/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel.c b/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel.c
+index f375aab085bd..62eef81c67db 100644
+--- a/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel.c
++++ b/google-modules/soc/gs/drivers/scsi/ufs/ufs-pixel.c
+@@ -9,6 +9,7 @@
+ 
+ #include <scsi/scsi_cmnd.h>
+ #include <ufshcd-priv.h>
++#include <ufs_trace_types.h>
+ #include "ufs-exynos-gs.h"
+ 
+ #define CREATE_TRACE_POINTS
+@@ -71,7 +72,7 @@ static enum pixel_slowio_optype pixel_ufs_get_slowio_optype(u8 opcode)
+ }
+ 
+ static void pixel_ufs_log_slowio(struct ufs_hba *hba,
+-		struct ufshcd_lrb *lrbp, s64 iotime_us)
++		struct scsi_cmnd *cmd, s64 iotime_us)
+ {
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+ 	sector_t sector = ULONG_MAX;
+@@ -85,8 +86,8 @@ static void pixel_ufs_log_slowio(struct ufs_hba *hba,
+ 	if (likely(iotime_us < ufs->slowio_min_us))
+ 		return;
+ 
+-	if (lrbp->cmd) {
+-		opcode = (u8)(*lrbp->cmd->cmnd);
++	if (cmd && ufshcd_is_scsi_cmd(cmd)) {
++		opcode = (u8)(*cmd->cmnd);
+ 		optype = pixel_ufs_get_slowio_optype(opcode);
+ 		if (optype < PIXEL_SLOWIO_OP_MAX) {
+ 			if (iotime_us < ufs->slowio[optype][PIXEL_SLOWIO_US])
+@@ -96,7 +97,7 @@ static void pixel_ufs_log_slowio(struct ufs_hba *hba,
+ 		if (optype == PIXEL_SLOWIO_READ ||
+ 			optype == PIXEL_SLOWIO_WRITE ||
+ 			optype == PIXEL_SLOWIO_UNMAP) {
+-			struct request *rq = scsi_cmd_to_rq(lrbp->cmd);
++			struct request *rq = scsi_cmd_to_rq(cmd);
+ 			if (rq && rq->bio) {
+ 				sector = blk_rq_pos(rq);
+ 				affected_bytes = blk_rq_bytes(rq);
+@@ -111,15 +112,15 @@ static void pixel_ufs_log_slowio(struct ufs_hba *hba,
+ }
+ 
+ /* classify request type on statistics by scsi command opcode*/
+-static int pixel_ufs_get_cmd_type(struct ufshcd_lrb *lrbp,
++static int pixel_ufs_get_cmd_type(struct scsi_cmnd *cmd,
+ 				  enum req_type_stats *cmd_type)
+ {
+ 	u8 scsi_op_code;
+ 
+-	if (!lrbp->cmd)
++	if (!cmd || !ufshcd_is_scsi_cmd(cmd))
+ 		return -EINVAL;
+ 
+-	scsi_op_code = (u8)(*lrbp->cmd->cmnd);
++	scsi_op_code = (u8)(*cmd->cmnd);
+ 	switch (scsi_op_code) {
+ 	case READ_10:
+ 	case READ_16:
+@@ -247,18 +248,25 @@ static inline void record_ufs_stats(struct ufs_hba *hba)
+ 	}
+ }
+ 
+-void pixel_ufs_update_req_stats(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
++void pixel_ufs_update_req_stats(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+ {
++	struct ufshcd_lrb *lrbp;
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+ 	struct pixel_req_stats *rst;
+ 	enum req_type_stats cmd_type;
+-	u64 delta = (u64)ktime_us_delta(lrbp->compl_time_stamp,
++	u64 delta;
++
++	if (!cmd)
++		return;
++
++	lrbp = scsi_cmd_priv(cmd);
++	delta = (u64)ktime_us_delta(lrbp->compl_time_stamp,
+ 		lrbp->issue_time_stamp);
+ 
+ 	/* Log for slow I/O */
+-	pixel_ufs_log_slowio(hba, lrbp, delta);
++	pixel_ufs_log_slowio(hba, cmd, delta);
+ 
+-	if (pixel_ufs_get_cmd_type(lrbp, &cmd_type))
++	if (pixel_ufs_get_cmd_type(cmd, &cmd_type))
+ 		return;
+ 
+ 	/* Update request statistic if need */
+@@ -323,20 +331,20 @@ static inline void __update_io_stats(struct ufs_hba *hba,
+ }
+ 
+ static void pixel_ufs_update_io_stats(struct ufs_hba *hba,
+-		struct ufshcd_lrb *lrbp, bool is_start)
++		struct scsi_cmnd *cmd, bool is_start)
+ {
+ 	struct request *rq;
+ 	u32 affected_bytes;
+ 	bool is_write;
+ 	enum req_type_stats cmd_type;
+ 
+-	if (pixel_ufs_get_cmd_type(lrbp, &cmd_type))
++	if (pixel_ufs_get_cmd_type(cmd, &cmd_type))
+ 		return;
+ 
+ 	if (cmd_type != REQ_TYPE_READ && cmd_type != REQ_TYPE_WRITE)
+ 		return;
+ 
+-	rq = scsi_cmd_to_rq(lrbp->cmd);
++	rq = scsi_cmd_to_rq(cmd);
+ 
+ 	affected_bytes = blk_rq_bytes(rq);
+ 
+@@ -388,77 +396,77 @@ static int pixel_ufs_init_cmd_log(struct ufs_hba *hba)
+ 							GFP_KERNEL);
+ 
+ 	/* set command type string*/
+-	strncpy(ufs->cmd_log.event_str[EVENT_UNDEF], "event_undef",
++	strscpy(ufs->cmd_log.event_str[EVENT_UNDEF], "event_undef",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_DME_SEND], "dme_send",
++	strscpy(ufs->cmd_log.event_str[EVENT_DME_SEND], "dme_send",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_DME_COMPL], "dme_compl",
++	strscpy(ufs->cmd_log.event_str[EVENT_DME_COMPL], "dme_compl",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_SCSI_SEND], "scsi_send",
++	strscpy(ufs->cmd_log.event_str[EVENT_SCSI_SEND], "scsi_send",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_SCSI_COMPL], "scsi_compl",
++	strscpy(ufs->cmd_log.event_str[EVENT_SCSI_COMPL], "scsi_compl",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_NOP_OUT], "nop_out",
++	strscpy(ufs->cmd_log.event_str[EVENT_NOP_OUT], "nop_out",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_NOP_IN], "nop_in",
++	strscpy(ufs->cmd_log.event_str[EVENT_NOP_IN], "nop_in",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_QUERY_SEND], "query_send",
++	strscpy(ufs->cmd_log.event_str[EVENT_QUERY_SEND], "query_send",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_QUERY_COMPL], "query_compl",
++	strscpy(ufs->cmd_log.event_str[EVENT_QUERY_COMPL], "query_compl",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_TM_SEND], "tm_send",
++	strscpy(ufs->cmd_log.event_str[EVENT_TM_SEND], "tm_send",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_TM_ERR], "tm_err",
++	strscpy(ufs->cmd_log.event_str[EVENT_TM_ERR], "tm_err",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_TM_COMPL], "tm_compl",
++	strscpy(ufs->cmd_log.event_str[EVENT_TM_COMPL], "tm_compl",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_INTR_FATAL_ERR], "intr_fatal_err",
++	strscpy(ufs->cmd_log.event_str[EVENT_INTR_FATAL_ERR], "intr_fatal_err",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_INTR_UIC_ERR], "intr_uic_err",
++	strscpy(ufs->cmd_log.event_str[EVENT_INTR_UIC_ERR], "intr_uic_err",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.event_str[EVENT_INTR_H8_ERR], "intr_h8_err",
++	strscpy(ufs->cmd_log.event_str[EVENT_INTR_H8_ERR], "intr_h8_err",
+ 		MAX_EVENT_STR_LEN);
+ 
+ 	/* set command opcode string */
+-	strncpy(ufs->cmd_log.cmd_str[CMD_UNDEF], "cmd_undef",
++	strscpy(ufs->cmd_log.cmd_str[CMD_UNDEF], "cmd_undef",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_GET], "dme_get",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_GET], "dme_get",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_SET], "dme_set",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_SET], "dme_set",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_PWR_ON], "dme_pwr_on",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_PWR_ON], "dme_pwr_on",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_PWR_OFF], "dme_pwr_off",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_PWR_OFF], "dme_pwr_off",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_RESET], "dme_reset",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_RESET], "dme_reset",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_LINKSTARTUP], "dme_linkstartup",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_LINKSTARTUP], "dme_linkstartup",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_H8_ENTER], "dme_h8_enter",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_H8_ENTER], "dme_h8_enter",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_DME_H8_EXIT], "dme_h8_exit",
++	strscpy(ufs->cmd_log.cmd_str[CMD_DME_H8_EXIT], "dme_h8_exit",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_WRITE_10], "write_10",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_WRITE_10], "write_10",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_READ_10], "read_10",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_READ_10], "read_10",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_WRITE_16], "write_16",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_WRITE_16], "write_16",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_READ_16], "read_16",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_READ_16], "read_16",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_SYNC], "sync",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_SYNC], "sync",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_UNMAP], "unmap",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_UNMAP], "unmap",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_SSU], "ssu",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_SSU], "ssu",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_PROTOCOL_IN], "protocol_in",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_PROTOCOL_IN], "protocol_in",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_PROTOCOL_OUT], "protocol_out",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_PROTOCOL_OUT], "protocol_out",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_ZBC_IN], "zbc_in: report_zone",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_ZBC_IN], "zbc_in: report_zone",
+ 		MAX_EVENT_STR_LEN);
+-	strncpy(ufs->cmd_log.cmd_str[CMD_SCSI_ZBC_OUT], "zbc_out: zone_reset",
++	strscpy(ufs->cmd_log.cmd_str[CMD_SCSI_ZBC_OUT], "zbc_out: zone_reset",
+ 		MAX_EVENT_STR_LEN);
+ 
+ 	ufs->enable_cmd_log = 0;
+@@ -601,25 +609,30 @@ static void pixel_ufs_trace_fdeviceinit(struct ufs_hba *hba,
+ }
+ 
+ static void pixel_ufs_trace_upiu_cmd(struct ufs_hba *hba,
+-		struct ufshcd_lrb *lrbp, bool is_start)
++		struct scsi_cmnd *cmd, bool is_start)
+ {
++	struct ufshcd_lrb *lrbp;
+ 	u8 event = 0, lun = 0, opcode = 0, idn = 0, tag = 0, group_id = 0;
+ 	sector_t sector = 0;
+ 	int affected_bytes = 0;
+ 
++	if (!cmd)
++		return;
++
++	lrbp = scsi_cmd_priv(cmd);
+ 	lun = lrbp->lun;
+-	tag = lrbp->task_tag;
+ 
+-	if (lrbp->cmd) {
++	if (cmd && ufshcd_is_scsi_cmd(cmd)) {
++		tag = scsi_cmd_to_rq(cmd)->tag;
+ 		event = (is_start) ? EVENT_SCSI_SEND : EVENT_SCSI_COMPL;
+-		opcode = lrbp->cmd->cmnd[0];
+-		sector = blk_rq_pos(scsi_cmd_to_rq(lrbp->cmd));
++		opcode = cmd->cmnd[0];
++		sector = blk_rq_pos(scsi_cmd_to_rq(cmd));
+ 
+-		affected_bytes = blk_rq_bytes(scsi_cmd_to_rq(lrbp->cmd));
++		affected_bytes = blk_rq_bytes(scsi_cmd_to_rq(cmd));
+ 		if (opcode == WRITE_10 || opcode == READ_10)
+-			group_id = lrbp->cmd->cmnd[6] & 0x3f;
++			group_id = cmd->cmnd[6] & 0x3f;
+ 		else if (opcode == WRITE_16 || opcode == READ_16)
+-			group_id = lrbp->cmd->cmnd[14] & 0x3f;
++			group_id = cmd->cmnd[14] & 0x3f;
+ 	} else {
+ 		if (hba->dev_cmd.type == DEV_CMD_TYPE_NOP)
+ 			event = (is_start) ? EVENT_NOP_OUT : EVENT_NOP_IN;
+@@ -695,10 +708,13 @@ static void pixel_ufs_check_int_errors(void *data, struct ufs_hba *hba,
+ }
+ 
+ static void pixel_ufs_send_command(void *data, struct ufs_hba *hba,
+-					struct ufshcd_lrb *lrbp)
++					struct scsi_cmnd *cmd)
+ {
+-	pixel_ufs_update_io_stats(hba, lrbp, true);
+-	pixel_ufs_trace_upiu_cmd(hba, lrbp, true);
++	if (!cmd)
++		return;
++
++	pixel_ufs_update_io_stats(hba, cmd, true);
++	pixel_ufs_trace_upiu_cmd(hba, cmd, true);
+ }
+ 
+ static inline enum utp_ocs ufshcd_get_tr_ocs(struct ufshcd_lrb *lrbp)
+@@ -712,24 +728,30 @@ static inline int ufshcd_get_req_rsp(struct utp_upiu_rsp *ucd_rsp_ptr)
+ }
+ 
+ static void pixel_ufs_compl_command(void *data, struct ufs_hba *hba,
+-					struct ufshcd_lrb *lrbp)
++					struct scsi_cmnd *cmd)
+ {
++	struct ufshcd_lrb *lrbp;
+ 	int scsi_status;
+ 	u8 response_code, opcode;
+ 	u8 *asc, *sense_buffer;
+ 	enum utp_ocs ocs;
+ 	struct request *rq;
+ 
++	if (!cmd)
++		return;
++
+ 	if (IS_ENABLED(ENABLE_UFS_STATS)) {
+-		pixel_ufs_update_io_stats(hba, lrbp, false);
+-		pixel_ufs_update_req_stats(hba, lrbp);
+-		pixel_ufs_trace_upiu_cmd(hba, lrbp, false);
++		pixel_ufs_update_io_stats(hba, cmd, false);
++		pixel_ufs_update_req_stats(hba, cmd);
++		pixel_ufs_trace_upiu_cmd(hba, cmd, false);
+ 	}
+ 
+-	if (!lrbp->cmd)
++	if (!cmd || !ufshcd_is_scsi_cmd(cmd))
+ 		return;
+ 
+-	opcode = lrbp->cmd->cmnd[0];
++	lrbp = scsi_cmd_priv(cmd);
++
++	opcode = cmd->cmnd[0];
+ 	if (opcode != SYNCHRONIZE_CACHE && opcode != START_STOP &&
+ 			opcode != WRITE_10 && opcode != READ_10)
+ 		return;
+@@ -737,7 +759,7 @@ static void pixel_ufs_compl_command(void *data, struct ufs_hba *hba,
+ 	ocs = ufshcd_get_tr_ocs(lrbp);
+ 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR) {
+ 		if (lrbp->ucd_rsp_ptr->header.response ||
+-+		    lrbp->ucd_rsp_ptr->header.status)
++		    lrbp->ucd_rsp_ptr->header.status)
+ 			ocs = OCS_SUCCESS;
+ 	}
+ 	if (ocs != OCS_SUCCESS)
+@@ -752,10 +774,10 @@ static void pixel_ufs_compl_command(void *data, struct ufs_hba *hba,
+ 
+ 	/*
+ 	 * Clear the failfast flags to make the SCSI core retry
+-	 * lrbp->cmd. The block layer core sets REQ_FAILFAST_MASK for
++	 * cmd. The block layer core sets REQ_FAILFAST_MASK for
+ 	 * readahead requests.
+ 	 */
+-	rq = scsi_cmd_to_rq(lrbp->cmd);
++	rq = scsi_cmd_to_rq(cmd);
+ 	if (rq)
+ 		rq->cmd_flags &= ~REQ_FAILFAST_MASK;
+ 
+@@ -773,30 +795,35 @@ static void pixel_ufs_compl_command(void *data, struct ufs_hba *hba,
+ 	 */
+ 	if (*asc == 0x29) {
+ 		sense_buffer[0] = 0x71;
+-		*(sense_buffer + 12) = 0;
++		*asc = 0;
+ 	}
+ }
+ 
+ static void pixel_ufs_prepare_command(void *data, struct ufs_hba *hba,
+-			struct request *rq, struct ufshcd_lrb *lrbp, int *err)
++			struct scsi_cmnd *cmd, int *err)
+ {
++	struct request *rq;
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);
+ 
+ 	u8 opcode;
+ 
+ 	*err = 0;
+ 
++	if (!cmd || !ufshcd_is_scsi_cmd(cmd))
++		return;
++
++	rq = scsi_cmd_to_rq(cmd);
+ 	if (!(rq->cmd_flags & (REQ_META | REQ_IDLE)) && !ufs->always_use_wb)
+ 		return;
+ 
+ 	if (hba->dev_info.wspecversion <= 0x300)
+ 		return;
+ 
+-	opcode = (u8)(*lrbp->cmd->cmnd);
++	opcode = (u8)(*cmd->cmnd);
+ 	if (opcode == WRITE_10)
+-		lrbp->cmd->cmnd[6] = 0x11;
++		cmd->cmnd[6] = 0x11;
+ 	else if (opcode == WRITE_16)
+-		lrbp->cmd->cmnd[14] = 0x11;
++		cmd->cmnd[14] = 0x11;
+ }
+ 
+ static ssize_t life_time_estimation_c_show(struct device *dev,
+@@ -1022,8 +1049,8 @@ void pixel_init_manual_gc(struct ufs_hba *hba)
+ 	mgc->hagc_support = true;
+ 	mgc->delay_ms = UFSHCD_MANUAL_GC_HOLD_HIBERN8;
+ 
+-	hrtimer_init(&mgc->hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	mgc->hrtimer.function = pixel_mgc_hrtimer_handler;
++	hrtimer_setup(&mgc->hrtimer, pixel_mgc_hrtimer_handler,
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	INIT_WORK(&mgc->hibern8_work, pixel_mgc_hibern8_work);
+ 	snprintf(wq_name, ARRAY_SIZE(wq_name), "ufs_mgc_hibern8_work_%d",
+@@ -1055,9 +1082,9 @@ static ssize_t slowio_store(struct device *dev, struct device_attribute *_attr,
+ 	else if (value < PIXEL_MIN_SLOWIO_US)
+ 		return -EINVAL;
+ 
+-	spin_lock_irqsave(hba->host->host_lock, flags);
++	spin_lock_irqsave(&hba->host->host_lock, flags);
+ 	ufs->slowio[attr->optype][attr->systype] = value;
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);
+ 
+ 	if (attr->systype == PIXEL_SLOWIO_US)
+ 		pixel_ufs_update_slowio_min_us(hba);
+@@ -1299,7 +1326,7 @@ static ssize_t _name##_show(struct device *dev,				\
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);			\
+ 	unsigned long flags;						\
+ 	u64 val;							\
+-	spin_lock_irqsave(hba->host->host_lock, flags);			\
++	spin_lock_irqsave(&hba->host->host_lock, flags);			\
+ 	switch (_type_show) {						\
+ 	case REQ_SYSFS_MIN:						\
+ 		val = ufs->req_stats[_type_name].req_min;		\
+@@ -1308,8 +1335,9 @@ static ssize_t _name##_show(struct device *dev,				\
+ 		val = ufs->req_stats[_type_name].req_max;		\
+ 		break;							\
+ 	case REQ_SYSFS_AVG:						\
+-		val = div64_u64(ufs->req_stats[_type_name].req_sum,	\
+-				ufs->req_stats[_type_name].req_count);	\
++		val = ufs->req_stats[_type_name].req_count ?		\
++			div64_u64(ufs->req_stats[_type_name].req_sum,	\
++				  ufs->req_stats[_type_name].req_count) : 0; \
+ 		break;							\
+ 	case REQ_SYSFS_SUM:						\
+ 		val = ufs->req_stats[_type_name].req_sum;		\
+@@ -1318,7 +1346,7 @@ static ssize_t _name##_show(struct device *dev,				\
+ 		val = 0;						\
+ 		break;							\
+ 	}								\
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);		\
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);		\
+ 	return sprintf(buf, "%llu\n", val);				\
+ }									\
+ static DEVICE_ATTR_RO(_name)
+@@ -1350,9 +1378,9 @@ static ssize_t reset_req_status_store(struct device *dev,
+ 		return -EINVAL;
+ 	}
+ 
+-	spin_lock_irqsave(hba->host->host_lock, flags);
++	spin_lock_irqsave(&hba->host->host_lock, flags);
+ 	pixel_init_req_stats(hba);
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);
+ 
+ 	return count;
+ }
+@@ -1425,9 +1453,9 @@ static ssize_t _name##_show(struct device *dev,			\
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);		\
+ 	unsigned long flags;					\
+ 	u64 val;						\
+-	spin_lock_irqsave(hba->host->host_lock, flags);		\
++	spin_lock_irqsave(&hba->host->host_lock, flags);		\
+ 	val = ufs->curr_io_stats._type_show;		\
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);	\
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);	\
+ 	return sprintf(buf, "%llu\n", val);			\
+ }								\
+ static DEVICE_ATTR_RO(_name)
+@@ -1467,14 +1495,14 @@ static ssize_t reset_io_status_store(struct device *dev,
+ 	int cpu;
+ 	unsigned long flags;
+ 
+-	spin_lock_irqsave(hba->host->host_lock, flags);
++	spin_lock_irqsave(&hba->host->host_lock, flags);
+ 	if (ufs->io_stats)
+ 		for_each_possible_cpu(cpu)
+ 			memset(per_cpu_ptr(ufs->io_stats, cpu), 0,
+ 				sizeof(struct pixel_io_stats));
+ 	memset(&ufs->curr_io_stats, 0, sizeof(ufs->curr_io_stats));
+ 	memset(&ufs->prev_io_stats, 0, sizeof(ufs->prev_io_stats));
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);
+ 
+ 	return count;
+ }
+@@ -1536,7 +1564,7 @@ static ssize_t _name##_show(struct device *dev,				\
+ 	unsigned long flags;						\
+ 	u64 val = 0;							\
+ 	int p;								\
+-	spin_lock_irqsave(hba->host->host_lock, flags);			\
++	spin_lock_irqsave(&hba->host->host_lock, flags);			\
+ 	switch (_type) {						\
+ 	case PIXEL_ERR_COUNT:						\
+ 		val = e->cnt;						\
+@@ -1547,7 +1575,7 @@ static ssize_t _name##_show(struct device *dev,				\
+ 		val = ktime_to_us(e->tstamp[p]);			\
+ 		break;							\
+ 	}								\
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);		\
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);		\
+ 	return snprintf(buf, PAGE_SIZE, "%llu\n", val);			\
+ }									\
+ static DEVICE_ATTR_RO(_name)
+@@ -1565,10 +1593,10 @@ static ssize_t reset_err_status_store(struct device *dev,
+ 	struct ufs_hba *hba = dev_get_drvdata(dev);
+ 	unsigned long flags;
+ 
+-	spin_lock_irqsave(hba->host->host_lock, flags);
++	spin_lock_irqsave(&hba->host->host_lock, flags);
+ 	memset(hba->ufs_stats.event, 0,
+ 			sizeof(struct ufs_event_hist) * UFS_EVT_CNT);
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);
+ 
+ 	return count;
+ }
+@@ -1649,9 +1677,9 @@ static ssize_t _name##_show(struct device *dev,			\
+ 	struct exynos_ufs *ufs = to_exynos_ufs(hba);		\
+ 	unsigned long flags;					\
+ 	u64 val;						\
+-	spin_lock_irqsave(hba->host->host_lock, flags);		\
++	spin_lock_irqsave(&hba->host->host_lock, flags);		\
+ 	val = ufs->ufs_stats._name;				\
+-	spin_unlock_irqrestore(hba->host->host_lock, flags);	\
++	spin_unlock_irqrestore(&hba->host->host_lock, flags);	\
+ 	return sprintf(buf, "%llu\n", val);			\
+ }								\
+ static DEVICE_ATTR_RO(_name)
+@@ -1891,5 +1919,5 @@ void pixel_exit(struct ufs_hba *hba)
+ 
+ 	devm_kfree(ufs->dev, ufs->cmd_log.entry);
+ 	for (i = 0; i < EVENT_TYPE_MAX; i++)
+-		devm_kfree(ufs->dev, ufs->cmd_log.event_str);
++		devm_kfree(ufs->dev, ufs->cmd_log.event_str[i]);
+ }
+diff --git a/google-modules/soc/gs/drivers/usb/dwc3/core-exynos.h b/google-modules/soc/gs/drivers/usb/dwc3/core-exynos.h
+index 17b4cb2b546e..dcea7ce2667c 100644
+--- a/google-modules/soc/gs/drivers/usb/dwc3/core-exynos.h
++++ b/google-modules/soc/gs/drivers/usb/dwc3/core-exynos.h
+@@ -14,7 +14,7 @@
+ 
+ /* LINK Registers */
+ #define DWC3_LSKIPFREQ		0xd020
+-#define DWC3_LLUCTL		0xd024
++#define EXYNOS_DWC3_LLUCTL		0xd024
+ 
+ /* Bit fields */
+ /* Link Register - LLUCTL */
+diff --git a/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos-otg.c b/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos-otg.c
+index 611b49f3e135..bd24e7e8e950 100644
+--- a/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos-otg.c
++++ b/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos-otg.c
+@@ -297,15 +297,17 @@ int dwc3_otg_phy_enable(struct otg_fsm *fsm, int owner, bool on)
+ 		      dotg->combo_phy_control, dotg->usb2_phy_control,
+ 		      owner, on);
+ 
+-	if (owner > 1)
++	if (owner < 0 || owner > 1) {
++		ret = -EINVAL;
+ 		goto out;
++	}
+ 
+ 	owner_bit = (1 << owner);
+ 
+-	/* To initialize dwc3_core, it always set DEVICE role */
+-	exynos->dwc->current_dr_role = DWC3_GCTL_PRTCAP_DEVICE;
+-
+ 	if (on) {
++		/* To initialize dwc3_core, it always set DEVICE role */
++		exynos->dwc->current_dr_role = DWC3_GCTL_PRTCAP_DEVICE;
++
+ 		if (dotg->combo_phy_control && dotg->usb2_phy_control) {
+ 			dotg->combo_phy_control |= owner_bit;
+ 			dotg->usb2_phy_control |= owner_bit;
+@@ -324,7 +326,10 @@ int dwc3_otg_phy_enable(struct otg_fsm *fsm, int owner, bool on)
+ 			ret = pm_runtime_get_sync(dev);
+ 			if (ret < 0) {
+ 				dev_err(dev, "failed to resume exynos device\n");
+-				goto err;
++				pm_runtime_put_noidle(dev);
++				if (dotg->pm_qos_int_val)
++					exynos_pm_qos_update_request(&dotg->pm_qos_int_req, 0);
++				goto out;
+ 			}
+ 
+ 			exynos_usbdrd_phy_tune(dwc->usb2_generic_phy[0],
+@@ -462,7 +467,8 @@ static int dwc3_otg_start_host(struct otg_fsm *fsm, int on)
+ 		if (!dwc->xhci) {
+ 			dev_err(dev, "%s: stop USB host without xhci device\n",
+ 				__func__);
+-			return -EINVAL;
++			ret = -EINVAL;
++			goto err1;
+ 		}
+ 
+ 		if (dotg->dwc3_suspended) {
+@@ -490,7 +496,7 @@ static int dwc3_otg_start_host(struct otg_fsm *fsm, int on)
+ 
+ static void dwc3_otg_retry_configuration(struct timer_list *t)
+ {
+-	struct dwc3_exynos *exynos = from_timer(exynos, t, usb_connect_timer);
++	struct dwc3_exynos *exynos = timer_container_of(exynos, t, usb_connect_timer);
+ 	struct dwc3_otg *dotg = exynos->dotg;
+ 	struct usb_gadget *gadget = exynos->dwc->gadget;
+ 	struct usb_composite_dev *cdev = get_gadget_data(gadget);
+@@ -580,7 +586,7 @@ static int dwc3_otg_start_gadget(struct otg_fsm *fsm, int on)
+ 		exynos->vbus_state = true;
+ 	} else {
+ 		exynos->vbus_state = false;
+-		del_timer_sync(&exynos->usb_connect_timer);
++		timer_delete_sync(&exynos->usb_connect_timer);
+ 
+ 		/* disconnect gadget */
+ 		usb_udc_vbus_handler(dwc->gadget, false);
+@@ -603,7 +609,7 @@ static int dwc3_otg_start_gadget(struct otg_fsm *fsm, int on)
+ 		__pm_relax(dotg->wakelock);
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static struct otg_fsm_ops dwc3_otg_fsm_ops = {
+@@ -804,7 +810,9 @@ int dwc3_otg_start(struct dwc3 *dwc, struct dwc3_exynos *exynos)
+ 		dotg->fsm.b_sess_vld = dwc3_otg_get_b_sess_state(dotg);
+ 
+ 		dotg->irq = platform_get_irq(to_platform_device(dwc->dev), 0);
+-		ret = devm_request_threaded_irq(dwc->dev, dotg->irq,
++		if (dotg->irq < 0)
++			return dotg->irq;
++		ret = request_threaded_irq(dotg->irq,
+ 				dwc3_otg_interrupt,
+ 				dwc3_otg_thread_interrupt,
+ 				IRQF_SHARED, "dwc3-otg", dotg);
+@@ -867,10 +875,11 @@ static struct dwc3_exynos *exynos_dwusb_get_struct(void)
+ 	np = exynos_dwusb_parse_dt();
+ 	if (np) {
+ 		pdev = of_find_device_by_node(np);
+-		dev = &pdev->dev;
+ 		of_node_put(np);
+ 		if (pdev) {
++			dev = &pdev->dev;
+ 			exynos = dev->driver_data;
++			put_device(&pdev->dev);
+ 			return exynos;
+ 		}
+ 	}
+@@ -954,7 +963,7 @@ static int dwc3_otg_reboot_notify(struct notifier_block *nb, unsigned long event
+ 		exynos->dwc->current_dr_role = DWC3_EXYNOS_IGNORE_CORE_OPS;
+ 		dotg->in_shutdown = true;
+ 		if (exynos->vbus_state)
+-			del_timer_sync(&exynos->usb_connect_timer);
++			timer_delete_sync(&exynos->usb_connect_timer);
+ 		break;
+ 	}
+ 
+@@ -1107,7 +1116,7 @@ static int psy_changed(struct notifier_block *nb, unsigned long evt, void *ptr)
+ 
+ 	if (dotg->dwc->gadget->state == USB_STATE_CONFIGURED && !dotg->skip_retry) {
+ 		dotg->skip_retry = true;
+-		del_timer_sync(&dotg->exynos->usb_connect_timer);
++		timer_delete_sync(&dotg->exynos->usb_connect_timer);
+ 	}
+ 
+ 	return NOTIFY_OK;
+@@ -1194,8 +1203,15 @@ int dwc3_exynos_otg_init(struct dwc3 *dwc, struct dwc3_exynos *exynos)
+ 								    dwc3_otg_ssphy_restart_cb,
+ 								    dotg);
+ 	if (IS_ERR_OR_NULL(dotg->ssphy_restart_votable)) {
+-		ret = PTR_ERR(dotg->ssphy_restart_votable);
++		ret = dotg->ssphy_restart_votable ?
++			PTR_ERR(dotg->ssphy_restart_votable) : -ENOMEM;
++		dotg->ssphy_restart_votable = NULL;
+ 		dev_err(dwc->dev, "failed to create ssphy_restart votable (%d)\n", ret);
++		power_supply_unreg_notifier(&dotg->psy_notifier);
++		unregister_reboot_notifier(&dwc3_otg_reboot_notifier);
++		unregister_pm_notifier(&dotg->pm_nb);
++		wakeup_source_unregister(dotg->reconn_wakelock);
++		wakeup_source_unregister(dotg->wakelock);
+ 		return ret;
+ 	}
+ 	gvotable_set_vote2str(dotg->ssphy_restart_votable, gvotable_v2s_int);
+@@ -1209,19 +1225,19 @@ void dwc3_exynos_otg_exit(struct dwc3 *dwc, struct dwc3_exynos *exynos)
+ {
+ 	struct dwc3_otg *dotg = exynos->dotg;
+ 
+-	if (!dotg->ext_otg_ops)
++	if (!dotg || !dotg->ext_otg_ops)
+ 		return;
+ 
+ 	sysfs_put(dotg->desired_role_kn);
+ 	gvotable_destroy_election(dotg->ssphy_restart_votable);
++	power_supply_unreg_notifier(&dotg->psy_notifier);
++	unregister_reboot_notifier(&dwc3_otg_reboot_notifier);
+ 	unregister_pm_notifier(&dotg->pm_nb);
+ 
+ 	dwc3_ext_otg_exit(dotg);
+ 
+ 	wakeup_source_unregister(dotg->wakelock);
+ 	wakeup_source_unregister(dotg->reconn_wakelock);
+-	free_irq(dotg->irq, dotg);
+ 	dotg->otg.state = OTG_STATE_UNDEFINED;
+-	kfree(dotg);
+ 	exynos->dotg = NULL;
+ }
+diff --git a/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.c b/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.c
+index 54bc6a93c140..025499198f91 100644
+--- a/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.c
++++ b/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.c
+@@ -258,17 +258,17 @@ static void dwc3_core_config(struct dwc3 *dwc, struct dwc3_exynos *exynos)
+ 	dwc3_exynos_writel(dwc->regs, DWC3_GUSB3PIPECTL(0), reg);
+ 
+ 	if (DWC3_VER_IS(DWC31, 170A)) {
+-		reg = dwc3_exynos_readl(dwc->regs, DWC3_LLUCTL);
++		reg = dwc3_exynos_readl(dwc->regs, EXYNOS_DWC3_LLUCTL);
+ 		reg |= (DWC3_PENDING_HP_TIMER_US(0xb) | DWC3_EN_US_HP_TIMER);
+ 		reg |= DWC3_FORCE_GEN1;
+-		dwc3_exynos_writel(dwc->regs, DWC3_LLUCTL, reg);
++		dwc3_exynos_writel(dwc->regs, EXYNOS_DWC3_LLUCTL, reg);
+ 
+ 		reg = dwc3_exynos_readl(dwc->regs, DWC3_LSKIPFREQ);
+ 		reg |= (DWC3_PM_ENTRY_TIMER_US(0x9) |
+ 			DWC3_PM_LC_TIMER_US(0x5) | DWC3_EN_PM_TIMER_US);
+ 		dwc3_exynos_writel(dwc->regs, DWC3_LSKIPFREQ, reg);
+ 	} else if (DWC3_VER_IS(DWC31, 180A)) {
+-		reg = dwc3_exynos_readl(dwc->regs, DWC3_LLUCTL);
++		reg = dwc3_exynos_readl(dwc->regs, EXYNOS_DWC3_LLUCTL);
+ 		reg &= ~(DWC3_LLUCTL_TX_TS1_CNT_MASK);
+ 		reg |= (DWC3_PENDING_HP_TIMER_US(0xb) | DWC3_EN_US_HP_TIMER) |
+ 		    (DWC3_LLUCTL_PIPE_RESET) | (DWC3_LLUCTL_LTSSM_TIMER_OVRRD) |
+@@ -277,7 +277,7 @@ static void dwc3_core_config(struct dwc3 *dwc, struct dwc3_exynos *exynos)
+ 		if (exynos->config.force_gen1)
+ 			reg |= DWC3_FORCE_GEN1;
+ 
+-		dwc3_exynos_writel(dwc->regs, DWC3_LLUCTL, reg);
++		dwc3_exynos_writel(dwc->regs, EXYNOS_DWC3_LLUCTL, reg);
+ 
+ 		reg = dwc3_exynos_readl(dwc->regs, DWC3_LSKIPFREQ);
+ 		reg &= ~(DWC3_PM_LC_TIMER_US_MASK |
+@@ -827,7 +827,7 @@ static int dwc3_exynos_extcon_register(struct dwc3_exynos *exynos)
+ 	struct device *dev = exynos->dev;
+ 	int ret = 0;
+ 
+-	if (!of_property_read_bool(dev->of_node, "extcon"))
++	if (!of_property_present(dev->of_node, "extcon"))
+ 		return -EINVAL;
+ 
+ 	exynos->edev = extcon_get_edev_by_phandle(dev, 0);
+@@ -1224,7 +1224,7 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
+ 	/* set the initial value */
+ 	exynos->usb_data_enabled = true;
+ 
+-	ret = pm_runtime_put(dev);
++	pm_runtime_put(dev);
+ 	pm_runtime_allow(dev);
+ 
+ 	exynos_usbdrd_phy_tune(exynos->dwc->usb2_generic_phy[0], 0);
+diff --git a/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.h b/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.h
+index 1483cccf7394..1aebf2835565 100644
+--- a/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.h
++++ b/google-modules/soc/gs/drivers/usb/dwc3/dwc3-exynos.h
+@@ -28,7 +28,7 @@
+ /* LINK Registers */
+ #define DWC3_LU3LFPSRXTIM	0xd010
+ #define DWC3_LSKIPFREQ		0xd020
+-#define DWC3_LLUCTL		0xd024
++#define EXYNOS_DWC3_LLUCTL		0xd024
+ #define DWC3_BU31RHBDBG		0xd800
+ 
+ /* Link Register - LLUCTL */
+diff --git a/google-modules/soc/gs/drivers/usb/gadget/function/f_dm.c b/google-modules/soc/gs/drivers/usb/gadget/function/f_dm.c
+index 6722a8de25b2..ae6713ce47ff 100644
+--- a/google-modules/soc/gs/drivers/usb/gadget/function/f_dm.c
++++ b/google-modules/soc/gs/drivers/usb/gadget/function/f_dm.c
+@@ -501,4 +501,5 @@ static struct usb_function *dm_alloc(struct usb_function_instance *fi)
+ }
+ 
+ DECLARE_USB_FUNCTION_INIT(dm, dm_alloc_inst, dm_alloc);
++MODULE_DESCRIPTION("USB diagnostic monitor gadget function");
+ MODULE_LICENSE("GPL");
+diff --git a/google-modules/soc/gs/drivers/usb/gadget/function/f_dm1.c b/google-modules/soc/gs/drivers/usb/gadget/function/f_dm1.c
+index 474fa12c62bb..92ebf443fb71 100644
+--- a/google-modules/soc/gs/drivers/usb/gadget/function/f_dm1.c
++++ b/google-modules/soc/gs/drivers/usb/gadget/function/f_dm1.c
+@@ -501,4 +501,5 @@ static struct usb_function *dm1_alloc(struct usb_function_instance *fi)
+ }
+ 
+ DECLARE_USB_FUNCTION_INIT(dm1, dm1_alloc_inst, dm1_alloc);
++MODULE_DESCRIPTION("USB secondary diagnostic monitor gadget function");
+ MODULE_LICENSE("GPL");
+diff --git a/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c b/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c
+index 586e50555591..cd2fe9f92c4b 100644
+--- a/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c
++++ b/google-modules/soc/gs/drivers/usb/host/xhci-exynos.c
+@@ -134,13 +134,15 @@ void xhci_exynos_portsc_power_off(struct xhci_hcd_exynos *exynos, u32 on, u32 pr
+ 
+ 	writel(reg, portsc);
+ 
+-	reg = readl(phycon_base_addr + 0x70);
+-	if (on)
+-		reg &= ~DIS_RX_DETECT;
+-	else
+-		reg |= DIS_RX_DETECT;
+-
+-	writel(reg, phycon_base_addr + 0x70);
++	if (phycon_base_addr) {
++		reg = readl(phycon_base_addr + 0x70);
++		if (on)
++			reg &= ~DIS_RX_DETECT;
++		else
++			reg |= DIS_RX_DETECT;
++
++		writel(reg, phycon_base_addr + 0x70);
++	}
+ 
+ 	if (on)
+ 		xhci_exynos->port_off_done = 0;
+@@ -164,110 +166,108 @@ int xhci_exynos_port_power_set(struct xhci_hcd_exynos *exynos, u32 on, u32 prt)
+ }
+ EXPORT_SYMBOL_GPL(xhci_exynos_port_power_set);
+ 
+-static int xhci_exynos_check_port(struct xhci_hcd_exynos *exynos, struct usb_device *dev, bool on)
++struct exynos_port_scan {
++	struct usb_device *event;
++	enum usb_port_state state;
++};
++
++static void xhci_exynos_audio_wakeup(struct usb_device *udev)
+ {
+-	struct usb_device *hdev;
+-	struct usb_device *udev = dev;
+-	struct usb_host_config *config;
+-	struct usb_interface_descriptor *desc;
+-	struct device *ddev = &udev->dev;
+-	struct xhci_hcd_exynos	*xhci_exynos = exynos;
+-	enum usb_port_state pre_state;
+-	int usb3_hub_detect = 0;
+-	int usb2_detect = 0;
+-	int port, i;
+-	int bInterfaceClass = 0;
+-
+-	if (udev->bus->root_hub == udev) {
+-		dev_dbg(ddev, "this dev is a root hub\n");
+-		goto skip;
+-	}
++	struct usb_host_config *config = udev->actconfig;
++	int i;
+ 
+-	pre_state = xhci_exynos->port_state;
+-
+-	/* Find root hub */
+-	hdev = udev->parent;
+-	if (!hdev)
+-		goto skip;
+-
+-	hdev = dev->bus->root_hub;
+-	if (!hdev)
+-		goto skip;
+-	dev_dbg(ddev, "root hub maxchild = %d\n", hdev->maxchild);
+-
+-	/* check all ports */
+-	usb_hub_for_each_child(hdev, port, udev) {
+-		dev_dbg(ddev, "%s, class = %d, speed = %d\n",
+-			__func__, udev->descriptor.bDeviceClass,
+-						udev->speed);
+-		dev_dbg(ddev, "udev = %pK, state = %d\n", udev, udev->state);
+-		if (udev && udev->state == USB_STATE_CONFIGURED) {
+-			if (!dev->config->interface[0])
+-				continue;
+-
+-			bInterfaceClass	= udev->config->interface[0]
+-					->cur_altsetting->desc.bInterfaceClass;
+-			if (on) {
+-				config = udev->config;
+-				for (i = 0; i < config->desc.bNumInterfaces; i++) {
+-					desc = &config->intf_cache[i]->altsetting->desc;
+-					if (desc->bInterfaceClass == USB_CLASS_AUDIO) {
+-						udev->do_remote_wakeup =
+-							(udev->config->desc.bmAttributes &
+-								USB_CONFIG_ATT_WAKEUP) ? 1 : 0;
+-						if (udev->do_remote_wakeup == 1) {
+-							device_init_wakeup(ddev, 1);
+-							usb_enable_autosuspend(dev);
+-						}
+-						dev_dbg(ddev, "%s, remote_wakeup = %d\n",
+-							__func__, udev->do_remote_wakeup);
+-						break;
+-					}
+-				}
+-			}
+-			if (bInterfaceClass == USB_CLASS_HUB) {
+-				xhci_exynos->port_state = PORT_HUB;
+-				usb3_hub_detect = 1;
+-				break;
+-			} else if (bInterfaceClass == USB_CLASS_BILLBOARD) {
+-				xhci_exynos->port_state = PORT_DP;
+-				usb3_hub_detect = 1;
+-				break;
+-			}
+-
+-			if (udev->speed >= USB_SPEED_SUPER) {
+-				xhci_exynos->port_state = PORT_USB3;
+-				usb3_hub_detect = 1;
+-				break;
+-			} else {
+-				xhci_exynos->port_state = PORT_USB2;
+-				usb2_detect = 1;
+-			}
+-		} else {
+-			dev_dbg(ddev, "not configured, state = %d\n", udev->state);
+-		}
++	if (!config || !(config->desc.bmAttributes & USB_CONFIG_ATT_WAKEUP))
++		return;
++
++	for (i = 0; i < config->desc.bNumInterfaces && i < USB_MAXINTERFACES; i++) {
++		struct usb_interface *intf = config->interface[i];
++
++		if (!intf || !intf->cur_altsetting ||
++		    intf->cur_altsetting->desc.bInterfaceClass != USB_CLASS_AUDIO)
++			continue;
++
++		udev->do_remote_wakeup = 1;
++		device_init_wakeup(&udev->dev, true);
++		usb_enable_autosuspend(udev);
++		break;
+ 	}
++}
+ 
+-	if (!usb3_hub_detect && !usb2_detect)
+-		xhci_exynos->port_state = PORT_EMPTY;
++static void xhci_exynos_scan_port(struct usb_device *child, struct exynos_port_scan *scan)
++{
++	struct usb_host_config *config;
++	struct usb_interface_cache *cache;
++	u8 class;
+ 
+-	dev_dbg(ddev, "%s %s state pre=%d now=%d\n", __func__,
+-		on ? "on" : "off", pre_state, xhci_exynos->port_state);
++	if (READ_ONCE(child->state) != USB_STATE_CONFIGURED)
++		return;
++
++	/* The cached descriptors live as long as the USB device. */
++	config = READ_ONCE(child->actconfig);
++	if (!config || !config->desc.bNumInterfaces)
++		return;
+ 
+-	return xhci_exynos->port_state;
++	cache = config->intf_cache[0];
++	if (!cache || !cache->num_altsetting)
++		return;
+ 
+-skip:
+-	return -EINVAL;
++	class = cache->altsetting[0].desc.bInterfaceClass;
++	if (class == USB_CLASS_HUB)
++		scan->state = PORT_HUB;
++	else if (class == USB_CLASS_BILLBOARD)
++		scan->state = PORT_DP;
++	else if (child->speed >= USB_SPEED_SUPER)
++		scan->state = PORT_USB3;
++	else
++		scan->state = PORT_USB2;
++}
++
++static int xhci_exynos_scan_sibling(struct device *child, void *data)
++{
++	struct exynos_port_scan *scan = data;
++
++	/* Ignore interface devices and the device that triggered the event. */
++	if (child->type != scan->event->dev.type || child == &scan->event->dev)
++		return 0;
++
++	xhci_exynos_scan_port(to_usb_device(child), scan);
++	return scan->state != PORT_EMPTY && scan->state != PORT_USB2;
++}
++
++static int xhci_exynos_check_port(struct xhci_hcd_exynos *exynos, struct usb_device *dev, bool on)
++{
++	struct exynos_port_scan scan = { .event = dev, .state = PORT_EMPTY };
++	struct usb_device *root = dev->bus->root_hub;
++
++	if (!root || !dev->parent || dev == root)
++		return -EINVAL;
++
++	/* ADD can run before the core links the child into the parent list. */
++	if (on && dev->parent == root) {
++		xhci_exynos_audio_wakeup(dev);
++		xhci_exynos_scan_port(dev, &scan);
++	}
++
++	if (scan.state == PORT_EMPTY || scan.state == PORT_USB2)
++		device_for_each_child(&root->dev, &scan, xhci_exynos_scan_sibling);
++
++	exynos->port_state = scan.state;
++	return scan.state;
+ }
+ 
+ static void xhci_exynos_set_port(struct usb_device *udev, bool on)
+ {
+ 	struct usb_hcd *hcd = container_of(udev->bus, struct usb_hcd, self);
+-	struct xhci_exynos_priv *priv = hcd_to_xhci_exynos_priv(hcd);
+-	struct xhci_hcd_exynos *xhci_exynos = priv->xhci_exynos;
++	struct xhci_exynos_priv *priv;
++	struct xhci_hcd_exynos *xhci_exynos;
+ 	struct device *ddev = &udev->dev;
+ 	int check_port;
+ 
++	if (hcd->driver != &xhci_exynos_hc_driver)
++		return;
++
++	priv = hcd_to_xhci_exynos_priv(hcd);
++	xhci_exynos = priv->xhci_exynos;
+ 	if (!xhci_exynos) {
+ 		dev_err(ddev, "Couldn't get exynos xhci!\n");
+ 		return;
+@@ -566,6 +566,11 @@ static int xhci_exynos_probe(struct platform_device *pdev)
+ 
+ 	xhci = hcd_to_xhci(hcd);
+ 	xhci_exynos = devm_kzalloc(&pdev->dev, sizeof(struct xhci_hcd_exynos), GFP_KERNEL);
++	if (!xhci_exynos) {
++		ret = -ENOMEM;
++		goto put_hcd;
++	}
++
+ 	xhci_exynos->dev = &pdev->dev;
+ 
+ 	xhci_exynos->hcd = (struct usb_hcd *)platform_get_drvdata(pdev);
+@@ -671,7 +676,7 @@ static int xhci_exynos_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto disable_usb_phy;
+ 
+-	if (HCC_MAX_PSA(xhci->hcc_params) >= 4)
++	if (GET_MAX_PSA_SIZE(xhci->hcc_params) >= 4)
+ 		xhci->shared_hcd->can_do_streams = 1;
+ 
+ 	ret = usb_add_hcd(xhci->shared_hcd, irq, IRQF_SHARED);
+@@ -817,7 +822,7 @@ static int __maybe_unused xhci_exynos_resume(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	return xhci_resume(xhci, PMSG_RESUME);
++	return xhci_resume(xhci, false, false);
+ }
+ 
+ static const struct dev_pm_ops xhci_exynos_pm_ops = {
+diff --git a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_fusb307.c b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_fusb307.c
+index dc28e1250334..6a356b601906 100644
+--- a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_fusb307.c
++++ b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_fusb307.c
+@@ -776,7 +776,7 @@ static int fusb307b_probe(struct i2c_client *client)
+ 	if (ret < 0)
+ 		goto psy_put;
+ 
+-	chip->wq = kthread_create_worker(0, "wq-tcpm-tcpc");
++	chip->wq = kthread_run_worker(0, "wq-tcpm-tcpc");
+ 	if (IS_ERR_OR_NULL(chip->wq)) {
+ 		ret = PTR_ERR(chip->wq);
+ 		goto teardown_data;
+diff --git a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_max77759.c b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_max77759.c
+index d9ddc303f37b..8c7013816547 100644
+--- a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_max77759.c
++++ b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/tcpci_max77759.c
+@@ -18,6 +18,7 @@
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/spinlock.h>
++#include <linux/unaligned.h>
+ #include <linux/usb/pd.h>
+ #include <linux/usb/tcpm.h>
+ #include <linux/usb/typec.h>
+@@ -352,6 +353,7 @@ static ssize_t usb_limit_sink_enable_store(struct device *dev, struct device_att
+ 	if (kstrtobool(buf, &enable) < 0)
+ 		return -EINVAL;
+ 
++	mutex_lock(&chip->icl_proto_el_lock);
+ 	if (enable) {
+ 		ret = gvotable_cast_vote(chip->usb_icl_el, LIMIT_SINK_VOTER,
+ 					 (void *)(long)chip->limit_sink_current, true);
+@@ -369,9 +371,11 @@ static ssize_t usb_limit_sink_enable_store(struct device *dev, struct device_att
+ 	}
+ 
+ 	chip->limit_sink_enable = enable;
++	ret = count;
+ 
+ exit:
+-	return count;
++	mutex_unlock(&chip->icl_proto_el_lock);
++	return ret;
+ }
+ static DEVICE_ATTR_RW(usb_limit_sink_enable);
+ 
+@@ -448,6 +452,7 @@ static ssize_t usb_limit_accessory_enable_store(struct device *dev, struct devic
+ 	if (kstrtobool(buf, &enable) < 0)
+ 		return -EINVAL;
+ 
++	mutex_lock(&chip->icl_proto_el_lock);
+ 	if (enable) {
+ 		ret = gvotable_cast_vote(chip->usb_icl_el, LIMIT_ACCESSORY_VOTER,
+ 					 (void *)(long)chip->limit_accessory_current, true);
+@@ -465,9 +470,11 @@ static ssize_t usb_limit_accessory_enable_store(struct device *dev, struct devic
+ 	}
+ 
+ 	chip->limit_accessory_enable = enable;
++	ret = count;
+ 
+ exit:
+-	return count;
++	mutex_unlock(&chip->icl_proto_el_lock);
++	return ret;
+ }
+ static DEVICE_ATTR_RW(usb_limit_accessory_enable);
+ 
+@@ -546,11 +553,13 @@ static int ext_bst_en_gpio_get(struct gpio_chip *gpio, unsigned int offset)
+ 
+ 	ret = max77759_read8(regmap, TCPC_VENDOR_EXTBST_CTRL, &val);
+ 	LOG(LOG_LVL_DEBUG, chip->log, "%s: ret:%d", __func__, ret);
++	if (ret < 0)
++		return ret;
+ 
+-	return val & EXT_BST_EN;
++	return !!(val & EXT_BST_EN);
+ }
+ 
+-static void ext_bst_en_gpio_set(struct gpio_chip *gpio, unsigned int offset, int value)
++static int ext_bst_en_gpio_set(struct gpio_chip *gpio, unsigned int offset, int value)
+ {
+ 	int ret;
+ 	struct max77759_plat *chip = gpiochip_get_data(gpio);
+@@ -559,6 +568,7 @@ static void ext_bst_en_gpio_set(struct gpio_chip *gpio, unsigned int offset, int
+ 	ret = max77759_write8(regmap, TCPC_VENDOR_EXTBST_CTRL, value ? EXT_BST_EN : 0);
+ 	LOG(LOG_LVL_DEBUG, chip->log,
+ 	    "%s: TCPC_VENDOR_EXTBST_CTRL value%d ret:%d", __func__, value, ret);
++	return ret;
+ }
+ 
+ static int ext_bst_en_gpio_init(struct max77759_plat *chip)
+@@ -581,7 +591,7 @@ static int ext_bst_en_gpio_init(struct max77759_plat *chip)
+ 	dp = of_find_node_by_name(chip->dev->of_node, chip->gpio.label);
+ 	if (!dp)
+ 		dev_err(chip->dev, "Failed to find %s DT node\n", chip->gpio.label);
+-	chip->gpio.fwnode = of_node_to_fwnode(dp);
++	chip->gpio.fwnode = of_fwnode_handle(dp);
+ 	ret = devm_gpiochip_add_data(chip->dev, &chip->gpio, chip);
+ 	if (ret)
+ 		dev_err(chip->dev, "Failed to initialize gpio chip\n");
+@@ -684,19 +694,27 @@ static int process_rx(struct max77759_plat *chip, u16 status)
+ 	frame_type = rx_buf[TCPC_RECEIVE_BUFFER_FRAME_TYPE_OFFSET];
+ 
+ 	if (count == 0 || frame_type != TCPC_RX_BUF_FRAME_TYPE_SOP) {
+-		ret = max77759_write16(chip->data.regmap, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
+-		dev_err(chip->dev, "%s", count ==  0 ? "error: count is 0" :
++		ret = max77759_write16(chip->data.regmap, TCPC_ALERT,
++				       TCPC_ALERT_RX_STATUS | (status & TCPC_ALERT_RX_BUF_OVF));
++		dev_err(chip->dev, "%s", count == 0 ? "error: count is 0" :
+ 			"error frame_type is not SOP");
+ 		if (ret < 0)
+ 			return -EIO;
++		return 0;
+ 	}
+ 
+ 	/*
+ 	 * 1. struct pd_message does not have RX_BUF_FRAME_TYPE.
+ 	 * 2. READABLE_BYTE_COUNT is exclusive of itself.
+ 	 */
+-	if (count > sizeof(struct pd_message) + 1 || count + 1 > TCPC_RECEIVE_BUFFER_LEN) {
++	if (count < 1 + sizeof(msg.header) ||
++	    count > sizeof(struct pd_message) + 1 ||
++	    count + 1 > TCPC_RECEIVE_BUFFER_LEN) {
++		ret = max77759_write16(chip->data.regmap, TCPC_ALERT,
++				       TCPC_ALERT_RX_STATUS | (status & TCPC_ALERT_RX_BUF_OVF));
+ 		dev_err(chip->dev, "Invalid TCPC_RX_BYTE_CNT %d", count);
++		if (ret < 0)
++			return -EIO;
+ 		return 0;
+ 	}
+ 
+@@ -712,12 +730,33 @@ static int process_rx(struct max77759_plat *chip, u16 status)
+ 		return -EIO;
+ 	}
+ 
++	if (count < TCPC_RECEIVE_BUFFER_RX_BYTE_BUF_OFFSET + sizeof(msg.header)) {
++		ret = max77759_write16(chip->data.regmap, TCPC_ALERT,
++				       TCPC_ALERT_RX_STATUS | (status & TCPC_ALERT_RX_BUF_OVF));
++		dev_err(chip->dev, "Short PD message length %u", count);
++		if (ret < 0)
++			return -EIO;
++		return 0;
++	}
++
+ 	rx_buf_ptr = rx_buf + TCPC_RECEIVE_BUFFER_RX_BYTE_BUF_OFFSET;
+-	msg.header = cpu_to_le16(*(u16 *)rx_buf_ptr);
++	msg.header = cpu_to_le16(get_unaligned_le16(rx_buf_ptr));
++	if (pd_header_cnt_le(msg.header) > ARRAY_SIZE(msg.payload) ||
++	    count < TCPC_RECEIVE_BUFFER_RX_BYTE_BUF_OFFSET + sizeof(msg.header) +
++		    pd_header_cnt_le(msg.header) * sizeof(msg.payload[0])) {
++		ret = max77759_write16(chip->data.regmap, TCPC_ALERT,
++				       TCPC_ALERT_RX_STATUS | (status & TCPC_ALERT_RX_BUF_OVF));
++		dev_err(chip->dev, "Invalid PD payload count %u for len %u",
++			pd_header_cnt_le(msg.header), count);
++		if (ret < 0)
++			return -EIO;
++		return 0;
++	}
++
+ 	rx_buf_ptr = rx_buf_ptr + sizeof(msg.header);
+ 	for (payload_index = 0; payload_index < pd_header_cnt_le(msg.header); payload_index++,
+ 	     rx_buf_ptr += sizeof(msg.payload[0]))
+-		msg.payload[payload_index] = cpu_to_le32(*(u32 *)rx_buf_ptr);
++		msg.payload[payload_index] = cpu_to_le32(get_unaligned_le32(rx_buf_ptr));
+ 
+ 	LOG(LOG_LVL_INFO, chip->log, "%d", __LINE__);
+ 
+@@ -824,7 +863,7 @@ static void enable_dp_pulse(struct max77759_plat *chip)
+ 	if (ret < 0)
+ 		LOG(LOG_LVL_DEBUG, chip->log, "%s failed to set dpDnMan and dpDrv", __func__);
+ 
+-	mdelay(100);
++	msleep(100);
+ 
+ 	ret = max77759_update_bits8(regmap, VENDOR_BC_CTRL2, DPDNMAN | DPDRV,
+ 				    DPDRV_OPEN << DPDRV_SHIFT);
+@@ -1353,8 +1392,8 @@ static void floating_cable_sink_detected_handler_locked(struct max77759_plat *ch
+ 	    "floating_cable_or_sink_detected count: %d", chip->floating_cable_or_sink_detected);
+ 	if (chip->floating_cable_or_sink_detected >= FLOATING_CABLE_OR_SINK_INSTANCE_THRESHOLD) {
+ 		disable_auto_ultra_low_power_mode(chip, true);
+-		alarm_start_relative(&chip->reenable_auto_ultra_low_power_mode_alarm,
+-				     ms_to_ktime(AUTO_ULTRA_LOW_POWER_MODE_REENABLE_MS));
++		alarm_start_timer(&chip->reenable_auto_ultra_low_power_mode_alarm,
++				     ms_to_ktime(AUTO_ULTRA_LOW_POWER_MODE_REENABLE_MS), true);
+ 	}
+ }
+ 
+@@ -2539,7 +2578,7 @@ static void reenable_auto_ultra_low_power_mode_work_item(struct kthread_work *wo
+ 	disable_auto_ultra_low_power_mode(chip, false);
+ }
+ 
+-static enum alarmtimer_restart reenable_auto_ultra_low_power_mode_alarm_handler(struct alarm *alarm,
++static void reenable_auto_ultra_low_power_mode_alarm_handler(struct alarm *alarm,
+ 										ktime_t time)
+ {
+ 	struct max77759_plat *chip = container_of(alarm, struct max77759_plat,
+@@ -2555,7 +2594,7 @@ static enum alarmtimer_restart reenable_auto_ultra_low_power_mode_alarm_handler(
+ 	pm_wakeup_event(chip->dev, PD_ACTIVITY_TIMEOUT_MS);
+ 
+ exit:
+-	return ALARMTIMER_NORESTART;
++	return;
+ }
+ 
+ static void max_tcpci_check_contaminant(struct tcpci *tcpci, struct tcpci_data *tdata)
+@@ -2638,7 +2677,7 @@ static void aicl_check_alarm_work_item(struct kthread_work *work)
+ 		update_compliance_warnings(chip, COMPLIANCE_WARNING_INPUT_POWER_LIMITED, true);
+ }
+ 
+-static enum alarmtimer_restart aicl_check_alarm_handler(struct alarm *alarm, ktime_t time)
++static void aicl_check_alarm_handler(struct alarm *alarm, ktime_t time)
+ {
+ 	struct max77759_plat *chip = container_of(alarm, struct max77759_plat, aicl_check_alarm);
+ 
+@@ -2646,7 +2685,6 @@ static enum alarmtimer_restart aicl_check_alarm_handler(struct alarm *alarm, kti
+ 	kthread_queue_work(chip->wq, &chip->aicl_check_alarm_work);
+ 	pm_wakeup_event(chip->dev, AICL_CHECK_MS);
+ 
+-	return ALARMTIMER_NORESTART;
+ }
+ 
+ static int max77759_aicl_active_cb(struct gvotable_election *el, const char *reason, void *value)
+@@ -2658,7 +2696,7 @@ static int max77759_aicl_active_cb(struct gvotable_election *el, const char *rea
+ 
+ 	if (is_aicl_limited(chip)) {
+ 		/* Recheck after AICL_CHECK_MS */
+-		alarm_start_relative(&chip->aicl_check_alarm, ms_to_ktime(AICL_CHECK_MS));
++		alarm_start_timer(&chip->aicl_check_alarm, ms_to_ktime(AICL_CHECK_MS), true);
+ 	} else {
+ 		alarm_cancel(&chip->aicl_check_alarm);
+ 		kthread_cancel_work_sync(&chip->aicl_check_alarm_work);
+@@ -2704,9 +2742,9 @@ static int max77759_probe(struct i2c_client *client)
+ 
+ 	chip->charger_mode_votable = gvotable_election_get_handle(GBMS_MODE_VOTABLE);
+ 	if (IS_ERR_OR_NULL(chip->charger_mode_votable)) {
+-		dev_err(&client->dev, "TCPCI: GBMS_MODE_VOTABLE get failed");
+ 		if (!of_property_read_bool(dn, "gvotable-lazy-probe"))
+-			return -EPROBE_DEFER;
++			return dev_err_probe(&client->dev, -EPROBE_DEFER,
++					     "Waiting for GBMS_MODE_VOTABLE\n");
+ 	}
+ 
+ 	kthread_init_work(&chip->reenable_auto_ultra_low_power_mode_work,
+@@ -2879,7 +2917,7 @@ static int max77759_probe(struct i2c_client *client)
+ 		chip->frs = true;
+ 	}
+ 
+-	chip->wq = kthread_create_worker(0, "wq-tcpm-tcpc");
++	chip->wq = kthread_run_worker(0, "wq-tcpm-tcpc");
+ 	if (IS_ERR_OR_NULL(chip->wq)) {
+ 		ret = PTR_ERR(chip->wq);
+ 		goto teardown_data;
+diff --git a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usb_psy.c b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usb_psy.c
+index 87f575d13291..c4bac24a7c59 100644
+--- a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usb_psy.c
++++ b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usb_psy.c
+@@ -134,7 +134,7 @@ struct usb_psy_data {
+ void init_vote(struct usb_vote *vote, const char *reason,
+ 	       unsigned int priority, unsigned int val)
+ {
+-	strncpy(vote->reason, reason, sizeof(vote->reason));
++	strscpy_pad(vote->reason, reason, sizeof(vote->reason));
+ 	vote->priority = priority;
+ 	vote->val = val;
+ }
+@@ -473,10 +473,10 @@ void usb_psy_start_sdp_timeout(void *usb_psy)
+ 		return;
+ 
+ 	if (usb->usb_type == POWER_SUPPLY_USB_TYPE_SDP) {
+-		alarm_start_relative(&usb->sdp_timeout_alarm,
++		alarm_start_timer(&usb->sdp_timeout_alarm,
+ 				     ms_to_ktime(usb->first_sdp_timeout ?
+ 				     SDP_ENUMERATION_TIMEOUT_FIRST_CONNECT_MS :
+-				     SDP_ENUMERATION_TIMEOUT_MS));
++				     SDP_ENUMERATION_TIMEOUT_MS), true);
+ 		usb->first_sdp_timeout = false;
+ 	}
+ }
+@@ -741,14 +741,13 @@ static void sdp_timeout_work_item(struct kthread_work *work)
+ 		usb->non_compliant_bc12_callback(usb->chip, true);
+ }
+ 
+-static enum alarmtimer_restart sdp_timeout_alarm_cb(struct alarm *alarm, ktime_t now)
++static void sdp_timeout_alarm_cb(struct alarm *alarm, ktime_t now)
+ {
+ 	struct usb_psy_data *usb = container_of(alarm, struct usb_psy_data, sdp_timeout_alarm);
+ 
+ 	pm_wakeup_event(&usb->tcpc_client->dev, DCP_UPDATE_MS);
+ 	kthread_queue_work(usb->usb_type_wq, &usb->sdp_timeout_work);
+ 
+-	return ALARMTIMER_NORESTART;
+ }
+ 
+ void *usb_psy_setup(struct i2c_client *client, struct logbuffer *log,
+@@ -780,7 +779,7 @@ void *usb_psy_setup(struct i2c_client *client, struct logbuffer *log,
+ 	usb->non_compliant_bc12_callback = callback;
+ 	usb->first_sdp_timeout = true;
+ 
+-	usb->usb_type_wq = kthread_create_worker(0, "wq-tcpm-usb-psy-usb-type");
++	usb->usb_type_wq = kthread_run_worker(0, "wq-tcpm-usb-psy-usb-type");
+ 	if (IS_ERR_OR_NULL(usb->usb_type_wq)) {
+ 		dev_err(&client->dev, "wq-tcpm-usb-psy-usb-type failed to create\n");
+ 		return usb->usb_type_wq;
+@@ -809,7 +808,7 @@ void *usb_psy_setup(struct i2c_client *client, struct logbuffer *log,
+ 	usb->main_chg_psy_name = of_get_property(dn, "main-chg-psy-name", NULL);
+ 
+ 	usb_cfg.drv_data = usb;
+-	usb_cfg.of_node =  dev->of_node;
++	usb_cfg.fwnode = dev_fwnode(dev);
+ 	usb->usb_psy = power_supply_register(dev, &usb_psy_desc, &usb_cfg);
+ 	if (IS_ERR(usb->usb_psy)) {
+ 		dev_err(dev, "usb: Power supply register failed");
+@@ -883,7 +882,7 @@ void *usb_psy_setup(struct i2c_client *client, struct logbuffer *log,
+ 	gvotable_set_vote2str(usb->dead_battery_el, gvotable_v2s_uint);
+ 	gvotable_set_default(usb->dead_battery_el, (void *)1);
+ 
+-	usb->wq = kthread_create_worker(0, "wq-tcpm-usb-psy");
++	usb->wq = kthread_run_worker(0, "wq-tcpm-usb-psy");
+ 	if (IS_ERR_OR_NULL(usb->wq)) {
+ 		ret = usb->wq;
+ 		goto unreg_dead_battery_el;
+diff --git a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usbc_cooling_dev.c b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usbc_cooling_dev.c
+index 8183f287b405..7b7ed1c49945 100644
+--- a/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usbc_cooling_dev.c
++++ b/google-modules/soc/gs/drivers/usb/typec/tcpm/google/usbc_cooling_dev.c
+@@ -338,8 +338,8 @@ static void usb_cdev_work(struct work_struct *work)
+ 	}
+ 
+ resched:
+-	alarm_start_relative(&usb_cdev_info->unplug_alarm,
+-			     ms_to_ktime(usb_cdev_info->cooling_device_polling_interval_ms));
++	alarm_start_timer(&usb_cdev_info->unplug_alarm,
++			     ms_to_ktime(usb_cdev_info->cooling_device_polling_interval_ms), true);
+ free_event:
+ 	pm_relax(usb_cdev_info->dev);
+ 	devm_kfree(usb_cdev_info->dev, event);
+@@ -381,7 +381,7 @@ static int usb_cdev_extcon_register(struct usb_port_cooling_dev_info *usb_cdev_i
+ {
+ 	int ret;
+ 
+-	if (!of_property_read_bool(usb_cdev_info->dev->of_node, "extcon")) {
++	if (!of_property_present(usb_cdev_info->dev->of_node, "extcon")) {
+ 		dev_err(usb_cdev_info->dev, "extcon not set\n");
+ 		return -EINVAL;
+ 	}
+@@ -449,14 +449,13 @@ static int usb_set_cur_state(struct thermal_cooling_device *cooling_dev, unsigne
+ 	return 0;
+ }
+ 
+-static enum alarmtimer_restart unplug_alarm_handler(struct alarm *alarm, ktime_t time)
++static void unplug_alarm_handler(struct alarm *alarm, ktime_t time)
+ {
+ 	struct usb_port_cooling_dev_info *usb_cdev_info =
+ 		container_of(alarm, struct usb_port_cooling_dev_info, unplug_alarm);
+ 
+ 	usb_cdev_changed(usb_cdev_info);
+ 
+-	return ALARMTIMER_NORESTART;
+ }
+ 
+ static const struct thermal_cooling_device_ops usb_cdev_ops = {
+@@ -523,7 +522,7 @@ static int usb_cdev_probe(struct platform_device *pdev)
+ 
+ 	/* Register cooling device */
+ 	usb_cdev_info->cooling_dev =
+-		thermal_of_cooling_device_register(dev_of_node(usb_cdev_info->dev), "usbc-port",
++		thermal_of_cooling_device_register(dev_of_node(usb_cdev_info->dev), 0, "usbc-port",
+ 						   usb_cdev_info, &usb_cdev_ops);
+ 
+ 	if (IS_ERR(usb_cdev_info->cooling_dev)) {

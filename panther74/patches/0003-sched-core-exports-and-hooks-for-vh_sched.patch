@@ -1,0 +1,138 @@
+From 8308bfa08803ed172b0d8eb6d16f25636f7ea5fd Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:37 +0700
+Subject: [PATCH] sched: export core symbols and vendor hooks for GS201
+ vh_sched
+
+Expand task_struct vendor data slots, export cpu_util_cfs and
+__sched_proxy_exec, preserve EAS when sched_pixel registers, and skip
+vendor enqueue/dequeue hooks for delayed-dequeue tasks on Linux 7.4.
+---
+ include/linux/sched.h       | 2 +-
+ kernel/power/energy_model.c | 1 +
+ kernel/sched/core.c         | 1 +
+ kernel/sched/fair.c         | 9 +++++++--
+ kernel/sched/topology.c     | 8 ++++----
+ 5 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 946c2b52619c..5dfb9f15cec2 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1678,7 +1678,7 @@ struct task_struct {
+ 	struct callback_head		mce_kill_me;
+ 	int				mce_count;
+ #endif
+-	ANDROID_VENDOR_DATA_ARRAY(1, 6);
++	ANDROID_VENDOR_DATA_ARRAY(1, 30);
+ 	ANDROID_OEM_DATA_ARRAY(1, 6);
+ 
+ #ifdef CONFIG_KRETPROBES
+diff --git a/kernel/power/energy_model.c b/kernel/power/energy_model.c
+index 23bc3e798a93..fcbd1c303f12 100644
+--- a/kernel/power/energy_model.c
++++ b/kernel/power/energy_model.c
+@@ -1011,6 +1011,7 @@ void em_rebuild_sched_domains(void)
+ 	 */
+ 	schedule_work(&rebuild_sd_work);
+ }
++EXPORT_SYMBOL_GPL(em_rebuild_sched_domains);
+ 
+ #if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_NET)
+ int for_each_em_perf_domain(int (*cb)(struct em_perf_domain*, void *),
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 0161d3f2c89c..f52b390cecde 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -153,6 +153,7 @@ DEFINE_PER_CPU(struct rnd_state, sched_rnd_state);
+ 
+ #ifdef CONFIG_SCHED_PROXY_EXEC
+ DEFINE_STATIC_KEY_TRUE(__sched_proxy_exec);
++EXPORT_SYMBOL_GPL(__sched_proxy_exec);
+ static int __init setup_proxy_exec(char *str)
+ {
+ 	bool proxy_enable = true;
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index f2bf2f5d346f..fc7878485ae2 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -8261,6 +8261,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	if (flags & ENQUEUE_DELAYED) {
+ 		requeue_delayed_task(cfs_rq, se);
++		trace_android_rvh_enqueue_task_fair(rq, p, flags);
+ 		return;
+ 	}
+ 
+@@ -8298,7 +8299,8 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	/* At this point se is NULL and we are at root level*/
+ 	add_nr_running(rq, 1);
+ 
+-	trace_android_rvh_enqueue_task_fair(rq, p, flags);
++	if (!se->sched_delayed)
++		trace_android_rvh_enqueue_task_fair(rq, p, flags);
+ 
+ 	/*
+ 	 * Since new tasks are assigned an initial util_avg equal to
+@@ -8402,6 +8404,7 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ 		    !entity_eligible(cfs_rq, se)) {
+ 			update_load_avg(cfs_rq_of(se), se, UPDATE_UTIL_EST);
+ 			set_delayed(se);
++			trace_android_rvh_dequeue_task_fair(rq, p, flags);
+ 			return false;
+ 		}
+ 	}
+@@ -8439,7 +8442,8 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+ 	}
+ 
+ 	/* Run after clear_delayed(se) and before __block_task() releases @p. */
+-	trace_android_rvh_dequeue_task_fair(rq, p, flags);
++	if (!se->sched_delayed && !task_delayed)
++		trace_android_rvh_dequeue_task_fair(rq, p, flags);
+ 
+ 	if (task_delayed) {
+ 		/*
+@@ -9507,6 +9511,7 @@ unsigned long cpu_util_cfs(int cpu)
+ {
+ 	return cpu_util(cpu, NULL, -1, 0);
+ }
++EXPORT_SYMBOL_GPL(cpu_util_cfs);
+ 
+ unsigned long cpu_util_cfs_boost(int cpu)
+ {
+diff --git a/kernel/sched/topology.c b/kernel/sched/topology.c
+index e3e6f44e4f6c..28625193b923 100644
+--- a/kernel/sched/topology.c
++++ b/kernel/sched/topology.c
+@@ -236,6 +236,7 @@ static bool sched_energy_update;
+ static bool sched_is_eas_possible(const struct cpumask *cpu_mask)
+ {
+ 	bool any_asym_capacity = false;
++	bool eas_check = false;
+ 	int i;
+ 
+ 	/* EAS is enabled for asymmetric CPU capacity topologies. */
+@@ -270,7 +271,8 @@ static bool sched_is_eas_possible(const struct cpumask *cpu_mask)
+ 		return false;
+ 	}
+ 
+-	if (!cpufreq_ready_for_eas(cpu_mask)) {
++	trace_android_rvh_build_perf_domains(&eas_check);
++	if (!eas_check && !cpufreq_ready_for_eas(cpu_mask)) {
+ 		if (sched_debug()) {
+ 			pr_info("rd %*pbl: Checking EAS: cpufreq is not ready\n",
+ 				cpumask_pr_args(cpu_mask));
+@@ -433,12 +435,10 @@ static bool build_perf_domains(const struct cpumask *cpu_map)
+ 	struct perf_domain *pd = NULL, *tmp;
+ 	int cpu = cpumask_first(cpu_map);
+ 	struct root_domain *rd = cpu_rq(cpu)->rd;
+-	bool eas_check = false;
+ 
+ 	if (!sysctl_sched_energy_aware)
+ 		goto free;
+-	trace_android_rvh_build_perf_domains(&eas_check);
+-	if (!sched_is_eas_possible(cpu_map) && !eas_check)
++	if (!sched_is_eas_possible(cpu_map))
+ 		goto free;
+ 
+ 	for_each_cpu(i, cpu_map) {

@@ -1,0 +1,114 @@
+From 234ad3b1d5093187c124daba3784b32057b57c4e Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:37 +0700
+Subject: [PATCH] kbuild: integrate GS201 Google modules into ACK 7.4
+
+Wire google-modules into top-level Kbuild and Kconfig, and propagate
+vendor module KBUILD_OPTIONS and flags in scripts/Makefile.build.
+---
+ Kbuild                 |  1 +
+ Kconfig                |  1 +
+ scripts/Makefile.build | 48 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 50 insertions(+)
+
+diff --git a/Kbuild b/Kbuild
+index a6a0192dea08..8d63ff89a6d6 100644
+--- a/Kbuild
++++ b/Kbuild
+@@ -114,4 +114,5 @@ obj-$(CONFIG_SAMPLES)	+= samples/
+ obj-$(CONFIG_NET)	+= net/
+ obj-y			+= virt/
+ obj-y			+= $(ARCH_DRIVERS)
++obj-$(CONFIG_SOC_GS201)	+= google-modules/
+ obj-$(CONFIG_DRM_HEADER_TEST)	+= include/
+diff --git a/Kconfig b/Kconfig
+index d051645b83ea..f11f140b77b2 100644
+--- a/Kconfig
++++ b/Kconfig
+@@ -18,6 +18,7 @@ source "mm/Kconfig"
+ source "net/Kconfig"
+ 
+ source "drivers/Kconfig"
++source "google-modules/Kconfig"
+ 
+ source "fs/Kconfig"
+ 
+diff --git a/scripts/Makefile.build b/scripts/Makefile.build
+index 6127feb970c6..7e70ca6d3106 100644
+--- a/scripts/Makefile.build
++++ b/scripts/Makefile.build
+@@ -30,12 +30,57 @@ subdir-asflags-y :=
+ subdir-ccflags-y :=
+ subdir-rustflags-y :=
+ 
++# If KBUILD_OPTIONS is set via the make command by the parent Makefile, then
++# this assignment won't override it since it lacks the `override` directive.
++KBUILD_OPTIONS :=
++old-kbuild-options := $(KBUILD_OPTIONS)
++subdir-kbuild-options :=
++
++
+ # Read auto.conf if it exists, otherwise ignore
+ -include $(objtree)/include/config/auto.conf
+ 
+ include $(srctree)/scripts/Kbuild.include
+ include $(srctree)/scripts/Makefile.compiler
++ifneq ($(filter google-modules/%,$(obj)),)
++# Sets has-kbuild-options to y if there's a Makefile that defines KBUILD_OPTIONS
++has-kbuild-options := $(if $(wildcard $(src)/Makefile),$(if $(shell grep -E '^KBUILD_OPTIONS\s*[+:]?=' $(src)/Makefile),y,),)
++ifeq ($(has-kbuild-options),y)
++ifeq ($(kbuild-file),$(src)/Kbuild)
++ifeq ($(KBUILD_OPTIONS),)
++# Makefile takes precedence over Kbuild if it's going to define KBUILD_OPTIONS
++kbuild-file := $(src)/Makefile
++else
++# The Makefile still needs to be included *in addition to* the Kbuild after
++# expansion of KBUILD_OPTIONS. It must be included *before* the Kbuild.
++include $(src)/Makefile
++endif
++endif
++endif
++
++
++endif
+ include $(kbuild-file)
++# Check if this Makefile is the first in the subdir to define KBUILD_OPTIONS
++ifneq ($(old-kbuild-options),$(KBUILD_OPTIONS))
++# Reprocess the current directory with KBUILD_OPTIONS passed to make. This
++# Makefile is thus processed twice. Make sure to preserve the original values of
++# need-builtin and need-modorder for the next make invocation.
++subdir-ym := $(obj)
++ifeq ($(need-builtin),1)
++subdir-builtin := $(subdir-ym)/built-in.a
++endif
++ifeq ($(need-modorder),1)
++subdir-modorder := $(subdir-ym)/modules.order
++endif
++
++# Pass along the KBUILD_OPTIONS to each subdirectory
++subdir-kbuild-options := KBUILD_OPTIONS="$(KBUILD_OPTIONS)"
++else # KBUILD_OPTIONS
++ifneq ($(filter google-modules/%,$(obj)),)
++# The external vendor Makefiles still supply include paths and feature defines here.
++ccflags-y += $(EXTRA_CFLAGS)
++endif
+ include $(srctree)/scripts/Makefile.lib
+ 
+ # flags that take effect in current and sub directories
+@@ -540,6 +585,8 @@ intermediate_targets = $(foreach sfx, $(2), \
+ # %.asn1.o <- %.asn1.[ch] <- %.asn1
+ targets += $(call intermediate_targets, .asn1.o, .asn1.c .asn1.h)
+ 
++endif # KBUILD_OPTIONS
++
+ # Include additional build rules when necessary
+ # ---------------------------------------------------------------------------
+ 
+@@ -570,6 +617,7 @@ $(single-subdir-goals): $(single-subdirs)
+ PHONY += $(subdir-ym)
+ $(subdir-ym):
+ 	$(Q)$(MAKE) $(build)=$@ \
++	$(KBUILD_OPTIONS) $(subdir-kbuild-options) \
+ 	need-builtin=$(if $(filter $@/built-in.a, $(subdir-builtin)),1) \
+ 	need-modorder=$(if $(filter $@/modules.order, $(subdir-modorder)),1) \
+ 	$(filter $@/%, $(single-subdir-goals))

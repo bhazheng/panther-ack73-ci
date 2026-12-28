@@ -1,0 +1,1922 @@
+From 5f77e6d226c455027e96feae18f40cec16b86fb9 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:42 +0700
+Subject: [PATCH] accel: port EdgeTPU Janeiro, GXP, GCIP, and Trusty drivers to
+ 7.4
+
+Adapt EdgeTPU Janeiro, GXP coprocessor, GCIP IOMMU/KCI/fence lifetimes,
+thermal votes, and Trusty core/IPC/log/virtio drivers to Linux 7.4.
+---
+ .../janeiro/drivers/edgetpu/edgetpu-core.c    |   3 +-
+ .../drivers/edgetpu/edgetpu-device-group.c    |  44 ++++---
+ .../drivers/edgetpu/edgetpu-device-group.h    |   2 +
+ .../janeiro/drivers/edgetpu/edgetpu-dmabuf.c  | 110 +++++++++++++-----
+ .../drivers/edgetpu/edgetpu-domain-pool.c     |  13 ++-
+ .../janeiro/drivers/edgetpu/edgetpu-fs.c      |  21 ++--
+ .../janeiro/drivers/edgetpu/edgetpu-kci.c     |  27 +++--
+ .../janeiro/drivers/edgetpu/edgetpu-mailbox.c |  26 +++--
+ .../janeiro/drivers/edgetpu/mobile-pm.c       |  25 ++--
+ .../janeiro/drivers/edgetpu/mobile-thermal.c  |  10 +-
+ google-modules/gxp/gs201/amalthea-platform.c  |   2 +-
+ .../drivers/gcip/gcip-dma-fence.c             |  43 +++++--
+ .../drivers/gcip/gcip-domain-pool.c           |  10 +-
+ .../drivers/gcip/gcip-iommu.c                 |  17 +--
+ .../drivers/gcip/gcip-kci.c                   |  11 +-
+ .../drivers/gcip/gcip-mailbox.c               |  29 ++---
+ .../drivers/gcip/gcip-resource-accessor.c     |   2 +-
+ .../drivers/gcip/gcip-thermal.c               |   6 +-
+ .../include/gcip/gcip-mailbox.h               |   5 +-
+ google-modules/gxp/gs201/gxp-client.c         |  13 ++-
+ .../gxp/gs201/gxp-common-platform.c           |  17 ++-
+ google-modules/gxp/gs201/gxp-core-telemetry.c |   4 +-
+ google-modules/gxp/gs201/gxp-debug-dump.c     |   2 +-
+ google-modules/gxp/gs201/gxp-dma-fence.c      |  13 ++-
+ google-modules/gxp/gs201/gxp-dmabuf.c         |   6 +-
+ google-modules/gxp/gs201/gxp-firmware.c       |   2 +-
+ google-modules/gxp/gs201/gxp-gsx01-mailbox.c  |   1 +
+ google-modules/gxp/gs201/gxp-mailbox-driver.c |  13 ++-
+ google-modules/gxp/gs201/gxp-mailbox-driver.h |   6 +-
+ .../gxp/gs201/gxp-mailbox-manager.c           |   2 +-
+ google-modules/gxp/gs201/gxp-mapping.c        |   9 +-
+ google-modules/gxp/gs201/gxp-pm.c             |  26 ++++-
+ google-modules/gxp/gs201/gxp-vd.c             |   2 +-
+ google-modules/gxp/gs201/gxp-vd.h             |   4 +-
+ .../trusty/drivers/trusty/trusty-ipc.c        |  21 ++--
+ .../trusty/drivers/trusty/trusty-log.c        |  10 +-
+ .../trusty/drivers/trusty/trusty-virtio.c     |  55 ++++++---
+ google-modules/trusty/drivers/trusty/trusty.c |  15 ++-
+ 38 files changed, 428 insertions(+), 199 deletions(-)
+
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-core.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-core.c
+index 26e1aa1846ac..5069c1f555aa 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-core.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-core.c
+@@ -21,6 +21,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/types.h>
+ #include <linux/uidgid.h>
++#include <linux/version.h>
+ 
+ #include "edgetpu-config.h"
+ #include "edgetpu-device-group.h"
+@@ -638,7 +639,7 @@ int edgetpu_register_irq(struct edgetpu_dev *etdev, int irq)
+ 	int ret;
+ 
+ 	ret = devm_request_irq(etdev->dev, irq, edgetpu_chip_irq_handler,
+-			       IRQF_ONESHOT, etdev->dev_name, etdev);
++			       0, etdev->dev_name, etdev);
+ 	if (ret)
+ 		dev_err(etdev->dev, "%s: failed to request irq %d: %d\n",
+ 			etdev->dev_name, irq, ret);
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.c
+index c908762f0e8b..efa028cd8571 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.c
+@@ -421,15 +421,16 @@ static inline bool is_finalized_or_errored(struct edgetpu_device_group *group)
+ int edgetpu_group_set_eventfd(struct edgetpu_device_group *group, uint event_id,
+ 			      int eventfd)
+ {
+-	struct eventfd_ctx *ctx = eventfd_ctx_fdget(eventfd);
++	struct eventfd_ctx *ctx;
+ 	ulong flags;
+ 
+-	if (IS_ERR(ctx))
+-		return PTR_ERR(ctx);
+-
+ 	if (event_id >= EDGETPU_EVENT_COUNT)
+ 		return -EINVAL;
+ 
++	ctx = eventfd_ctx_fdget(eventfd);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
+ 	write_lock_irqsave(&group->events.lock, flags);
+ 	if (group->events.eventfds[event_id])
+ 		eventfd_ctx_put(group->events.eventfds[event_id]);
+@@ -696,7 +697,7 @@ struct edgetpu_device_group *
+ edgetpu_device_group_alloc(struct edgetpu_client *client,
+ 			   const struct edgetpu_mailbox_attr *attr)
+ {
+-	static uint cur_workload_id;
++	static atomic_t cur_workload_id = ATOMIC_INIT(0);
+ 	int ret;
+ 	struct edgetpu_device_group *group;
+ 	struct edgetpu_iommu_domain *etdomain;
+@@ -721,7 +722,7 @@ edgetpu_device_group_alloc(struct edgetpu_client *client,
+ 	}
+ 
+ 	refcount_set(&group->ref_count, 1);
+-	group->workload_id = cur_workload_id++;
++	group->workload_id = atomic_inc_return(&cur_workload_id) - 1;
+ 	INIT_LIST_HEAD(&group->clients);
+ 	group->n_clients = 0;
+ 	group->status = EDGETPU_DEVICE_GROUP_WAITING;
+@@ -729,6 +730,7 @@ edgetpu_device_group_alloc(struct edgetpu_client *client,
+ 	group->vii.etdev = client->etdev;
+ 	mutex_init(&group->lock);
+ 	rwlock_init(&group->events.lock);
++	spin_lock_init(&group->dma_fence_list_lock);
+ 	INIT_LIST_HEAD(&group->dma_fence_list);
+ 	edgetpu_mapping_init(&group->host_mappings);
+ 	edgetpu_mapping_init(&group->dmabuf_mappings);
+@@ -1109,7 +1111,7 @@ static void edgetpu_unmap_node(struct edgetpu_mapping *map)
+ 
+ 		if (map->dir == DMA_FROM_DEVICE ||
+ 		    map->dir == DMA_BIDIRECTIONAL)
+-			set_page_dirty(page);
++			set_page_dirty_lock(page);
+ 
+ 		unpin_user_page(page);
+ 		num_pages++;
+@@ -1237,6 +1239,11 @@ static struct page **edgetpu_pin_user_pages(struct edgetpu_device_group *group,
+ 		*preadonly = true;
+ 		ret = pin_user_pages_fast(host_addr & PAGE_MASK, num_pages,
+ 					  foll_flags, pages);
++		if (ret == num_pages) {
++			*pnum_pages = num_pages;
++			atomic64_add(num_pages, &current->mm->pinned_vm);
++			return pages;
++		}
+ 	}
+ 	if (ret < 0) {
+ 		etdev_dbg(etdev, "pin_user_pages failed %u:%pK-%u: %d",
+@@ -1420,30 +1427,36 @@ static void find_sg_to_sync(const struct sg_table *sgt, u64 start, u64 end,
+ 	sglist->last_sg = NULL;
+ 	if (unlikely(end == 0))
+ 		return;
+-	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
+-		if (cur_offset <= start && start < cur_offset + sg->length)
++	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
++		unsigned int dma_len = sg_dma_len(sg);
++
++		if (cur_offset <= start && start < cur_offset + dma_len)
+ 			sglist->sg = sg;
+ 		if (sglist->sg)
+ 			++sglist->nelems;
+-		cur_offset += sg->length;
++		cur_offset += dma_len;
+ 		if (end <= cur_offset) {
+ 			sglist->last_sg = sg;
+-			sglist->orig_length = sg->length;
++			sglist->orig_length = dma_len;
+ 			/*
+ 			 * To let the returned SG list have exact length as
+ 			 * [start, end).
+ 			 */
+-			sg->length -= cur_offset - end;
++			sg_dma_len(sg) -= cur_offset - end;
+ 			break;
+ 		}
+ 	}
++	if (!sglist->last_sg) {
++		sglist->sg = NULL;
++		sglist->nelems = 0;
++	}
+ }
+ 
+ static void restore_sg_after_sync(struct sglist_to_sync *sglist)
+ {
+ 	if (!sglist->last_sg)
+ 		return;
+-	sglist->last_sg->length = sglist->orig_length;
++	sg_dma_len(sglist->last_sg) = sglist->orig_length;
+ }
+ 
+ /*
+@@ -1653,6 +1666,11 @@ int edgetpu_device_group_sync_buffer(struct edgetpu_device_group *group,
+ 		goto unlock_mapping;
+ 	}
+ 
++	if (arg->offset >= map->map_size || arg->size > map->map_size - arg->offset) {
++		ret = -EINVAL;
++		goto unlock_mapping;
++	}
++
+ 	hmap = container_of(map, struct edgetpu_host_map, map);
+ 	ret = group_sync_host_map(group, hmap, arg->offset, arg->size, dir,
+ 				  arg->flags & EDGETPU_SYNC_FOR_CPU);
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.h b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.h
+index a8a3bac3cb82..81f9474b5fab 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.h
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-device-group.h
+@@ -129,6 +129,8 @@ struct edgetpu_device_group {
+ 	/* Mask of errors set for this group. */
+ 	uint fatal_errors;
+ 
++	/* Protects @dma_fence_list (used from dma_fence_release RCU context). */
++	spinlock_t dma_fence_list_lock;
+ 	/* List of DMA fences owned by this group */
+ 	struct list_head dma_fence_list;
+ 
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-dmabuf.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-dmabuf.c
+index 1ba6e2a8109f..134121ed6e95 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-dmabuf.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-dmabuf.c
+@@ -13,6 +13,7 @@
+ #include <linux/kernel.h>
+ #include <linux/ktime.h>
+ #include <linux/list.h>
++#include <linux/rcupdate.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -302,8 +303,8 @@ static void dmabuf_map_callback_release(struct edgetpu_mapping *map)
+ 
+ 		sg_free_table(&entry->shrunk_sgt);
+ 		if (entry->sgt)
+-			dma_buf_unmap_attachment(entry->attachment, entry->sgt,
+-						 dir);
++			dma_buf_unmap_attachment_unlocked(entry->attachment,
++							  entry->sgt, dir);
+ 		if (entry->attachment)
+ 			dma_buf_detach(dmap->dmabufs[0], entry->attachment);
+ 	}
+@@ -421,7 +422,7 @@ static void dmabuf_bulk_map_callback_release(struct edgetpu_mapping *map)
+ 
+ 		sg_free_table(&entry->shrunk_sgt);
+ 		if (entry->sgt)
+-			dma_buf_unmap_attachment(entry->attachment, entry->sgt, dir);
++			dma_buf_unmap_attachment_unlocked(entry->attachment, entry->sgt, dir);
+ 		if (entry->attachment)
+ 			dma_buf_detach(bmap->dmabufs[i], entry->attachment);
+ 		if (bmap->dmabufs[i])
+@@ -553,11 +554,11 @@ static void shrink_sgt_dma_in_region(struct sg_table *sgt, u64 size, struct sg_t
+ {
+ 	u64 cur_offset = 0;
+ 	struct scatterlist *sg, *prv_sg = NULL, *cur_sg;
++	int i;
+ 
+ 	cur_sg = out->sgl;
+ 	out->nents = 0;
+-	for (sg = sgt->sgl; sg;
+-	     cur_offset += sg_dma_len(sg), sg = sg_next(sg)) {
++	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+ 		u64 remain_size = size - cur_offset;
+ 		dma_addr_t dma;
+ 		size_t len;
+@@ -579,6 +580,7 @@ static void shrink_sgt_dma_in_region(struct sg_table *sgt, u64 size, struct sg_t
+ 		}
+ 		if (remain_size <= sg_dma_len(sg))
+ 			break;
++		cur_offset += sg_dma_len(sg);
+ 	}
+ }
+ 
+@@ -610,7 +612,7 @@ static int etdev_attach_dmabuf_to_entry(struct edgetpu_dev *etdev, struct dma_bu
+ 	attachment = dma_buf_attach(dmabuf, etdev->dev);
+ 	if (IS_ERR(attachment))
+ 		return PTR_ERR(attachment);
+-	sgt = dma_buf_map_attachment(attachment, dir);
++	sgt = dma_buf_map_attachment_unlocked(attachment, dir);
+ 	if (IS_ERR(sgt)) {
+ 		ret = PTR_ERR(sgt);
+ 		goto err_detach;
+@@ -624,7 +626,7 @@ static int etdev_attach_dmabuf_to_entry(struct edgetpu_dev *etdev, struct dma_bu
+ 	return 0;
+ 
+ err_unmap:
+-	dma_buf_unmap_attachment(attachment, sgt, dir);
++	dma_buf_unmap_attachment_unlocked(attachment, sgt, dir);
+ err_detach:
+ 	dma_buf_detach(dmabuf, attachment);
+ 	entry->sgt = NULL;
+@@ -801,8 +803,10 @@ int edgetpu_map_bulk_dmabuf(struct edgetpu_device_group *group,
+ 				ret = PTR_ERR(dmabuf);
+ 				goto err_release_bmap;
+ 			}
+-			if (arg->size > dmabuf->size)
++			if (arg->size > dmabuf->size) {
++				dma_buf_put(dmabuf);
+ 				goto err_release_bmap;
++			}
+ 			bmap->dmabufs[i] = dmabuf;
+ 		}
+ 	}
+@@ -882,14 +886,15 @@ static void edgetpu_dma_fence_release(struct dma_fence *fence)
+ 	/* group might not yet be set if error at init time. */
+ 	group = etfence->group;
+ 	if (group) {
+-		mutex_lock(&group->lock);
++		spin_lock_irqsave(&group->dma_fence_list_lock, flags);
+ 		list_del(&etfence->group_list);
+-		mutex_unlock(&group->lock);
++		spin_unlock_irqrestore(&group->dma_fence_list_lock, flags);
+ 		/* Release this fence's reference on the owning group. */
+ 		edgetpu_device_group_put(group);
+ 	}
+ 
+-	kfree(etfence);
++	BUILD_BUG_ON(offsetof(struct edgetpu_dma_fence, fence) != 0);
++	dma_fence_free(fence);
+ }
+ 
+ static bool edgetpu_dma_fence_enable_signaling(struct dma_fence *fence)
+@@ -946,12 +951,14 @@ int edgetpu_sync_fence_create(struct edgetpu_device_group *group,
+ 		goto err_put_fd;
+ 	}
+ 
++	etfence->group = edgetpu_device_group_get(group);
+ 	spin_lock_irqsave(&etfence_list_lock, flags);
+ 	list_add_tail(&etfence->etfence_list, &etfence_list_head);
+ 	spin_unlock_irqrestore(&etfence_list_lock, flags);
+-	etfence->group = edgetpu_device_group_get(group);
+ 	mutex_lock(&group->lock);
++	spin_lock_irqsave(&group->dma_fence_list_lock, flags);
+ 	list_add_tail(&etfence->group_list, &group->dma_fence_list);
++	spin_unlock_irqrestore(&group->dma_fence_list_lock, flags);
+ 	mutex_unlock(&group->lock);
+ 	fd_install(fd, sync_file->file);
+ 	datap->fence = fd;
+@@ -964,24 +971,34 @@ int edgetpu_sync_fence_create(struct edgetpu_device_group *group,
+ 
+ static int _edgetpu_sync_fence_signal(struct dma_fence *fence, int errno, bool ignore_signaled)
+ {
++	unsigned long flags;
+ 	int ret;
+ 
+-	spin_lock_irq(fence->lock);
++	spin_lock_irqsave(dma_fence_spinlock(fence), flags);
+ 	/* don't signal fence twice */
+ 	if (unlikely(test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))) {
+ 		ret = ignore_signaled ? 0 : -EINVAL;
+ 		goto out_unlock;
+ 	}
+-	pr_debug("%s: %s-%s%llu-" SEQ_FMT " errno=%d\n", __func__,
+-		 fence->ops->get_driver_name(fence),
+-		 fence->ops->get_timeline_name(fence), fence->context,
+-		 fence->seqno, errno);
++	{
++		const char __rcu *drv;
++		const char __rcu *tl;
++
++		rcu_read_lock();
++		drv = dma_fence_driver_name(fence);
++		tl = dma_fence_timeline_name(fence);
++		pr_debug("%s: %s-%s%llu-" SEQ_FMT " errno=%d\n", __func__,
++			 rcu_dereference(drv), rcu_dereference(tl),
++			 fence->context, fence->seqno, errno);
++		rcu_read_unlock();
++	}
+ 	if (errno)
+ 		dma_fence_set_error(fence, errno);
+-	ret = dma_fence_signal_locked(fence);
++	dma_fence_signal_locked(fence);
++	ret = 0;
+ 
+ out_unlock:
+-	spin_unlock_irq(fence->lock);
++	spin_unlock_irqrestore(dma_fence_spinlock(fence), flags);
+ 	return ret;
+ }
+ 
+@@ -1000,6 +1017,10 @@ int edgetpu_sync_fence_signal(struct edgetpu_signal_sync_fence_data *datap)
+ 	fence = sync_file_get_fence(datap->fence);
+ 	if (!fence)
+ 		return -EINVAL;
++	if (!to_etfence(fence)) {
++		dma_fence_put(fence);
++		return -EINVAL;
++	}
+ 
+ 	ret = _edgetpu_sync_fence_signal(fence, errno, false);
+ 	dma_fence_put(fence);
+@@ -1010,21 +1031,41 @@ int edgetpu_sync_fence_signal(struct edgetpu_signal_sync_fence_data *datap)
+ void edgetpu_sync_fence_group_shutdown(struct edgetpu_device_group *group)
+ {
+ 	struct list_head *pos;
++	unsigned long flags;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&group->lock);
+-	list_for_each(pos, &group->dma_fence_list) {
+-		struct edgetpu_dma_fence *etfence =
+-			container_of(pos, struct edgetpu_dma_fence, group_list);
+-		struct dma_fence *fence = &etfence->fence;
++	spin_lock_irqsave(&group->dma_fence_list_lock, flags);
++	while (!list_empty(&group->dma_fence_list)) {
++		struct edgetpu_dma_fence *etfence;
++		struct dma_fence *fence;
++
++		pos = group->dma_fence_list.next;
++		etfence = list_entry(pos, struct edgetpu_dma_fence, group_list);
++		list_del_init(pos);
++		/* Release may already be waiting to unlink this fence. */
++		fence = dma_fence_get_rcu(&etfence->fence);
++		if (!fence)
++			continue;
++		spin_unlock_irqrestore(&group->dma_fence_list_lock, flags);
+ 
+ 		ret = _edgetpu_sync_fence_signal(fence, -EPIPE, true);
+-		if (ret)
++		if (ret) {
++			const char __rcu *drv;
++			const char __rcu *tl;
++
++			rcu_read_lock();
++			drv = dma_fence_driver_name(fence);
++			tl = dma_fence_timeline_name(fence);
+ 			etdev_warn(group->etdev, "error %d signaling fence %s-%s %llu-" SEQ_FMT,
+-				   ret, fence->ops->get_driver_name(fence),
+-				   fence->ops->get_timeline_name(fence),
++				   ret, rcu_dereference(drv), rcu_dereference(tl),
+ 				   fence->context, fence->seqno);
++			rcu_read_unlock();
++		}
++		dma_fence_put(fence);
++		spin_lock_irqsave(&group->dma_fence_list_lock, flags);
+ 	}
++	spin_unlock_irqrestore(&group->dma_fence_list_lock, flags);
+ }
+ 
+ int edgetpu_sync_fence_status(struct edgetpu_sync_fence_status *datap)
+@@ -1062,12 +1103,19 @@ int edgetpu_sync_fence_debugfs_show(struct seq_file *s, void *unused)
+ 				     etfence_list);
+ 		struct dma_fence *fence = &etfence->fence;
+ 
+-		spin_lock_irq(&etfence->lock);
++		unsigned long flags;
++		const char __rcu *drv;
++		const char __rcu *tl;
++
++		spin_lock_irqsave(&etfence->lock, flags);
++		rcu_read_lock();
++		drv = dma_fence_driver_name(fence);
++		tl = dma_fence_timeline_name(fence);
+ 		seq_printf(s, "%s-%s %llu-" SEQ_FMT " %s",
+-			   fence->ops->get_driver_name(fence),
+-			   fence->ops->get_timeline_name(fence),
++			   rcu_dereference(drv), rcu_dereference(tl),
+ 			   fence->context, fence->seqno,
+ 			   sync_status_str(dma_fence_get_status_locked(fence)));
++		rcu_read_unlock();
+ 
+ 		if (test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags)) {
+ 			struct timespec64 ts64 =
+@@ -1080,7 +1128,7 @@ int edgetpu_sync_fence_debugfs_show(struct seq_file *s, void *unused)
+ 		if (fence->error)
+ 			seq_printf(s, " err=%d", fence->error);
+ 		seq_printf(s, " group=%u\n", etfence->group->workload_id);
+-		spin_unlock_irq(&etfence->lock);
++		spin_unlock_irqrestore(&etfence->lock, flags);
+ 	}
+ 
+ 	spin_unlock_irq(&etfence_list_lock);
+@@ -1088,5 +1136,5 @@ int edgetpu_sync_fence_debugfs_show(struct seq_file *s, void *unused)
+ }
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,16,0)
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+ #endif
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-domain-pool.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-domain-pool.c
+index 48a9fbe43bf3..0c9bb672fd27 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-domain-pool.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-domain-pool.c
+@@ -35,12 +35,12 @@ int edgetpu_domain_pool_init(struct edgetpu_dev *etdev, struct edgetpu_domain_po
+ 		return -ENOMEM;
+ 	}
+ 	for (i = 0; i < size; i++) {
+-		domain = iommu_domain_alloc(pool->etdev->dev->bus);
+-		if (!domain) {
++		domain = iommu_paging_domain_alloc(pool->etdev->dev);
++		if (IS_ERR(domain)) {
+ 			etdev_err(pool->etdev, "Failed to allocate iommu domain %d of %u\n", i + 1,
+ 				  size);
+ 			edgetpu_domain_pool_destroy(pool);
+-			return -ENOMEM;
++			return PTR_ERR(domain);
+ 		}
+ 		pool->array[i] = domain;
+ 	}
+@@ -65,8 +65,11 @@ struct iommu_domain *edgetpu_domain_pool_alloc(struct edgetpu_domain_pool *pool)
+ {
+ 	int id;
+ 
+-	if (!pool->size)
+-		return iommu_domain_alloc(pool->etdev->dev->bus);
++	if (!pool->size) {
++		struct iommu_domain *domain = iommu_paging_domain_alloc(pool->etdev->dev);
++
++		return IS_ERR(domain) ? NULL : domain;
++	}
+ 
+ 	id = ida_alloc_max(&pool->idp, pool->size - 1, GFP_KERNEL);
+ 
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-fs.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-fs.c
+index a7b193e347c6..d99ff1b9b123 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-fs.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-fs.c
+@@ -145,6 +145,7 @@ edgetpu_ioctl_set_perdie_eventfd(struct edgetpu_client *client,
+ {
+ 	struct edgetpu_dev *etdev = client->etdev;
+ 	struct edgetpu_event_register eventreg;
++	int ret;
+ 
+ 	if (copy_from_user(&eventreg, argp, sizeof(eventreg)))
+ 		return -EFAULT;
+@@ -152,18 +153,22 @@ edgetpu_ioctl_set_perdie_eventfd(struct edgetpu_client *client,
+ 	if (perdie_event_id_to_num(eventreg.event_id) >=
+ 	    EDGETPU_NUM_PERDIE_EVENTS)
+ 		return -EINVAL;
+-	client->perdie_events |= 1 << perdie_event_id_to_num(eventreg.event_id);
+ 
+ 	switch (eventreg.event_id) {
+ 	case EDGETPU_PERDIE_EVENT_LOGS_AVAILABLE:
+-		return edgetpu_telemetry_set_event(etdev, EDGETPU_TELEMETRY_LOG,
+-						   eventreg.eventfd);
++		ret = edgetpu_telemetry_set_event(etdev, EDGETPU_TELEMETRY_LOG,
++						  eventreg.eventfd);
++		break;
+ 	case EDGETPU_PERDIE_EVENT_TRACES_AVAILABLE:
+-		return edgetpu_telemetry_set_event(
++		ret = edgetpu_telemetry_set_event(
+ 			etdev, EDGETPU_TELEMETRY_TRACE, eventreg.eventfd);
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
++	if (!ret)
++		client->perdie_events |= 1 << perdie_event_id_to_num(eventreg.event_id);
++	return ret;
+ }
+ 
+ static int edgetpu_ioctl_unset_perdie_eventfd(struct edgetpu_client *client,
+@@ -203,8 +208,10 @@ static int edgetpu_ioctl_finalize_group(struct edgetpu_client *client)
+ 
+ 	LOCK(client);
+ 	group = client->group;
+-	if (!group || !edgetpu_device_group_is_leader(group, client))
++	if (!group || !edgetpu_device_group_is_leader(group, client)) {
++		ret = -EINVAL;
+ 		goto out_unlock;
++	}
+ 
+ 	/*
+ 	 * Hold the wakelock since we need to decide whether VII should be
+@@ -1261,11 +1268,7 @@ int __init edgetpu_fs_init(void)
+ {
+ 	int ret;
+ 
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
+-	edgetpu_class = class_create("edgetpu");
+-#else
+ 	edgetpu_class = class_create("edgetpu");
+-#endif
+ 	if (IS_ERR(edgetpu_class)) {
+ 		pr_err(DRIVER_NAME " error creating edgetpu class: %ld\n",
+ 		       PTR_ERR(edgetpu_class));
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-kci.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-kci.c
+index 104946175b13..3c4f2c148a6f 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-kci.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-kci.c
+@@ -219,7 +219,10 @@ static void edgetpu_kci_consume_wait_list(
+ 		if (cur->resp->seq > resp->seq)
+ 			break;
+ 		if (cur->resp->seq == resp->seq) {
+-			memcpy(cur->resp, resp, sizeof(*resp));
++			cur->resp->seq = resp->seq;
++			cur->resp->code = resp->code;
++			cur->resp->retval = resp->retval;
++			smp_store_release(&cur->resp->status, KCI_STATUS_OK);
+ 			list_del(&cur->list);
+ 			kfree(cur);
+ 			break;
+@@ -327,7 +330,8 @@ static struct edgetpu_kci_response_element *edgetpu_kci_fetch_responses(
+ 		}
+ 		head = circular_queue_inc(head, count, size);
+ 	}
+-	edgetpu_mailbox_inc_resp_queue_head(kci->mailbox, total);
++	if (total)
++		edgetpu_mailbox_inc_resp_queue_head(kci->mailbox, total);
+ 
+ 	spin_unlock(&kci->resp_queue_lock);
+ 	/*
+@@ -360,14 +364,14 @@ static void edgetpu_kci_consume_responses_work(struct work_struct *work)
+ 
+ 	/* fetch responses and bump RESP_QUEUE_HEAD */
+ 	responses = edgetpu_kci_fetch_responses(kci, &count);
+-	if (count == 0)
+-		return;
+ 	if (IS_ERR(responses)) {
+ 		etdev_err(mailbox->etdev,
+ 			  "KCI failed on fetching responses: %ld",
+ 			  PTR_ERR(responses));
+ 		return;
+ 	}
++	if (count == 0)
++		return;
+ 
+ 	for (i = 0; i < count; i++)
+ 		edgetpu_kci_handle_response(kci, &responses[i]);
+@@ -385,6 +389,7 @@ edgetpu_kci_fetch_one_response(struct edgetpu_kci *kci,
+ {
+ 	u32 head;
+ 	u32 tail;
++	const u32 size = kci->mailbox->resp_queue_size;
+ 	const struct edgetpu_kci_response_element *queue = kci->resp_queue;
+ 
+ 	if (!spin_trylock(&kci->resp_queue_lock))
+@@ -392,6 +397,14 @@ edgetpu_kci_fetch_one_response(struct edgetpu_kci *kci,
+ 
+ 	head = kci->mailbox->resp_queue_head;
+ 	tail = EDGETPU_MAILBOX_RESP_QUEUE_READ_SYNC(kci->mailbox, tail);
++	if (unlikely(tail & ~CIRCULAR_QUEUE_VALID_MASK ||
++		     CIRCULAR_QUEUE_REAL_INDEX(tail) >= size)) {
++		etdev_err_ratelimited(
++			kci->mailbox->etdev,
++			"Invalid response queue tail: %#x\n", tail);
++		spin_unlock(&kci->resp_queue_lock);
++		return 0;
++	}
+ 	/* queue empty */
+ 	if (head == tail) {
+ 		spin_unlock(&kci->resp_queue_lock);
+@@ -713,7 +726,7 @@ static int edgetpu_kci_send_cmd_return_resp(
+ 		return 0;
+ 
+ 	ret = wait_event_timeout(kci->wait_list_waitq,
+-				 resp->status != KCI_STATUS_WAITING_RESPONSE,
++				 smp_load_acquire(&resp->status) != KCI_STATUS_WAITING_RESPONSE,
+ 				 msecs_to_jiffies(KCI_TIMEOUT));
+ 	if (!ret) {
+ 		etdev_dbg(kci->mailbox->etdev, "%s: event wait timeout",
+@@ -721,9 +734,9 @@ static int edgetpu_kci_send_cmd_return_resp(
+ 		edgetpu_kci_del_wait_resp(kci, resp);
+ 		return -ETIMEDOUT;
+ 	}
+-	if (resp->status != KCI_STATUS_OK) {
++	if (smp_load_acquire(&resp->status) != KCI_STATUS_OK) {
+ 		etdev_err(kci->mailbox->etdev, "KCI cmd %u response status %u",
+-			  cmd->code, resp->status);
++			  cmd->code, READ_ONCE(resp->status));
+ 		return -ENOMSG;
+ 	}
+ 
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-mailbox.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-mailbox.c
+index ad9ca2f172bc..25f9fd0f629a 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-mailbox.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/edgetpu-mailbox.c
+@@ -82,7 +82,10 @@ edgetpu_mailbox_create_locked(struct edgetpu_mailbox_manager *mgr, uint index)
+ 	return mailbox;
+ }
+ 
+-/* Caller must hold @mgr->mailboxes_lock. */
++/*
++ * Detaches @mailbox from @mgr->mailboxes.
++ * Caller must hold @mgr->mailboxes_lock.
++ */
+ static int edgetpu_mailbox_remove_locked(struct edgetpu_mailbox_manager *mgr,
+ 					 struct edgetpu_mailbox *mailbox)
+ {
+@@ -93,10 +96,6 @@ static int edgetpu_mailbox_remove_locked(struct edgetpu_mailbox_manager *mgr,
+ 	}
+ 
+ 	mgr->mailboxes[mailbox->mailbox_id] = NULL;
+-	/* KCI mailbox is a special case */
+-	if (mailbox->mailbox_id == KERNEL_MAILBOX_INDEX)
+-		edgetpu_kci_release(mgr->etdev, mailbox->internal.kci);
+-	kfree(mailbox);
+ 	return 0;
+ }
+ 
+@@ -367,8 +366,14 @@ int edgetpu_mailbox_remove(struct edgetpu_mailbox_manager *mgr, struct edgetpu_m
+ 	write_lock_irqsave(&mgr->mailboxes_lock, flags);
+ 	ret = edgetpu_mailbox_remove_locked(mgr, mailbox);
+ 	write_unlock_irqrestore(&mgr->mailboxes_lock, flags);
++	if (ret)
++		return ret;
+ 
+-	return ret;
++	/* KCI mailbox is a special case */
++	if (mailbox->mailbox_id == KERNEL_MAILBOX_INDEX)
++		edgetpu_kci_release(mgr->etdev, mailbox->internal.kci);
++	kfree(mailbox);
++	return 0;
+ }
+ 
+ /*
+@@ -479,11 +484,11 @@ void edgetpu_mailbox_remove_vii(struct edgetpu_vii *vii)
+ 	struct edgetpu_dev *etdev;
+ 
+ 	etdev = vii->etdev;
++	if (vii->mailbox && !vii->mailbox->internal.group->dev_inaccessible)
++		edgetpu_mailbox_disable(vii->mailbox);
+ 	edgetpu_mailbox_free_queue(etdev, vii->mailbox, &vii->cmd_queue_mem);
+ 	edgetpu_mailbox_free_queue(etdev, vii->mailbox, &vii->resp_queue_mem);
+ 	if (vii->mailbox) {
+-		if (!vii->mailbox->internal.group->dev_inaccessible)
+-			edgetpu_mailbox_disable(vii->mailbox);
+ 		edgetpu_device_group_put(vii->mailbox->internal.group);
+ 		edgetpu_mailbox_remove(etdev->mailbox_manager, vii->mailbox);
+ 		vii->mailbox = NULL;
+@@ -985,10 +990,13 @@ static int edgetpu_mailbox_external_alloc(struct edgetpu_device_group *group,
+ 	group->ext_mailbox = ext_mailbox;
+ 	return 0;
+ release:
++	write_unlock_irqrestore(&mgr->mailboxes_lock, flags);
+ 	while (j--)
+-		edgetpu_mailbox_remove_locked(mgr, ext_mailbox->descriptors[j].mailbox);
++		edgetpu_mailbox_remove(mgr, ext_mailbox->descriptors[j].mailbox);
++	goto free;
+ unlock:
+ 	write_unlock_irqrestore(&mgr->mailboxes_lock, flags);
++free:
+ 	kfree(ext_mailbox->descriptors);
+ 	kfree(ext_mailbox);
+ 	return ret;
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c
+index 5e88ef56a9b6..20d45fe96b17 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-pm.c
+@@ -67,11 +67,10 @@ static int mobile_pwr_state_init(struct device *dev)
+ 	curr_state = exynos_acpm_get_rate(TPU_ACPM_DOMAIN, 0);
+ 
+ 	if (curr_state > TPU_OFF) {
+-		ret = pm_runtime_get_sync(dev);
++		ret = pm_runtime_resume_and_get(dev);
+ 		if (ret) {
+-			pm_runtime_put_noidle(dev);
+ 			pm_runtime_disable(dev);
+-			dev_err(dev, "pm_runtime_get_sync returned %d\n", ret);
++			dev_err(dev, "pm_runtime_resume_and_get returned %d\n", ret);
+ 			return ret;
+ 		}
+ 	}
+@@ -233,6 +232,7 @@ static int mobile_pwr_state_set_locked(struct edgetpu_mobile_platform_dev *etmde
+ {
+ 	int ret;
+ 	int curr_state;
++	bool got_pm = false;
+ 	struct edgetpu_dev *etdev = &etmdev->edgetpu_dev;
+ 	struct edgetpu_mobile_platform_pwr *platform_pwr = &etmdev->platform_pwr;
+ 	struct device *dev = etdev->dev;
+@@ -242,18 +242,19 @@ static int mobile_pwr_state_set_locked(struct edgetpu_mobile_platform_dev *etmde
+ 	dev_dbg(dev, "Power state %d -> %llu\n", curr_state, val);
+ 
+ 	if (curr_state == TPU_OFF && val > TPU_OFF) {
+-		ret = pm_runtime_get_sync(dev);
++		ret = pm_runtime_resume_and_get(dev);
+ 		if (ret) {
+-			pm_runtime_put_noidle(dev);
+-			dev_err(dev, "pm_runtime_get_sync returned %d\n", ret);
++			dev_err(dev, "pm_runtime_resume_and_get returned %d\n", ret);
+ 			return ret;
+ 		}
++		got_pm = true;
+ 	}
+ 
+ 	ret = platform_pwr->acpm_set_rate(TPU_ACPM_DOMAIN, (unsigned long)val);
+ 	if (ret) {
+ 		dev_err(dev, "error setting tpu state: %d\n", ret);
+-		pm_runtime_put_sync(dev);
++		if (got_pm)
++			pm_runtime_put_sync(dev);
+ 		return ret;
+ 	}
+ 
+@@ -465,8 +466,14 @@ static int mobile_power_up(struct edgetpu_pm *etpm)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (platform_pwr->lpm_up)
+-		platform_pwr->lpm_up(etdev);
++	if (platform_pwr->lpm_up) {
++		ret = platform_pwr->lpm_up(etdev);
++		if (ret) {
++			etdev_err(etdev, "LPM up failed: %d\n", ret);
++			mobile_power_down(etpm);
++			return ret;
++		}
++	}
+ 
+ 	edgetpu_chip_init(etdev);
+ 
+diff --git a/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-thermal.c b/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-thermal.c
+index fa25a024808e..f925dcb84725 100644
+--- a/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-thermal.c
++++ b/google-modules/edgetpu/janeiro/drivers/edgetpu/mobile-thermal.c
+@@ -25,6 +25,10 @@
+ #include "edgetpu-thermal.h"
+ #include "mobile-pm.h"
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0) && IS_ENABLED(CONFIG_THERMAL)
++void thermal_cdev_update(struct thermal_cooling_device *cdev);
++#endif
++
+ #define MAX_NUM_TPU_STATES 10
+ #define OF_DATA_NUM_MAX (MAX_NUM_TPU_STATES * 2)
+ static struct edgetpu_state_pwr state_pwr_map[MAX_NUM_TPU_STATES] = {0};
+@@ -327,10 +331,8 @@ static ssize_t user_vote_store(struct device *dev, struct device_attribute *attr
+ 	cdev->updated = false;
+ 	mutex_unlock(&cdev->lock);
+ 
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
++#if IS_ENABLED(CONFIG_THERMAL)
+ 	thermal_cdev_update(cdev);
+-#elif IS_ENABLED(CONFIG_THERMAL)
+-	dev_err(dev, "Thermal update not implemented");
+ #endif
+ 
+ 	return count;
+@@ -371,7 +373,7 @@ static int tpu_thermal_cooling_register(struct edgetpu_thermal *thermal, char *t
+ 		dev_warn(thermal->dev, "failed to find cooling node\n");
+ 	/* Initialize the cooling state as 0, means "no cooling" */
+ 	thermal->cooling_state = 0;
+-	thermal->cdev = thermal_of_cooling_device_register(cooling_node, type, thermal,
++	thermal->cdev = thermal_of_cooling_device_register(cooling_node, 0, type, thermal,
+ 							   &edgetpu_cooling_ops);
+ 	if (IS_ERR(thermal->cdev))
+ 		return PTR_ERR(thermal->cdev);
+diff --git a/google-modules/gxp/gs201/amalthea-platform.c b/google-modules/gxp/gs201/amalthea-platform.c
+index e37774d17828..53bda467ec46 100644
+--- a/google-modules/gxp/gs201/amalthea-platform.c
++++ b/google-modules/gxp/gs201/amalthea-platform.c
+@@ -45,7 +45,7 @@ MODULE_DEVICE_TABLE(of, gxp_of_match);
+ 
+ static struct platform_driver gxp_platform_driver = {
+ 	.probe = gxp_platform_probe,
+-	.remove_new = gxp_common_platform_remove,
++	.remove = gxp_common_platform_remove,
+ 	.driver = {
+ 			.name = GXP_DRIVER_NAME,
+ 			.of_match_table = of_match_ptr(gxp_of_match),
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c
+index d171a1238aaa..67efe8ad5120 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c
+@@ -13,6 +13,7 @@
+ #include <linux/file.h>
+ #include <linux/ktime.h>
+ #include <linux/list.h>
++#include <linux/rcupdate.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+@@ -44,15 +45,16 @@ int gcip_signal_dma_fence_with_status(struct dma_fence *fence, int error, bool i
+ 	 * This loop will be executed exactly once for cur == @fence, if @fence is not an array.
+ 	 */
+ 	dma_fence_unwrap_for_each(cur, &iter, fence) {
+-		spin_lock_irqsave(cur->lock, flags);
++		spin_lock_irqsave(dma_fence_spinlock(cur), flags);
+ 		/* don't signal fence twice */
+ 		if (unlikely(test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &cur->flags)))
+ 			goto cont_unlock;
+ 		if (error)
+ 			dma_fence_set_error(cur, error);
+-		ret = dma_fence_signal_locked(cur);
++		dma_fence_signal_locked(cur);
++		ret = 0;
+ cont_unlock:
+-		spin_unlock_irqrestore(cur->lock, flags);
++		spin_unlock_irqrestore(dma_fence_spinlock(cur), flags);
+ 	}
+ 
+ 	return ret;
+@@ -191,9 +193,19 @@ void gcip_dma_fence_show(struct gcip_dma_fence *gfence, struct seq_file *s)
+ 
+ 	spin_lock_irq(&gfence->lock);
+ 
+-	seq_printf(s, "%s-%s %llu-%llu %s", fence->ops->get_driver_name(fence),
+-		   fence->ops->get_timeline_name(fence), fence->context, fence->seqno,
+-		   sync_status_str(dma_fence_get_status_locked(fence)));
++	{
++		const char __rcu *drv;
++		const char __rcu *tl;
++
++		rcu_read_lock();
++		drv = dma_fence_driver_name(fence);
++		tl = dma_fence_timeline_name(fence);
++		seq_printf(s, "%s-%s %llu-%llu %s",
++			   rcu_dereference(drv), rcu_dereference(tl),
++			   fence->context, fence->seqno,
++			   sync_status_str(dma_fence_get_status_locked(fence)));
++		rcu_read_unlock();
++	}
+ 
+ 	if (test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags)) {
+ 		struct timespec64 ts = ktime_to_timespec64(fence->timestamp);
+@@ -242,6 +254,8 @@ struct dma_fence *gcip_dma_fence_merge_fences(int num_fences, struct dma_fence *
+ 			timestamp = dma_fence_timestamp(fences[i]);
+ 			dma_fence_put(array);
+ 			array = dma_fence_allocate_private_stub(timestamp);
++			if (!array)
++				return ERR_PTR(-ENOMEM);
+ 			array->error = error;
+ 			break;
+ 		}
+@@ -256,7 +270,7 @@ struct dma_fence *gcip_dma_fence_merge_fds(int num_fences, int *fence_fds)
+ 	struct dma_fence *result;
+ 	int i;
+ 
+-	if (!num_fences)
++	if (num_fences <= 0)
+ 		return ERR_PTR(-EINVAL);
+ 
+ 	fences = kcalloc(num_fences, sizeof(*fences), GFP_KERNEL);
+@@ -283,27 +297,34 @@ struct dma_fence *gcip_dma_fence_merge_fds(int num_fences, int *fence_fds)
+ void gcip_dma_fence_array_disable_signaling(struct dma_fence *fence)
+ {
+ 	struct dma_fence_array *array = container_of(fence, struct dma_fence_array, base);
+-	struct dma_fence_array_cb *cb = (void *)(&array[1]);
++	struct dma_fence_array_cb *cb = array->callbacks;
+ 	unsigned long flags;
++	unsigned int num_put = 0;
+ 	int i;
+ 
+ 	if (!dma_fence_is_array(fence))
+ 		return;
+ 
+-	spin_lock_irqsave(fence->lock, flags);
++	spin_lock_irqsave(dma_fence_spinlock(fence), flags);
+ 
+ 	if (!test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &fence->flags))
+ 		goto out;
+ 
+ 	for (i = 0; i < array->num_fences; ++i) {
+ 		if (dma_fence_remove_callback(array->fences[i], &cb[i].cb))
+-			dma_fence_put(&array->base);
++			num_put++;
+ 	}
+ 
++	/* Restore pending count and drop refs after unlocking. */
++	if (num_put)
++		atomic_add(num_put, &array->num_pending);
+ 	clear_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &fence->flags);
+ 
+ out:
+-	spin_unlock_irqrestore(fence->lock, flags);
++	spin_unlock_irqrestore(dma_fence_spinlock(fence), flags);
++
++	while (num_put--)
++		dma_fence_put(&array->base);
+ }
+ 
+ EXPORT_SYMBOL(gcip_signal_dma_fence_with_status);
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-domain-pool.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-domain-pool.c
+index 97683823321b..7b0650ff645e 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-domain-pool.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-domain-pool.c
+@@ -39,12 +39,12 @@ int gcip_domain_pool_init(struct device *dev, struct gcip_domain_pool *pool, uns
+ 		return -ENOMEM;
+ 	}
+ 	for (i = 0; i < size; i++) {
+-		domain = iommu_domain_alloc(dev->bus);
+-		if (!domain) {
++		domain = iommu_paging_domain_alloc(dev);
++		if (IS_ERR(domain)) {
+ 			dev_err(pool->dev, "Failed to allocate iommu domain %d of %u\n", i + 1,
+ 				size);
+ 			gcip_domain_pool_destroy(pool);
+-			return -ENOMEM;
++			return PTR_ERR(domain);
+ 		}
+ 
+ 		pool->array[i] = domain;
+@@ -62,8 +62,8 @@ struct iommu_domain *gcip_domain_pool_alloc(struct gcip_domain_pool *pool)
+ 		if (!ddomain)
+ 			return NULL;
+ 
+-		ddomain->domain = iommu_domain_alloc(pool->dev->bus);
+-		if (!ddomain->domain) {
++		ddomain->domain = iommu_paging_domain_alloc(pool->dev);
++		if (IS_ERR(ddomain->domain)) {
+ 			vfree(ddomain);
+ 			return NULL;
+ 		}
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-iommu.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-iommu.c
+index ec40e125f2ed..0b0e427d098a 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-iommu.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-iommu.c
+@@ -16,6 +16,7 @@
+ #include <linux/limits.h>
+ #include <linux/log2.h>
+ #include <linux/math.h>
++#include <linux/mm.h>
+ #include <linux/of.h>
+ #include <linux/scatterlist.h>
+ #include <linux/sched/mm.h>
+@@ -514,7 +515,7 @@ static void gcip_iommu_mapping_unmap_buffer(struct gcip_iommu_mapping *mapping)
+ 	for_each_sg_page(sgt->sgl, &sg_iter, sgt->orig_nents, 0) {
+ 		page = sg_page_iter_page(&sg_iter);
+ 		if (dir == DMA_FROM_DEVICE || dir == DMA_BIDIRECTIONAL)
+-			set_page_dirty(page);
++			set_page_dirty_lock(page);
+ 
+ 		unpin_user_page(page);
+ 		num_pages++;
+@@ -919,9 +920,7 @@ static unsigned int gcip_iommu_get_gup_flags(u64 host_addr, struct device *dev)
+ 	unsigned int gup_flags;
+ 
+ 	mmap_read_lock(current->mm);
+-	vma = vma_lookup(current->mm, host_addr & PAGE_MASK);
+-	mmap_read_unlock(current->mm);
+-
++	vma = vma_lookup(current->mm, untagged_addr(host_addr) & PAGE_MASK);
+ 	if (!vma) {
+ 		dev_dbg(dev, "unable to find address in VMA, assuming buffer writable");
+ 		gup_flags = FOLL_LONGTERM | FOLL_WRITE;
+@@ -930,6 +929,7 @@ static unsigned int gcip_iommu_get_gup_flags(u64 host_addr, struct device *dev)
+ 	} else {
+ 		gup_flags = FOLL_LONGTERM;
+ 	}
++	mmap_read_unlock(current->mm);
+ 
+ 	return gup_flags;
+ }
+@@ -1093,6 +1093,8 @@ gcip_iommu_domain_map_dma_buf_sgt(struct gcip_iommu_domain *domain, struct dma_b
+ 	if (domain->default_domain) {
+ 		mapping->sgt = sgt;
+ 		mapping->device_address = sg_dma_address(sgt->sgl);
++		mapping->gcip_map_flags = gcip_map_flags;
++		mapping->dir = GCIP_MAP_FLAGS_GET_DMA_DIRECTION(gcip_map_flags);
+ 		sync_sg_if_needed(domain->dev, sgt, gcip_map_flags, true);
+ 		return mapping;
+ 	}
+@@ -1245,7 +1247,7 @@ struct gcip_iommu_mapping *gcip_iommu_domain_map_dma_buf_to_iova(struct gcip_iom
+ 	attachment = dma_buf_attach(dmabuf, dev);
+ 	if (IS_ERR(attachment)) {
+ 		dev_err(dev, "Failed to attach dma-buf (ret=%ld, name=%s)\n", PTR_ERR(attachment),
+-			dmabuf->name);
++			dmabuf->exp_name);
+ 		return ERR_CAST(attachment);
+ 	}
+ 
+@@ -1256,7 +1258,7 @@ struct gcip_iommu_mapping *gcip_iommu_domain_map_dma_buf_to_iova(struct gcip_iom
+ 	if (IS_ERR(sgt)) {
+ 		ret = PTR_ERR(sgt);
+ 		dev_err(dev, "Failed to get sgt from attachment (ret=%d, name=%s, size=%lu)\n", ret,
+-			dmabuf->name, dmabuf->size);
++			dmabuf->exp_name, dmabuf->size);
+ 		goto err_map_attachment;
+ 	}
+ 
+@@ -1369,5 +1371,6 @@ EXPORT_SYMBOL(gcip_iommu_free_iova);
+ EXPORT_SYMBOL(gcip_iommu_map);
+ EXPORT_SYMBOL(gcip_iommu_unmap);
+ 
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_LICENSE("GPL v2");
++MODULE_DESCRIPTION("Google common IP accelerator support");
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-kci.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-kci.c
+index ba4897831b05..d84ed906ed49 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-kci.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-kci.c
+@@ -94,24 +94,25 @@ static void gcip_kci_inc_resp_queue_head(struct gcip_mailbox *mailbox, u32 inc)
+ 	kci->ops->inc_resp_queue_head(kci, inc);
+ }
+ 
+-static int gcip_kci_acquire_resp_queue_lock(struct gcip_mailbox *mailbox, bool try, bool *atomic)
++static int gcip_kci_acquire_resp_queue_lock(struct gcip_mailbox *mailbox, bool try, bool *atomic,
++					    unsigned long *flags)
+ {
+ 	struct gcip_kci *kci = gcip_mailbox_get_data(mailbox);
+ 
+ 	*atomic = true;
+ 
+ 	if (try)
+-		return spin_trylock_irqsave(&kci->resp_queue_lock, kci->resp_queue_lock_flags);
++		return spin_trylock_irqsave(&kci->resp_queue_lock, *flags);
+ 
+-	spin_lock_irqsave(&kci->resp_queue_lock, kci->resp_queue_lock_flags);
++	spin_lock_irqsave(&kci->resp_queue_lock, *flags);
+ 	return 1;
+ }
+ 
+-static void gcip_kci_release_resp_queue_lock(struct gcip_mailbox *mailbox)
++static void gcip_kci_release_resp_queue_lock(struct gcip_mailbox *mailbox, unsigned long flags)
+ {
+ 	struct gcip_kci *kci = gcip_mailbox_get_data(mailbox);
+ 
+-	spin_unlock_irqrestore(&kci->resp_queue_lock, kci->resp_queue_lock_flags);
++	spin_unlock_irqrestore(&kci->resp_queue_lock, flags);
+ }
+ 
+ static u64 gcip_kci_get_resp_elem_seq(struct gcip_mailbox *mailbox, void *resp)
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-mailbox.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-mailbox.c
+index 762da45c27b5..6fc9f488283b 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-mailbox.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-mailbox.c
+@@ -39,9 +39,9 @@
+ #define GET_RESP_QUEUE_HEAD() mailbox->ops->get_resp_queue_head(mailbox)
+ #define INC_RESP_QUEUE_HEAD(inc) mailbox->ops->inc_resp_queue_head(mailbox, inc)
+ #define GET_RESP_QUEUE_TAIL() mailbox->ops->get_resp_queue_tail(mailbox)
+-#define ACQUIRE_RESP_QUEUE_LOCK(try, atomic)                                                       \
+-	mailbox->ops->acquire_resp_queue_lock(mailbox, try, atomic)
+-#define RELEASE_RESP_QUEUE_LOCK() mailbox->ops->release_resp_queue_lock(mailbox)
++#define ACQUIRE_RESP_QUEUE_LOCK(try, atomic, flags)                                                \
++	mailbox->ops->acquire_resp_queue_lock(mailbox, try, atomic, flags)
++#define RELEASE_RESP_QUEUE_LOCK(flags) mailbox->ops->release_resp_queue_lock(mailbox, flags)
+ 
+ #define GET_RESP_ELEM_SEQ(resp) mailbox->ops->get_resp_elem_seq(mailbox, resp)
+ #define SET_RESP_ELEM_SEQ(resp, seq) mailbox->ops->set_resp_elem_seq(mailbox, resp, seq)
+@@ -256,8 +256,8 @@ static void gcip_mailbox_handle_response(struct gcip_mailbox *mailbox, void *res
+ 	list_for_each_entry_safe (cur, nxt, &mailbox->wait_list, list) {
+ 		if (!does_response_match_waiter(mailbox, resp, cur->async_resp->resp))
+ 			continue;
+-		cur->async_resp->status = GCIP_MAILBOX_STATUS_OK;
+ 		memcpy(cur->async_resp->resp, resp, mailbox->resp_elem_size);
++		smp_store_release(&cur->async_resp->status, GCIP_MAILBOX_STATUS_OK);
+ 		list_del(&cur->list);
+ 		awaiter = cur->awaiter;
+ 		if (awaiter) {
+@@ -321,10 +321,11 @@ static void *gcip_mailbox_fetch_responses(struct gcip_mailbox *mailbox, u32 *tot
+ 	const u32 elem_size = mailbox->resp_elem_size;
+ 	void *ret = NULL; /* Array of responses. */
+ 	void *prev_ptr = NULL; /* Temporary pointer to realloc ret. */
++	unsigned long flags;
+ 	bool atomic = false;
+ 
+ 	/* The block is off or someone is working on consuming - we can leave early. */
+-	if (IS_BLOCK_OFF() || !ACQUIRE_RESP_QUEUE_LOCK(trylock, &atomic))
++	if (IS_BLOCK_OFF() || !ACQUIRE_RESP_QUEUE_LOCK(trylock, &atomic, &flags))
+ 		goto out;
+ 
+ 	head = GET_RESP_QUEUE_HEAD();
+@@ -370,9 +371,10 @@ static void *gcip_mailbox_fetch_responses(struct gcip_mailbox *mailbox, u32 *tot
+ 		}
+ 		head = gcip_circ_queue_inc(head, count, size, wrap_bit);
+ 	}
+-	INC_RESP_QUEUE_HEAD(total);
++	if (total)
++		INC_RESP_QUEUE_HEAD(total);
+ 
+-	RELEASE_RESP_QUEUE_LOCK();
++	RELEASE_RESP_QUEUE_LOCK(flags);
+ 
+ 	if (mailbox->ops->after_fetch_resps)
+ 		mailbox->ops->after_fetch_resps(mailbox, total);
+@@ -386,16 +388,17 @@ static int gcip_mailbox_fetch_one_response(struct gcip_mailbox *mailbox, void *r
+ {
+ 	u32 head;
+ 	u32 tail;
++	unsigned long flags;
+ 	bool atomic;
+ 
+-	if (IS_BLOCK_OFF() || !ACQUIRE_RESP_QUEUE_LOCK(true, &atomic))
++	if (IS_BLOCK_OFF() || !ACQUIRE_RESP_QUEUE_LOCK(true, &atomic, &flags))
+ 		return 0;
+ 
+ 	head = GET_RESP_QUEUE_HEAD();
+ 	tail = GET_RESP_QUEUE_TAIL();
+ 	/* Queue empty. */
+ 	if (head == tail) {
+-		RELEASE_RESP_QUEUE_LOCK();
++		RELEASE_RESP_QUEUE_LOCK(flags);
+ 		return 0;
+ 	}
+ 
+@@ -405,7 +408,7 @@ static int gcip_mailbox_fetch_one_response(struct gcip_mailbox *mailbox, void *r
+ 	       mailbox->resp_elem_size);
+ 	INC_RESP_QUEUE_HEAD(1);
+ 
+-	RELEASE_RESP_QUEUE_LOCK();
++	RELEASE_RESP_QUEUE_LOCK(flags);
+ 
+ 	if (mailbox->ops->after_fetch_resps)
+ 		mailbox->ops->after_fetch_resps(mailbox, 1);
+@@ -587,13 +590,13 @@ static void gcip_mailbox_do_consume_responses(struct gcip_mailbox *mailbox, bool
+ 
+ 	/* Fetches responses and bumps resp_queue head. */
+ 	responses = gcip_mailbox_fetch_responses(mailbox, &count, trylock);
+-	if (count == 0)
+-		return;
+ 	if (IS_ERR(responses)) {
+ 		dev_err(mailbox->dev, "GCIP mailbox failed on fetching responses: %ld",
+ 			PTR_ERR(responses));
+ 		return;
+ 	}
++	if (count == 0)
++		return;
+ 
+ 	for (i = 0; i < count; i++)
+ 		gcip_mailbox_handle_response(mailbox, responses + mailbox->resp_elem_size * i);
+@@ -632,7 +635,7 @@ int gcip_mailbox_send_cmd(struct gcip_mailbox *mailbox, void *cmd, void *resp,
+ 		return 0;
+ 
+ 	ret = wait_event_timeout(mailbox->wait_list_waitq,
+-				 async_resp.status != GCIP_MAILBOX_STATUS_WAITING_RESPONSE,
++				 smp_load_acquire(&async_resp.status) != GCIP_MAILBOX_STATUS_WAITING_RESPONSE,
+ 				 msecs_to_jiffies(mailbox->timeout));
+ 	if (!ret) {
+ 		dev_dbg(mailbox->dev, "event wait timeout");
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c
+index 71045223f73c..35bbc0b0d681 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-resource-accessor.c
+@@ -269,7 +269,7 @@ struct gcip_resource_accessor *gcip_resource_accessor_create(struct device *dev,
+ /* No need to release resource lists since those memories are device managed. */
+ void gcip_resource_accessor_destroy(struct gcip_resource_accessor *accessor)
+ {
+-	debugfs_remove(debugfs_lookup(RESOURCE_ACCESSOR, accessor->dentry));
++	debugfs_lookup_and_remove(RESOURCE_ACCESSOR, accessor->dentry);
+ }
+ 
+ int gcip_register_accessible_resource(struct gcip_resource_accessor *accessor,
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
+index e0ef79868fe3..781912eca8f2 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
+@@ -396,15 +396,17 @@ static int gcip_thermal_cooling_register(struct gcip_thermal *thermal, const cha
+ 		dev_warn(thermal->dev, "Failed to find thermal cooling node: %s\n",
+ 			 node_name ? node_name : "");
+ 
+-	thermal->cdev = thermal_of_cooling_device_register(node, type, thermal, &gcip_thermal_ops);
++	thermal->cdev = thermal_of_cooling_device_register(node, 0, type, thermal, &gcip_thermal_ops);
+ 	/* OK to call it even if @node is NULL. */
+ 	of_node_put(node);
+ 	if (IS_ERR(thermal->cdev))
+ 		return PTR_ERR(thermal->cdev);
+ 
+ 	ret = device_create_file(&thermal->cdev->device, &dev_attr_user_vote);
+-	if (ret)
++	if (ret) {
+ 		thermal_cooling_device_unregister(thermal->cdev);
++		return ret;
++	}
+ 
+ 	ret = device_create_file(&thermal->cdev->device, &dev_attr_state2power_table);
+ 	if (ret)
+diff --git a/google-modules/gxp/gs201/gcip-kernel-driver/include/gcip/gcip-mailbox.h b/google-modules/gxp/gs201/gcip-kernel-driver/include/gcip/gcip-mailbox.h
+index 4ba8142c17e3..5689809a1b33 100644
+--- a/google-modules/gxp/gs201/gcip-kernel-driver/include/gcip/gcip-mailbox.h
++++ b/google-modules/gxp/gs201/gcip-kernel-driver/include/gcip/gcip-mailbox.h
+@@ -236,13 +236,14 @@ struct gcip_mailbox_ops {
+ 	 *
+ 	 * Context: normal and in_interrupt().
+ 	 */
+-	int (*acquire_resp_queue_lock)(struct gcip_mailbox *mailbox, bool try, bool *atomic);
++	int (*acquire_resp_queue_lock)(struct gcip_mailbox *mailbox, bool try, bool *atomic,
++				       unsigned long *flags);
+ 	/*
+ 	 * Releases the lock of resp_queue which is acquired by calling `acquire_resp_queue_lock`.
+ 	 *
+ 	 * Context: resp_queue_lock.
+ 	 */
+-	void (*release_resp_queue_lock)(struct gcip_mailbox *mailbox);
++	void (*release_resp_queue_lock)(struct gcip_mailbox *mailbox, unsigned long flags);
+ 	/*
+ 	 * Gets the sequence number of @resp queue element.
+ 	 *
+diff --git a/google-modules/gxp/gs201/gxp-client.c b/google-modules/gxp/gs201/gxp-client.c
+index e3d3b50c01b5..f3cc3ece1b69 100644
+--- a/google-modules/gxp/gs201/gxp-client.c
++++ b/google-modules/gxp/gs201/gxp-client.c
+@@ -279,21 +279,28 @@ int gxp_client_acquire_vd_wakelock(struct gxp_client *client,
+ 		return -EINVAL;
+ 	}
+ 
++	if (!client->vd) {
++		dev_err(gxp->dev,
++			"Must allocate a VIRTUAL_DEVICE to acquire VIRTUAL_DEVICE wakelock\n");
++		return -EINVAL;
++	}
++
++	down_write(&gxp->vd_semaphore);
+ 	if (client->vd->state == GXP_VD_UNAVAILABLE) {
++		up_write(&gxp->vd_semaphore);
+ 		dev_err(gxp->dev,
+ 			"Cannot acquire VIRTUAL_DEVICE wakelock on a broken virtual device\n");
+ 		return -ENODEV;
+ 	}
+ 
++	orig_state = client->vd->state;
+ 	if (!client->has_vd_wakelock) {
+-		down_write(&gxp->vd_semaphore);
+-		orig_state = client->vd->state;
+ 		if (client->vd->state == GXP_VD_READY || client->vd->state == GXP_VD_OFF)
+ 			ret = gxp_vd_run(client->vd);
+ 		else
+ 			ret = gxp_vd_resume(client->vd);
+-		up_write(&gxp->vd_semaphore);
+ 	}
++	up_write(&gxp->vd_semaphore);
+ 
+ 	if (ret)
+ 		goto out;
+diff --git a/google-modules/gxp/gs201/gxp-common-platform.c b/google-modules/gxp/gs201/gxp-common-platform.c
+index 6948a338bbed..b5b841f0e505 100644
+--- a/google-modules/gxp/gs201/gxp-common-platform.c
++++ b/google-modules/gxp/gs201/gxp-common-platform.c
+@@ -97,7 +97,6 @@ static void gxp_sscd_release(struct device *dev)
+ 
+ static struct platform_device gxp_sscd_dev = {
+ 	.name = GXP_DRIVER_NAME,
+-	.driver_override = SSCD_NAME,
+ 	.id = -1,
+ 	.dev = {
+ 		.platform_data = &gxp_sscd_pdata,
+@@ -109,8 +108,12 @@ static void gxp_common_platform_reg_sscd(void)
+ {
+ 	/* Registers SSCD platform device */
+ 	if (gxp_debug_dump_is_enabled()) {
+-		if (platform_device_register(&gxp_sscd_dev))
++		device_initialize(&gxp_sscd_dev.dev);
++		if (device_set_driver_override(&gxp_sscd_dev.dev, SSCD_NAME) ||
++		    platform_device_add(&gxp_sscd_dev)) {
++			put_device(&gxp_sscd_dev.dev);
+ 			pr_err("Unable to register SSCD platform device\n");
++		}
+ 	}
+ }
+ 
+@@ -731,8 +734,17 @@ static void unmap_tpu_mbx_queue(struct gxp_client *client,
+ {
+ 	struct gxp_dev *gxp = client->gxp;
+ 	struct edgetpu_ext_client_info gxp_tpu_info;
++	struct file *tpu_file;
+ 
+ 	gxp_dma_unmap_tpu_buffer(gxp, client->vd->domain, client->mbx_desc);
++	tpu_file = fget(ibuf->tpu_fd);
++	if (!tpu_file || tpu_file != client->tpu_file) {
++		if (tpu_file)
++			fput(tpu_file);
++		dev_err(gxp->dev, "TPU file mismatch when freeing external mailbox\n");
++		return;
++	}
++	fput(tpu_file);
+ 	gxp_tpu_info.tpu_fd = ibuf->tpu_fd;
+ 	edgetpu_ext_driver_cmd(gxp->tpu_dev.dev,
+ 			       EDGETPU_EXTERNAL_CLIENT_TYPE_DSP,
+@@ -1764,6 +1776,7 @@ static void gxp_get_tpu_dev(struct gxp_dev *gxp)
+ 	tpu_pdev = of_find_device_by_node(np);
+ 	if (!tpu_pdev) {
+ 		dev_err(dev, "TPU device not found\n");
++		of_node_put(np);
+ 		goto out_not_found;
+ 	}
+ 	/* get tpu mailbox register base */
+diff --git a/google-modules/gxp/gs201/gxp-core-telemetry.c b/google-modules/gxp/gs201/gxp-core-telemetry.c
+index 4f49d2c48f8e..613576abbfc8 100644
+--- a/google-modules/gxp/gs201/gxp-core-telemetry.c
++++ b/google-modules/gxp/gs201/gxp-core-telemetry.c
+@@ -522,8 +522,8 @@ void gxp_core_telemetry_exit(struct gxp_dev *gxp)
+ 		return;
+ 	}
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_LOG_BUFF, gxp->d_entry));
+-	debugfs_remove(debugfs_lookup(DEBUGFS_LOG_EVENTFD, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_LOG_BUFF, gxp->d_entry);
++	debugfs_lookup_and_remove(DEBUGFS_LOG_EVENTFD, gxp->d_entry);
+ 
+ 	buff_data = mgr->buff_data;
+ 
+diff --git a/google-modules/gxp/gs201/gxp-debug-dump.c b/google-modules/gxp/gs201/gxp-debug-dump.c
+index e06c6d9001d4..db61c6ffa517 100644
+--- a/google-modules/gxp/gs201/gxp-debug-dump.c
++++ b/google-modules/gxp/gs201/gxp-debug-dump.c
+@@ -1202,7 +1202,7 @@ void gxp_debug_dump_exit(struct gxp_dev *gxp)
+ 		return;
+ 	}
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_COREDUMP, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_COREDUMP, gxp->d_entry);
+ 	mutex_destroy(&mgr->debug_dump_lock);
+ 
+ #if GXP_HAS_MCU
+diff --git a/google-modules/gxp/gs201/gxp-dma-fence.c b/google-modules/gxp/gs201/gxp-dma-fence.c
+index 47330810f2e8..60e1017ff501 100644
+--- a/google-modules/gxp/gs201/gxp-dma-fence.c
++++ b/google-modules/gxp/gs201/gxp-dma-fence.c
+@@ -23,13 +23,15 @@ static void gxp_dma_fence_release(struct dma_fence *fence)
+ {
+ 	struct gxp_dma_fence *gxp_fence = to_gxp_fence(fence);
+ 	struct gxp_virtual_device *vd = gxp_fence->vd;
++	unsigned long flags;
+ 
+-	mutex_lock(&vd->fence_list_lock);
++	spin_lock_irqsave(&vd->fence_list_lock, flags);
+ 	list_del(&gxp_fence->fence_list);
+-	mutex_unlock(&vd->fence_list_lock);
++	spin_unlock_irqrestore(&vd->fence_list_lock, flags);
+ 	gxp_vd_put(vd);
+ 	gcip_dma_fence_exit(&gxp_fence->gfence);
+-	kfree(gxp_fence);
++	BUILD_BUG_ON(offsetof(struct gxp_dma_fence, gfence.fence) != 0);
++	dma_fence_free(fence);
+ }
+ 
+ static const struct dma_fence_ops gxp_dma_fence_ops = {
+@@ -45,10 +47,11 @@ static int gxp_dma_fence_after_init(struct gcip_dma_fence *gfence)
+ 	struct gxp_dma_fence *gxp_fence =
+ 		container_of(gfence, struct gxp_dma_fence, gfence);
+ 	struct gxp_virtual_device *vd = gxp_fence->vd;
++	unsigned long flags;
+ 
+-	mutex_lock(&vd->fence_list_lock);
++	spin_lock_irqsave(&vd->fence_list_lock, flags);
+ 	list_add_tail(&gxp_fence->fence_list, &vd->gxp_fence_list);
+-	mutex_unlock(&vd->fence_list_lock);
++	spin_unlock_irqrestore(&vd->fence_list_lock, flags);
+ 
+ 	return 0;
+ }
+diff --git a/google-modules/gxp/gs201/gxp-dmabuf.c b/google-modules/gxp/gs201/gxp-dmabuf.c
+index b88c6967b3ac..7bf74b405843 100644
+--- a/google-modules/gxp/gs201/gxp-dmabuf.c
++++ b/google-modules/gxp/gs201/gxp-dmabuf.c
+@@ -26,6 +26,8 @@ static void destroy_dmabuf_mapping(struct gxp_mapping *mapping)
+ 
+ 	trace_gxp_dmabuf_mapping_destroy_start(device_address, size);
+ 
++	mutex_destroy(&mapping->vlock);
++	mutex_destroy(&mapping->sync_lock);
+ 	gcip_iommu_mapping_unmap(mapping->gcip_mapping);
+ 	kfree(mapping);
+ 
+@@ -77,6 +79,8 @@ struct gxp_mapping *gxp_dmabuf_map(struct gxp_dev *gxp, struct gcip_iommu_reserv
+ 	mapping->destructor = destroy_dmabuf_mapping;
+ 	mapping->gxp = gxp;
+ 	refcount_set(&mapping->refcount, 1);
++	mutex_init(&mapping->sync_lock);
++	mutex_init(&mapping->vlock);
+ 
+ 	trace_gxp_dmabuf_mapping_create_end(gcip_mapping->device_address, gcip_mapping->size);
+ 
+@@ -89,4 +93,4 @@ struct gxp_mapping *gxp_dmabuf_map(struct gxp_dev *gxp, struct gcip_iommu_reserv
+ 	return ERR_PTR(ret);
+ }
+ 
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/google-modules/gxp/gs201/gxp-firmware.c b/google-modules/gxp/gs201/gxp-firmware.c
+index 6c8b54ddb2ef..dbe7bd8c4c1d 100644
+--- a/google-modules/gxp/gs201/gxp-firmware.c
++++ b/google-modules/gxp/gs201/gxp-firmware.c
+@@ -821,7 +821,7 @@ void gxp_fw_destroy(struct gxp_dev *gxp)
+ 	if (IS_GXP_TEST && !mgr)
+ 		return;
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_FIRMWARE_RUN, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_FIRMWARE_RUN, gxp->d_entry);
+ 	/*
+ 	 * Now that debugfs is torn down, and no other calls to
+ 	 * `debugfs_firmware_run_set()` can occur, destroy any client that may
+diff --git a/google-modules/gxp/gs201/gxp-gsx01-mailbox.c b/google-modules/gxp/gs201/gxp-gsx01-mailbox.c
+index 9332d4267438..af392543aa2a 100644
+--- a/google-modules/gxp/gs201/gxp-gsx01-mailbox.c
++++ b/google-modules/gxp/gs201/gxp-gsx01-mailbox.c
+@@ -48,6 +48,7 @@ void gxp_mailbox_chip_irq_handler(struct gxp_mailbox *mailbox)
+ 		intr_bits &= ~MBOX_DEVICE_TO_HOST_RESPONSE_IRQ_MASK;
+ 	}
+ 
++	intr_bits &= GENMASK(GXP_MAILBOX_INT_BIT_COUNT - 1, 0);
+ 	while ((next_int = ffs(intr_bits))) {
+ 		next_int--; /* ffs returns 1-based indices */
+ 		intr_bits &= ~BIT(next_int);
+diff --git a/google-modules/gxp/gs201/gxp-mailbox-driver.c b/google-modules/gxp/gs201/gxp-mailbox-driver.c
+index 25bf02694868..1c724841bc8f 100644
+--- a/google-modules/gxp/gs201/gxp-mailbox-driver.c
++++ b/google-modules/gxp/gs201/gxp-mailbox-driver.c
+@@ -387,25 +387,26 @@ void gxp_mailbox_gcip_ops_inc_resp_queue_head(struct gcip_mailbox *mailbox,
+ }
+ 
+ int gxp_mailbox_gcip_ops_acquire_resp_queue_lock(struct gcip_mailbox *mailbox,
+-						 bool try, bool *atomic)
++						 bool try, bool *atomic,
++						 unsigned long *flags)
+ {
+ 	struct gxp_mailbox *gxp_mbx = mailbox->data;
+ 
+ 	*atomic = true;
+ 
+ 	if (try)
+-		return spin_trylock_irqsave(&gxp_mbx->resp_queue_lock,
+-					    gxp_mbx->resp_queue_lock_flags);
++		return spin_trylock_irqsave(&gxp_mbx->resp_queue_lock, *flags);
+ 
+-	spin_lock_irqsave(&gxp_mbx->resp_queue_lock, gxp_mbx->resp_queue_lock_flags);
++	spin_lock_irqsave(&gxp_mbx->resp_queue_lock, *flags);
+ 	return 1;
+ }
+ 
+-void gxp_mailbox_gcip_ops_release_resp_queue_lock(struct gcip_mailbox *mailbox)
++void gxp_mailbox_gcip_ops_release_resp_queue_lock(struct gcip_mailbox *mailbox,
++						  unsigned long flags)
+ {
+ 	struct gxp_mailbox *gxp_mbx = mailbox->data;
+ 
+-	spin_unlock_irqrestore(&gxp_mbx->resp_queue_lock, gxp_mbx->resp_queue_lock_flags);
++	spin_unlock_irqrestore(&gxp_mbx->resp_queue_lock, flags);
+ }
+ 
+ void gxp_mailbox_gcip_ops_acquire_wait_list_lock(struct gcip_mailbox *mailbox,
+diff --git a/google-modules/gxp/gs201/gxp-mailbox-driver.h b/google-modules/gxp/gs201/gxp-mailbox-driver.h
+index 2804d93ed3d8..47e6d8a85a96 100644
+--- a/google-modules/gxp/gs201/gxp-mailbox-driver.h
++++ b/google-modules/gxp/gs201/gxp-mailbox-driver.h
+@@ -171,8 +171,10 @@ u32 gxp_mailbox_gcip_ops_get_resp_queue_tail(struct gcip_mailbox *mailbox);
+ void gxp_mailbox_gcip_ops_inc_resp_queue_head(struct gcip_mailbox *mailbox,
+ 					      u32 inc);
+ int gxp_mailbox_gcip_ops_acquire_resp_queue_lock(struct gcip_mailbox *mailbox,
+-						 bool try, bool *atomic);
+-void gxp_mailbox_gcip_ops_release_resp_queue_lock(struct gcip_mailbox *mailbox);
++						 bool try, bool *atomic,
++						 unsigned long *flags);
++void gxp_mailbox_gcip_ops_release_resp_queue_lock(struct gcip_mailbox *mailbox,
++						  unsigned long flags);
+ 
+ void gxp_mailbox_gcip_ops_acquire_wait_list_lock(struct gcip_mailbox *mailbox,
+ 						 bool irqsave,
+diff --git a/google-modules/gxp/gs201/gxp-mailbox-manager.c b/google-modules/gxp/gs201/gxp-mailbox-manager.c
+index 268c51f5e0e0..293c0d5c5087 100644
+--- a/google-modules/gxp/gs201/gxp-mailbox-manager.c
++++ b/google-modules/gxp/gs201/gxp-mailbox-manager.c
+@@ -143,7 +143,7 @@ struct gxp_mailbox_manager *gxp_mailbox_create_manager(struct gxp_dev *gxp,
+ void gxp_mailbox_destroy_manager(struct gxp_dev *gxp,
+ 				 struct gxp_mailbox_manager *mgr)
+ {
+-	debugfs_remove(debugfs_lookup(DEBUGFS_MAILBOX, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_MAILBOX, gxp->d_entry);
+ 	devm_kfree(gxp->dev, mgr->mailboxes);
+ 	devm_kfree(gxp->dev, mgr);
+ }
+diff --git a/google-modules/gxp/gs201/gxp-mapping.c b/google-modules/gxp/gs201/gxp-mapping.c
+index c323940287c3..dc123f2da47b 100644
+--- a/google-modules/gxp/gs201/gxp-mapping.c
++++ b/google-modules/gxp/gs201/gxp-mapping.c
+@@ -147,8 +147,8 @@ int gxp_mapping_sync(struct gxp_mapping *mapping, u32 offset, u32 size,
+ {
+ 	struct gxp_dev *gxp = mapping->gxp;
+ 	struct scatterlist *sg, *start_sg = NULL, *end_sg = NULL;
+-	int nelems = 0, cur_offset = 0, ret = 0, i;
+-	u64 start, end;
++	int nelems = 0, ret = 0, i;
++	u64 start, end, cur_offset = 0;
+ 	unsigned int start_diff = 0, end_diff = 0;
+ 
+ 	if (!gxp_mapping_get(mapping))
+@@ -205,13 +205,12 @@ int gxp_mapping_sync(struct gxp_mapping *mapping, u32 offset, u32 size,
+ 		cur_offset += sg->length;
+ 		end_sg = sg;
+ 	}
+-	end_diff = cur_offset - end;
+-
+ 	/* Make sure a valid starting scatterlist was found for the start */
+-	if (!start_sg) {
++	if (!start_sg || end > cur_offset) {
+ 		ret = -EINVAL;
+ 		goto out_unlock;
+ 	}
++	end_diff = cur_offset - end;
+ 
+ 	start_sg->offset += start_diff;
+ 	start_sg->dma_address += start_diff;
+diff --git a/google-modules/gxp/gs201/gxp-pm.c b/google-modules/gxp/gs201/gxp-pm.c
+index b8cf9c690623..38a0b7f283f0 100644
+--- a/google-modules/gxp/gs201/gxp-pm.c
++++ b/google-modules/gxp/gs201/gxp-pm.c
+@@ -436,6 +436,10 @@ static int gxp_pm_req_state_locked(struct gxp_dev *gxp,
+ {
+ 	uint i;
+ 
++	lockdep_assert_held(&gxp->power_mgr->pm_lock);
++	if (!gxp->power_mgr->wq)
++		return -ESHUTDOWN;
++
+ 	if (state > AUR_MAX_ALLOW_STATE) {
+ 		dev_err(gxp->dev, "Invalid state %d.\n", state);
+ 		return -EINVAL;
+@@ -625,6 +629,10 @@ static int gxp_pm_req_memory_state_locked(struct gxp_dev *gxp,
+ {
+ 	uint i;
+ 
++	lockdep_assert_held(&gxp->power_mgr->pm_lock);
++	if (!gxp->power_mgr->wq)
++		return -ESHUTDOWN;
++
+ 	if (state > AUR_MAX_ALLOW_MEMORY_STATE) {
+ 		dev_err(gxp->dev, "Invalid memory state %d\n", state);
+ 		return -EINVAL;
+@@ -985,9 +993,11 @@ static void gxp_pm_parse_pmu_base(struct gxp_dev *gxp)
+ 	if (of_find_property(dev->of_node, "pmu-aur-status", NULL) &&
+ 	    !of_property_read_u32_index(dev->of_node, "pmu-aur-status", 0, &reg)) {
+ 		aur_status = devm_ioremap(dev, reg, 0x4);
++		if (!aur_status)
++			aur_status = ERR_PTR(-ENOMEM);
+ 	}
+ 
+-	if (!IS_ERR(aur_status))
++	if (!IS_ERR_OR_NULL(aur_status))
+ 		goto out;
+ 
+ 	/* Fall back to try pasring from resource if the property not found. */
+@@ -1081,20 +1091,26 @@ int gxp_pm_init(struct gxp_dev *gxp)
+ int gxp_pm_destroy(struct gxp_dev *gxp)
+ {
+ 	struct gxp_power_manager *mgr = gxp->power_mgr;
++	struct workqueue_struct *wq;
+ 
+ 	if (IS_GXP_TEST && !mgr)
+ 		return 0;
+ 
+-	debugfs_remove(debugfs_lookup(DEBUGFS_BLK_POWERSTATE, gxp->d_entry));
+-	debugfs_remove(debugfs_lookup(DEBUGFS_WAKELOCK, gxp->d_entry));
++	debugfs_lookup_and_remove(DEBUGFS_BLK_POWERSTATE, gxp->d_entry);
++	debugfs_lookup_and_remove(DEBUGFS_WAKELOCK, gxp->d_entry);
++
++	/* Workers take pm_lock and use the power services during the drain. */
++	mutex_lock(&mgr->pm_lock);
++	wq = mgr->wq;
++	mgr->wq = NULL;
++	mutex_unlock(&mgr->pm_lock);
++	destroy_workqueue(wq);
+ 
+ 	gxp_pm_chip_exit(gxp);
+ 	gcip_pm_destroy(mgr->pm);
+ 
+ 	gxp_soc_pm_exit(gxp);
+ 	pm_runtime_disable(gxp->dev);
+-	flush_workqueue(mgr->wq);
+-	destroy_workqueue(mgr->wq);
+ 	mutex_destroy(&mgr->pm_lock);
+ 	return 0;
+ }
+diff --git a/google-modules/gxp/gs201/gxp-vd.c b/google-modules/gxp/gs201/gxp-vd.c
+index bcfbe5572b3f..c3e769b08c0d 100644
+--- a/google-modules/gxp/gs201/gxp-vd.c
++++ b/google-modules/gxp/gs201/gxp-vd.c
+@@ -667,7 +667,7 @@ struct gxp_virtual_device *gxp_vd_allocate(struct gxp_dev *gxp,
+ 	vd->credit = GXP_COMMAND_CREDIT_PER_VD;
+ 	vd->first_open = true;
+ 	vd->vdid = atomic_inc_return(&gxp->next_vdid);
+-	mutex_init(&vd->fence_list_lock);
++	spin_lock_init(&vd->fence_list_lock);
+ 	INIT_LIST_HEAD(&vd->gxp_fence_list);
+ 	mutex_init(&vd->debug_dump_lock);
+ 	init_waitqueue_head(&vd->finished_dump_processing_waitq);
+diff --git a/google-modules/gxp/gs201/gxp-vd.h b/google-modules/gxp/gs201/gxp-vd.h
+index a8f7e8220ba7..a216e605aa8d 100644
+--- a/google-modules/gxp/gs201/gxp-vd.h
++++ b/google-modules/gxp/gs201/gxp-vd.h
+@@ -136,8 +136,8 @@ struct gxp_virtual_device {
+ 	/* A constant ID assigned after VD is allocated. For debug only. */
+ 	int vdid;
+ 	struct gcip_image_config_parser cfg_parser;
+-	/* Protects @dma_fence_list. */
+-	struct mutex fence_list_lock;
++	/* Protects @gxp_fence_list. */
++	spinlock_t fence_list_lock;
+ 	/* List of GXP DMA fences owned by this VD. */
+ 	struct list_head gxp_fence_list;
+ 	/* Protects changing the state of vd while generating a debug dump. */
+diff --git a/google-modules/trusty/drivers/trusty/trusty-ipc.c b/google-modules/trusty/drivers/trusty/trusty-ipc.c
+index 7dc0b7096c4d..6fe7f3d1e593 100644
+--- a/google-modules/trusty/drivers/trusty/trusty-ipc.c
++++ b/google-modules/trusty/drivers/trusty/trusty-ipc.c
+@@ -828,7 +828,7 @@ int tipc_chan_connect(struct tipc_chan *chan, const char *name)
+ 	msg->type = TIPC_CTRL_MSGTYPE_CONN_REQ;
+ 	msg->body_len  = sizeof(*body);
+ 
+-	strncpy(body->name, name, sizeof(body->name));
++	strscpy_pad(body->name, name, sizeof(body->name));
+ 	body->name[sizeof(body->name)-1] = '\0';
+ 
+ 	mutex_lock(&chan->lock);
+@@ -1350,6 +1350,7 @@ static long filp_send_ioctl(struct file *filp,
+ 	struct device *dev = &vds->vdev->dev;
+ 	long timeout = TXBUF_TIMEOUT;
+ 	struct tipc_msg_buf *txbuf = NULL;
++	bool txbuf_traced = false;
+ 	long ret = 0;
+ 	ssize_t data_len = 0;
+ 	ssize_t shm_len = 0;
+@@ -1393,6 +1394,7 @@ static long filp_send_ioctl(struct file *filp,
+ 		default:
+ 			dev_err(dev, "Unknown transfer type: 0x%x\n",
+ 				shm[shm_idx].transfer);
++			ret = -EINVAL;
+ 			goto shm_share_failed;
+ 		}
+ 		ret = dn_share_fd(dn, shm[shm_idx].fd, shm[shm_idx].transfer,
+@@ -1450,17 +1452,20 @@ static long filp_send_ioctl(struct file *filp,
+ load_shm_args_failed:
+ 	kfree(shm_handles);
+ shm_handles_alloc_failed:
++	if (ret && !txbuf_traced)
++		trace_trusty_ipc_write(dn->chan, ret, NULL, shm);
+ 	kfree(shm);
+ 
+-	if (ret)
+-		trace_trusty_ipc_write(dn->chan, ret, txbuf, shm);
+ 	return ret;
+ 
+ queue_failed:
++	mutex_lock(&vds->shared_handles_lock);
+ 	for (release_idx = 0; release_idx < req.shm_cnt; release_idx++)
+-		tipc_shared_handle_take(vds,
+-					shm_handles[release_idx]->tipc.obj_id);
++		rb_erase(&shm_handles[release_idx]->node, &vds->shared_handles);
++	mutex_unlock(&vds->shared_handles_lock);
+ txbuf_write_failed:
++	trace_trusty_ipc_write(dn->chan, ret, txbuf, shm);
++	txbuf_traced = true;
+ 	tipc_chan_put_txbuf(dn->chan, txbuf);
+ get_txbuf_failed:
+ shm_share_failed:
+@@ -2180,7 +2185,7 @@ static int tipc_virtio_probe(struct virtio_device *vdev)
+ 	vdev->config->get(vdev, 0, &config, sizeof(config));
+ 
+ 	/* copy dev name */
+-	strncpy(vds->cdev_name, config.dev_name, sizeof(vds->cdev_name));
++	strscpy_pad(vds->cdev_name, config.dev_name, sizeof(vds->cdev_name));
+ 	vds->cdev_name[sizeof(vds->cdev_name)-1] = '\0';
+ 
+ 	/* find tx virtqueues (rx and tx and in this order) */
+@@ -2244,7 +2249,7 @@ static void tipc_virtio_remove(struct virtio_device *vdev)
+ 	_cleanup_vq(vds, vds->txvq);
+ 	vds_free_msg_buf_list(vds, &vds->free_buf_list);
+ 
+-	vdev->config->del_vqs(vds->vdev);
++	vdev->config->del_vqs(vdev);
+ 
+ 	kref_put(&vds->refcount, _free_vds);
+ }
+@@ -2331,5 +2336,5 @@ module_exit(tipc_exit);
+ 
+ MODULE_DEVICE_TABLE(tipc, tipc_virtio_id_table);
+ MODULE_DESCRIPTION("Trusty IPC driver");
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/trusty/drivers/trusty/trusty-log.c b/google-modules/trusty/drivers/trusty/trusty-log.c
+index b9cfcb6cad86..1469ce43dd1d 100644
+--- a/google-modules/trusty/drivers/trusty/trusty-log.c
++++ b/google-modules/trusty/drivers/trusty/trusty-log.c
+@@ -514,7 +514,13 @@ static int trusty_log_seq_show(struct seq_file *sfile, void *v)
+ 
+ 	s = container_of(lb, struct trusty_log_state, log_sfile);
+ 
+-	trusty_log_show(s, log_sfile_sink);
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&s->lock, flags);
++		trusty_log_show(s, log_sfile_sink);
++		spin_unlock_irqrestore(&s->lock, flags);
++	}
+ 	return 0;
+ }
+ 
+@@ -650,7 +656,7 @@ static unsigned int trusty_log_sfile_dev_poll(struct file *filp,
+ 
+ 	if (!s->registered) {
+ 		dev_err(s->dev, "invalid poll fd\n");
+-		return -EINVAL;
++		return EPOLLERR | EPOLLHUP;
+ 	}
+ 
+ 	poll_wait(filp, &s->poll_waiters, wait);
+diff --git a/google-modules/trusty/drivers/trusty/trusty-virtio.c b/google-modules/trusty/drivers/trusty/trusty-virtio.c
+index 227c53aab4eb..eace6825127b 100644
+--- a/google-modules/trusty/drivers/trusty/trusty-virtio.c
++++ b/google-modules/trusty/drivers/trusty/trusty-virtio.c
+@@ -255,7 +255,10 @@ static void trusty_virtio_get_config(struct virtio_device *vdev,
+ 		__func__, len, offset);
+ 
+ 	if (tvdev->config) {
+-		if (offset + len <= tvdev->config_len)
++		unsigned int end;
++
++		if (!check_add_overflow(offset, len, &end) &&
++		    end <= tvdev->config_len)
+ 			memcpy(buf, tvdev->config + offset, len);
+ 	}
+ }
+@@ -528,10 +531,17 @@ static int trusty_parse_device_descr(struct trusty_ctx *tctx,
+ 		return -ENODEV;
+ 	}
+ 
+-	if (descr_sz < (sizeof(*descr) + descr->num * sizeof(u32))) {
+-		dev_err(tctx->dev, "descr table is too small (0x%x)\n",
+-			(int)descr->ver);
+-		return -ENODEV;
++	{
++		size_t offsets_sz, total_sz;
++
++		if (check_mul_overflow((size_t)descr->num, sizeof(u32),
++				       &offsets_sz) ||
++		    check_add_overflow(sizeof(*descr), offsets_sz, &total_sz) ||
++		    descr_sz < total_sz) {
++			dev_err(tctx->dev, "descr table is too small (0x%x)\n",
++				(int)descr->ver);
++			return -ENODEV;
++		}
+ 	}
+ 
+ 	for (i = 0; i < descr->num; i++) {
+@@ -574,9 +584,21 @@ static int trusty_parse_device_descr(struct trusty_ctx *tctx,
+ 		vd = (struct fw_rsc_vdev *)((u8 *)descr + offset);
+ 
+ 		/* check space for vrings and config area */
+-		vd_sz = sizeof(struct fw_rsc_vdev) +
+-			vd->num_of_vrings * sizeof(struct fw_rsc_vdev_vring) +
+-			vd->config_len;
++		{
++			size_t vrings_sz, tmp_sz;
++
++			if (check_mul_overflow((size_t)vd->num_of_vrings,
++					       sizeof(struct fw_rsc_vdev_vring),
++					       &vrings_sz) ||
++			    check_add_overflow(sizeof(struct fw_rsc_vdev),
++					       vrings_sz, &tmp_sz) ||
++			    check_add_overflow(tmp_sz, (size_t)vd->config_len,
++					       &vd_sz)) {
++				dev_err(tctx->dev, "vdev size overflow (%u)\n",
++					offset);
++				return -ENODEV;
++			}
++		}
+ 
+ 		if ((descr_sz - offset) < vd_sz) {
+ 			dev_err(tctx->dev, "no space for vdev (%u)\n", offset);
+@@ -692,7 +714,7 @@ static int trusty_virtio_add_devices(struct trusty_ctx *tctx)
+ 					&tctx->shared_sg, 1);
+ 	if (WARN_ON(ret_tmp)) {
+ 		dev_err(tctx->dev, "trusty_revoke_memory failed: %d 0x%llx\n",
+-			ret_tmp, tctx->shared_id);
++			ret_tmp, descr_id);
+ 		/*
+ 		 * It is not safe to free this memory if trusty_revoke_memory
+ 		 * fails. Leak it in that case.
+@@ -704,13 +726,16 @@ static int trusty_virtio_add_devices(struct trusty_ctx *tctx)
+ 	return ret;
+ }
+ 
+-static dma_addr_t trusty_virtio_dma_map_page(struct device *dev,
+-					     struct page *page,
+-					     unsigned long offset, size_t size,
++static dma_addr_t trusty_virtio_dma_map_phys(struct device *dev,
++					     phys_addr_t phys, size_t size,
+ 					     enum dma_data_direction dir,
+ 					     unsigned long attrs)
+ {
+-	struct tipc_msg_buf *buf = page_to_virt(page) + offset;
++	struct tipc_msg_buf *buf;
++
++	if (attrs & DMA_ATTR_MMIO)
++		return DMA_MAPPING_ERROR;
++	buf = phys_to_virt(phys);
+ 
+ 	return buf->buf_id;
+ }
+@@ -725,8 +750,8 @@ static void trusty_virtio_dma_unmap_page(struct device *dev,
+ }
+ 
+ static const struct dma_map_ops trusty_virtio_dma_map_ops = {
+-	.map_page = trusty_virtio_dma_map_page,
+-	.unmap_page = trusty_virtio_dma_unmap_page,
++	.map_phys = trusty_virtio_dma_map_phys,
++	.unmap_phys = trusty_virtio_dma_unmap_page,
+ };
+ 
+ static int trusty_virtio_probe(struct platform_device *pdev)
+diff --git a/google-modules/trusty/drivers/trusty/trusty.c b/google-modules/trusty/drivers/trusty/trusty.c
+index ebf826564bff..bc9d5755ed3f 100644
+--- a/google-modules/trusty/drivers/trusty/trusty.c
++++ b/google-modules/trusty/drivers/trusty/trusty.c
+@@ -9,6 +9,7 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/stat.h>
+ #include <linux/string.h>
+@@ -733,8 +734,16 @@ static void trusty_init_version(struct trusty_state *s, struct device *dev)
+ 		goto err_get_size;
+ 
+ 	version_str_len = ret;
++	if (version_str_len > SZ_4K) {
++		ret = -EINVAL;
++		goto err_get_size;
++	}
+ 
+ 	s->version_str = kmalloc(version_str_len + 1, GFP_KERNEL);
++	if (!s->version_str) {
++		ret = -ENOMEM;
++		goto err_get_size;
++	}
+ 	for (i = 0; i < version_str_len; i++) {
+ 		ret = trusty_fast_call32(dev, SMC_FC_GET_VERSION_STR, i, 0, 0);
+ 		if (ret < 0)
+@@ -1185,7 +1194,8 @@ static int trusty_probe(struct platform_device *pdev)
+ 	}
+ 	free_percpu(s->nop_works);
+ err_alloc_works:
+-	trusty_free_msg_buf(s, &pdev->dev);
++	if (s->api_version >= TRUSTY_API_VERSION_MEM_OBJ)
++		trusty_free_msg_buf(s, &pdev->dev);
+ err_init_msg_buf:
+ err_api_version:
+ 	s->dev->dma_parms = NULL;
+@@ -1220,7 +1230,8 @@ static void trusty_remove(struct platform_device *pdev)
+ 
+ 	mutex_destroy(&s->share_memory_msg_lock);
+ 	mutex_destroy(&s->smc_lock);
+-	trusty_free_msg_buf(s, &pdev->dev);
++	if (s->api_version >= TRUSTY_API_VERSION_MEM_OBJ)
++		trusty_free_msg_buf(s, &pdev->dev);
+ 	s->dev->dma_parms = NULL;
+ 	kfree(s->version_str);
+ 	kfree(s);

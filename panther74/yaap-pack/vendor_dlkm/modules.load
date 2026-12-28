@@ -8,7 +8,6 @@ slg51000-core.ko
 slg51002-core.ko
 stmvl53l1.ko
 odpm.ko
-exynos-hvm.ko
 google_dock.ko
 google_ccd.ko
 max77779-charger-i2c.ko

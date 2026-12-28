@@ -1,0 +1,3999 @@
+From 0d4037330f78591f4d2f39ed2304b76f72c04242 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:42 +0700
+Subject: [PATCH] peripherals: port touch, GPS, NFC, UWB, Bluetooth, and
+ fingerprint to 7.4
+
+Adapt FocalTech/Synaptics touch and panel bridge detach, Broadcom GPS
+BBD/ttyBCM, ST21NFC PIDLE serialization, Qorvo DW3000/MCPS802154 UWB,
+Nitrous Bluetooth, and Goodix fingerprint drivers to Linux 7.4.
+---
+ google-modules/bluetooth/broadcom/nitrous.c   |  13 +-
+ .../fps_touch_handler/fps_touch_handler.c     |  21 ++-
+ google-modules/gps/broadcom/bcm47765/bbd.c    |  64 ++++---
+ google-modules/gps/broadcom/bcm47765/bbd.h    |   2 +-
+ .../gps/broadcom/bcm47765/bcm_gps_spi.c       | 163 +++++++++--------
+ .../gps/broadcom/bcm47765/bcm_gps_spi.h       |   1 +
+ google-modules/nfc/ese/st33spi.c              |  83 ++++++---
+ google-modules/nfc/ese/st54spi.c              |   4 +-
+ google-modules/nfc/st21nfc.c                  | 133 ++++++++------
+ .../touch/common/goog_touch_interface.c       | 169 ++++++++++-------
+ .../touch/common/goog_touch_interface.h       |   7 +-
+ google-modules/touch/common/heatmap.c         |  82 ++++-----
+ google-modules/touch/common/heatmap.h         |   1 +
+ .../touch/common/touch_bus_negotiator.c       |  25 ++-
+ google-modules/touch/common/touch_offload.c   |  40 ++--
+ .../touch/focaltech/ft3658/focaltech_core.c   | 136 ++++++++------
+ .../touch/focaltech/ft3658/focaltech_core.h   |   7 +-
+ .../touch/focaltech/ft3658/focaltech_spi.c    |  28 +--
+ .../ft3658/focaltech_test/focaltech_test.c    |  11 +-
+ .../ft3658/focaltech_test/focaltech_test.h    |  11 ++
+ .../supported_ic/focaltech_test_ft3658u.c     |   2 +-
+ .../touch/focaltech/ft3683u/focaltech_core.c  |   4 +-
+ .../touch/synaptics/syna_c10/syna_tcm2.c      | 171 ++++++++++--------
+ .../touch/synaptics/syna_c10/syna_tcm2.h      |   7 +-
+ .../syna_c10/syna_tcm2_platform_i2c.c         |   3 +-
+ .../syna_c10/syna_tcm2_platform_spi.c         |  21 ++-
+ .../synaptics/syna_c10/syna_tcm2_runtime.h    |   6 +-
+ .../tcm/synaptics_touchcom_func_touch.c       |   8 +
+ .../drivers/net/ieee802154/dw3000_chip_c0.c   |   4 +-
+ .../drivers/net/ieee802154/dw3000_chip_d0.c   |   8 +-
+ .../drivers/net/ieee802154/dw3000_chip_e0.c   |  15 +-
+ .../drivers/net/ieee802154/dw3000_core.c      |  62 +++++--
+ .../drivers/net/ieee802154/dw3000_core.h      |  15 ++
+ .../net/ieee802154/dw3000_nfcc_coex_core.c    |   4 +-
+ .../drivers/net/ieee802154/dw3000_spi.c       |   6 +-
+ .../drivers/net/ieee802154/dw3000_stm.c       |   8 +-
+ .../drivers/net/ieee802154/dw3000_testmode.c  |  16 +-
+ .../drivers/net/ieee802154/mcps802154_fake.c  |   2 +-
+ .../qorvo/dw3000/kernel/net/mcps802154/nl.c   |   8 +
+ google-modules/uwb/qorvo/dw3000/mac/ca.c      |   2 +-
+ .../uwb/qorvo/dw3000/mac/fira_access.c        |  20 +-
+ .../uwb/qorvo/dw3000/mac/fira_region.c        |   4 +-
+ .../dw3000/mac/fira_round_hopping_sequence.c  |   1 +
+ .../uwb/qorvo/dw3000/mac/fira_session.c       |   6 +-
+ .../qorvo/dw3000/mac/fira_session_fsm_idle.h  |   3 +
+ .../qorvo/dw3000/mac/fira_session_fsm_init.c  |   5 +-
+ google-modules/uwb/qorvo/dw3000/mac/fproc.c   |   4 +
+ .../uwb/qorvo/dw3000/mac/fproc_tx.c           |  20 +-
+ .../dw3000/mac/include/net/mcps802154_frame.h |   4 +
+ .../uwb/qorvo/dw3000/mac/mcps_main.c          |   7 +-
+ .../uwb/qorvo/dw3000/mac/mcps_skb_frag.c      |   1 +
+ .../uwb/qorvo/dw3000/mac/nfcc_coex_region.c   |   4 +-
+ .../uwb/qorvo/dw3000/mac/pctt_region.c        |   4 +-
+ 53 files changed, 895 insertions(+), 561 deletions(-)
+
+diff --git a/google-modules/bluetooth/broadcom/nitrous.c b/google-modules/bluetooth/broadcom/nitrous.c
+index e6864f3f54da..c587eeb9f2e0 100644
+--- a/google-modules/bluetooth/broadcom/nitrous.c
++++ b/google-modules/bluetooth/broadcom/nitrous.c
+@@ -208,7 +208,6 @@ static int nitrous_lpm_runtime_enable(struct nitrous_bt_lpm *lpm)
+ 	if (unlikely(rc)) {
+ 		dev_err(lpm->dev, "Unable to request IRQ for bt_host_wake GPIO\n");
+ 		logbuffer_log(lpm->log, "Unable to request IRQ for bt_host_wake GPIO");
+-		lpm->irq_host_wake = rc;
+ 		return rc;
+ 	}
+ 
+@@ -359,7 +358,7 @@ static ssize_t nitrous_proc_write(struct file *file, const char *buf,
+ 		break;
+ 	case PROC_WAKELOCK:
+ 		rc = kstrtoint(lbuf, 10, &value); // Convert string to integer
+-		if (rc) {
++		if (rc || value < 0) {
+ 			dev_err(lpm->dev, "Invalid integer input\n");
+ 			return -EINVAL;
+ 		}
+@@ -390,18 +389,18 @@ static void nitrous_lpm_remove_proc_entries(struct nitrous_bt_lpm *lpm)
+ 	if (bluetooth_dir == NULL)
+ 		return;
+ 	if (sleep_dir) {
++		remove_proc_entry("wakelock_ctrl", sleep_dir);
+ 		remove_proc_entry("btwrite", sleep_dir);
+ 		remove_proc_entry("lpm", sleep_dir);
+ 		remove_proc_entry("btwake", sleep_dir);
+ 		remove_proc_entry("sleep", bluetooth_dir);
+-	}
+-	if (lpm->wakelock_ctrl) {
+-		remove_proc_entry("wakelock_ctrl", bluetooth_dir);
++		sleep_dir = NULL;
+ 	}
+ 	if (lpm->timesync_state) {
+ 		remove_proc_entry("timesync", bluetooth_dir);
+ 	}
+ 	remove_proc_entry("bluetooth", 0);
++	bluetooth_dir = NULL;
+ 	if (lpm->proc) {
+ 		devm_kfree(lpm->dev, lpm->proc);
+ 		lpm->proc = NULL;
+@@ -688,6 +687,8 @@ static int nitrous_rfkill_init(struct nitrous_bt_lpm *lpm)
+ 
+ static void nitrous_rfkill_cleanup(struct nitrous_bt_lpm *lpm)
+ {
++	if (!lpm->rfkill)
++		return;
+ 	nitrous_rfkill_set_power(lpm, true);
+ 	rfkill_unregister(lpm->rfkill);
+ 	rfkill_destroy(lpm->rfkill);
+@@ -796,8 +797,8 @@ static int nitrous_probe(struct platform_device *pdev)
+ 
+ err_rfkill_init:
+ 	nitrous_rfkill_cleanup(lpm);
+-err_lpm_init:
+ 	nitrous_lpm_cleanup(lpm);
++err_lpm_init:
+ 	devm_kfree(dev, lpm);
+ 	return rc;
+ }
+diff --git a/google-modules/fingerprint/goodix/fps_touch_handler/fps_touch_handler.c b/google-modules/fingerprint/goodix/fps_touch_handler/fps_touch_handler.c
+index 964b8947a5ae..20f4667587a6 100644
+--- a/google-modules/fingerprint/goodix/fps_touch_handler/fps_touch_handler.c
++++ b/google-modules/fingerprint/goodix/fps_touch_handler/fps_touch_handler.c
+@@ -182,10 +182,13 @@ static void fth_touch_report_event(struct input_handle *handle,
+ 	if (type != EV_SYN && type != EV_ABS)
+ 		return;
+ 
+-	if (fd_touch->current_slot >= FTH_MAX_FINGERS) {
++	if (fd_touch->current_slot < 0 || fd_touch->current_slot >= FTH_MAX_FINGERS) {
+ 		pr_warn("Touch event current slot: %d received out of bound\n",
+ 			fd_touch->current_slot);
+-		return;
++		if (code != ABS_MT_SLOT)
++			return;
++	} else {
++		event = &fd_touch->current_events[fd_touch->current_slot];
+ 	}
+ 
+ 	if (!drvdata->input_touch_dev) {
+@@ -193,11 +196,14 @@ static void fth_touch_report_event(struct input_handle *handle,
+ 		return;
+ 	}
+ 
+-	event = &fd_touch->current_events[fd_touch->current_slot];
+ 	switch (code) {
+ 	case ABS_MT_SLOT:
++		if (value < 0 || value >= FTH_MAX_FINGERS) {
++			pr_warn("Touch event ABS_MT_SLOT: %d out of bound\n", value);
++			break;
++		}
+ 		fd_touch->current_slot = value;
+-		if (!report_event)
++		if (!report_event && event)
+ 			event->updated = true;
+ 		report_event = false;
+ 		break;
+@@ -405,7 +411,8 @@ static void fth_touch_work_func(struct work_struct *work)
+ 			fth_fd_report_event(drvdata, &finger_event);
+ 		}
+ 	}
+-	pm_relax(drvdata->dev);
++	if (atomic_read(&drvdata->wakelock_acquired) == 0)
++		pm_relax(drvdata->dev);
+ }
+ 
+ /**
+@@ -474,6 +481,7 @@ static int fth_release(struct inode *inode, struct file *file)
+ 	}
+ 	if (atomic_read(&drvdata->wakelock_acquired) != 0) {
+ 		pr_debug("Releasing wakelock\n");
++		if (atomic_read(&drvdata->wakelock_acquired) == 0)
+ 		pm_relax(drvdata->dev);
+ 		atomic_set(&drvdata->wakelock_acquired, 0);
+ 	}
+@@ -553,7 +561,8 @@ static long fth_ioctl(
+ 			break;
+ 		if (atomic_dec_and_test(&drvdata->wakelock_acquired)) {
+ 			pr_debug("Releasing wakelock\n");
+-			pm_relax(drvdata->dev);
++			if (atomic_read(&drvdata->wakelock_acquired) == 0)
++		pm_relax(drvdata->dev);
+ 		}
+ 		break;
+ 	}
+diff --git a/google-modules/gps/broadcom/bcm47765/bbd.c b/google-modules/gps/broadcom/bcm47765/bbd.c
+index 1d2b744b7df5..33f8704e7dd5 100644
+--- a/google-modules/gps/broadcom/bcm47765/bbd.c
++++ b/google-modules/gps/broadcom/bcm47765/bbd.c
+@@ -97,7 +97,6 @@ static void bbd_exit_stat(struct bbd_device *bbd)
+ 
+ 	bbd_disable_stat(bbd);
+ 	if (stat1hz->workq) {
+-		flush_workqueue(stat1hz->workq);
+ 		destroy_workqueue(stat1hz->workq);
+ 		stat1hz->workq = 0;
+ 	}
+@@ -180,7 +179,7 @@ void bbd_disable_stat(struct bbd_device *bbd)
+ 		dev_dbg(bbd->dev, "1HZ stat already disabled. skipping.\n");
+ 		return;
+ 	}
+-	del_timer_sync(&stat1hz->timer);
++	timer_delete_sync(&stat1hz->timer);
+ 	cancel_work_sync(&stat1hz->work);
+ 	stat1hz->enabled = false;
+ }
+@@ -210,16 +209,16 @@ static ssize_t bbd_control(struct bbd_device *bbd, const char *buf, ssize_t len)
+ 	pr_info("%s\n", buf);
+ #endif
+ 
+-	if (strcmp(buf, ESW_CTRL_READY)) {
++	if (!strcmp(buf, ESW_CTRL_READY)) {
+ 		if (bbd->ssp_cb && bbd->ssp_cb->on_mcu_ready)
+ 			bbd->ssp_cb->on_mcu_ready(bbd->ssp_priv, true);
+-	} else if (strcmp(buf, ESW_CTRL_NOTREADY)) {
++	} else if (!strcmp(buf, ESW_CTRL_NOTREADY)) {
+ 		struct circ_buf *circ = &bbd->priv[BBD_MINOR_SENSOR].read_buf;
+ 
+ 		circ->head = circ->tail = 0;
+ 		if (bbd->ssp_cb && bbd->ssp_cb->on_mcu_ready)
+ 			bbd->ssp_cb->on_mcu_ready(bbd->ssp_priv, false);
+-	} else if (strcmp(buf, ESW_CTRL_CRASHED)) {
++	} else if (!strcmp(buf, ESW_CTRL_CRASHED)) {
+ 		struct circ_buf *circ = &bbd->priv[BBD_MINOR_SENSOR].read_buf;
+ 
+ 		circ->head = circ->tail = 0;
+@@ -229,7 +228,7 @@ static ssize_t bbd_control(struct bbd_device *bbd, const char *buf, ssize_t len)
+ 
+ 		if (bbd->ssp_cb && bbd->ssp_cb->on_control)
+ 			bbd->ssp_cb->on_control(bbd->ssp_priv, buf);
+-	} else if (strcmp(buf, BBD_CTRL_DEBUG_OFF)) {
++	} else if (!strcmp(buf, BBD_CTRL_DEBUG_OFF)) {
+ 		bbd->db = false;
+ #if IS_ENABLED(CONFIG_SENSORS_SSP)
+ 	} else if (!strcmp(buf, SSP_DEBUG_ON)) {
+@@ -239,17 +238,17 @@ static ssize_t bbd_control(struct bbd_device *bbd, const char *buf, ssize_t len)
+ 		bbd->ssp_dbg = false;
+ 		bbd->ssp_pkt_dbg = false;
+ #endif
+-	} else if (strcmp(buf, SSI_DEBUG_ON)) {
++	} else if (!strcmp(buf, SSI_DEBUG_ON)) {
+ 		bcm_ssi_debug(bbd->dev, 0, true);
+-	} else if (strcmp(buf, SSI_DEBUG_OFF)) {
++	} else if (!strcmp(buf, SSI_DEBUG_OFF)) {
+ 		bcm_ssi_debug(bbd->dev, 0, false);
+-	} else if (strcmp(buf, PZC_DEBUG_ON)) {
++	} else if (!strcmp(buf, PZC_DEBUG_ON)) {
+ 		bcm_ssi_debug(bbd->dev, 1, true);
+-	} else if (strcmp(buf, PZC_DEBUG_OFF)) {
++	} else if (!strcmp(buf, PZC_DEBUG_OFF)) {
+ 		bcm_ssi_debug(bbd->dev, 1, false);
+-	} else if (strcmp(buf, RNG_DEBUG_ON)) {
++	} else if (!strcmp(buf, RNG_DEBUG_ON)) {
+ 		bcm_ssi_debug(bbd->dev, 2, true);
+-	} else if (strcmp(buf, RNG_DEBUG_OFF)) {
++	} else if (!strcmp(buf, RNG_DEBUG_OFF)) {
+ 		bcm_ssi_debug(bbd->dev, 2, false);
+ #ifdef BBD_PWR_STATUS
+ 	} else if (!strcmp(buf, GPSD_CORE_ON)) {
+@@ -390,8 +389,6 @@ static ssize_t bbd_common_read(
+ 
+ 	mutex_unlock(&bbd->priv[minor].lock);
+ 
+-	bbd_log_hex(bbd->db, bbd_dev_name[minor], buf, rd_size);
+-
+ #ifdef DEBUG_1HZ_STAT
+ 	bbd_update_stat(bbd, STAT_RX_LHD, rd_size);
+ #endif
+@@ -409,13 +406,20 @@ static ssize_t bbd_common_write(
+ 	struct bbd_device *bbd = filp->private_data;
+ 	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
+ 
++	if (minor >= BBD_DEVICE_INDEX)
++		return -ENODEV;
++
+ 	if (size >= BBD_BUFF_SIZE)
+ 		return -EFAULT;
+ 
++	mutex_lock(&bbd->priv[minor].lock);
+ 	if (copy_from_user(bbd->priv[minor].write_buf, buf, size)) {
++		mutex_unlock(&bbd->priv[minor].lock);
+ 		pr_err("failed to copy from user.\n");
+ 		return -EFAULT;
+ 	}
++	bbd->priv[minor].write_buf[size] = '\0';
++	mutex_unlock(&bbd->priv[minor].lock);
+ 
+ #ifdef DEBUG_1HZ_STAT
+ 	bbd_update_stat(bbd, STAT_TX_LHD, size);
+@@ -455,7 +459,7 @@ static unsigned int bbd_common_poll(struct file *filp, poll_table *wait)
+  * Receives control string from lhd and handles it
+  *
+  */
+-ssize_t bbd_control_write(
++static ssize_t bbd_control_write(
+ 	struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
+ {
+ 	struct bbd_device *bbd = filp->private_data;
+@@ -471,7 +475,7 @@ ssize_t bbd_control_write(
+ 	return bbd_control(bbd, bbd->priv[minor].write_buf, len);
+ }
+ 
+-ssize_t bbd_patch_read(
++static ssize_t bbd_patch_read(
+ 	struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+ {
+ 	ssize_t rd_size = size;
+@@ -505,7 +509,7 @@ ssize_t bbd_patch_read(
+ #ifdef BBD_PWR_STATUS
+ #define BBD_MAX_PWRSTAT_SIZE 512
+ 
+-ssize_t bbd_pwrstat_read(
++static ssize_t bbd_pwrstat_read(
+ 	struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+ {
+ 	const int MAX_SIZE = BBD_MAX_PWRSTAT_SIZE;
+@@ -735,7 +739,7 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 	 * Allocate device major number for this BBD device
+ 	 * Starts minor number from 1 to ignore BBD SHMD device
+ 	 */
+-	ret = alloc_chrdev_region(&bbd->dev_num, 1, BBD_DEVICE_INDEX, "bbd");
++	ret = alloc_chrdev_region(&bbd->dev_num, 1, BBD_DEVICE_INDEX - 1, "bbd");
+ 	if (ret) {
+ 		pr_err("failed to alloc_chrdev_region(), ret=%d", ret);
+ 		goto exit;
+@@ -744,8 +748,9 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 	/* Create class which is required for device_create() */
+ 	bbd->class = class_create("bbd");
+ 	if (IS_ERR(bbd->class)) {
+-		pr_err("failed to create class bbd\n");
+-		goto exit;
++		ret = PTR_ERR(bbd->class);
++		pr_err("failed to create class bbd, ret=%d\n", ret);
++		goto free_region;
+ 	}
+ 
+ 	/* Create BBD char devices */
+@@ -781,17 +786,16 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 		if (ret) {
+ 			pr_err("failed to cdev_add() \"%s\", ret=%d",
+ 					 bbd_dev_name[minor], ret);
+-			unregister_chrdev_region(bbd_cdev->devno, 1);
+ 			goto free_class;
+ 		}
+ 
+ 		/* Let it show in FS */
+ 		bbd_cdev->dev = device_create(bbd->class, NULL,
+ 				bbd_cdev->devno, bbd, "%s", bbd_dev_name[minor]);
+-		if (IS_ERR_OR_NULL(dev)) {
++		if (IS_ERR(bbd_cdev->dev)) {
++			ret = PTR_ERR(bbd_cdev->dev);
+ 			pr_err("failed to device_create() \"%s\", ret = %d",
+ 					bbd_dev_name[minor], ret);
+-			unregister_chrdev_region(bbd_cdev->devno, 1);
+ 			cdev_del(&bbd_cdev->cdev);
+ 			goto free_class;
+ 		}
+@@ -810,8 +814,11 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 
+ #if IS_ENABLED(CONFIG_SENSORS_SSP)
+ 	/* Now, we can initialize SSP */
+-	if (device_register(&dummy_spi.dev))
++	if (device_register(&dummy_spi.dev)) {
++		put_device(&dummy_spi.dev);
++		unregister_pm_notifier(&bbd->notifier);
+ 		goto free_class;
++	}
+ 
+ 	struct spi_device *spi = to_spi_device(dev);
+ 	void *org_priv, *new_priv;
+@@ -838,9 +845,10 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 
+ 		device_destroy(bbd->class, devno);
+ 		cdev_del(cdev);
+-		unregister_chrdev_region(devno, 1);
+ 	}
+ 	class_destroy(bbd->class);
++free_region:
++	unregister_chrdev_region(bbd->dev_num, BBD_DEVICE_INDEX - 1);
+ exit:
+ 	kvfree(bbd);
+ 	return NULL;
+@@ -848,9 +856,8 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 
+ EXPORT_SYMBOL_GPL(bbd_init);
+ 
+-void bbd_exit(struct device *dev)
++void bbd_exit(struct bbd_device *bbd)
+ {
+-	struct bbd_device *bbd = dev_get_drvdata(dev);
+ 	int minor;
+ 
+ #if IS_ENABLED(CONFIG_SENSORS_SSP)
+@@ -858,13 +865,13 @@ void bbd_exit(struct device *dev)
+ 	pssp_driver->shutdown(&dummy_spi);
+ #endif
+ 
++	unregister_pm_notifier(&bbd->notifier);
+ 	/* Remove BBD char devices */
+ 	for (minor = BBD_MINOR_SENSOR; minor < BBD_DEVICE_INDEX; minor++) {
+ 		struct bbd_cdev_priv *bbd_cdev = &bbd->priv[minor];
+ 
+ 		device_destroy(bbd->class, bbd_cdev->devno);
+ 		cdev_del(&bbd_cdev->cdev);
+-		unregister_chrdev_region(bbd_cdev->devno, 1);
+ 
+ 		pr_info("(%d,%d) unregistered /dev/%s\n",
+ 				MAJOR(bbd->dev_num), minor, bbd_dev_name[minor]);
+@@ -875,6 +882,7 @@ void bbd_exit(struct device *dev)
+ #endif
+ 	/* Remove class */
+ 	class_destroy(bbd->class);
++	unregister_chrdev_region(bbd->dev_num, BBD_DEVICE_INDEX - 1);
+ 	kvfree(bbd);
+ }
+ 
+diff --git a/google-modules/gps/broadcom/bcm47765/bbd.h b/google-modules/gps/broadcom/bcm47765/bbd.h
+index 5be699316a11..d331ef61d972 100644
+--- a/google-modules/gps/broadcom/bcm47765/bbd.h
++++ b/google-modules/gps/broadcom/bcm47765/bbd.h
+@@ -197,7 +197,7 @@ struct bbd_callbacks {
+ extern void	bbd_register(void *ext_data, struct bbd_callbacks *pcallbacks);
+ extern int	bbd_mcu_reset(void);
+ extern struct bbd_device *bbd_init(struct device *dev, bool legacy_patch);
+-extern void bbd_exit(struct device *dev);
++extern void bbd_exit(struct bbd_device *bbd);
+ extern void bcm_ssi_debug(struct device *dev, int type, bool value);
+ 
+ #endif /* __BBD_H__ */
+diff --git a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+index a5d68fb366cd..10db3748ba5c 100644
+--- a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
++++ b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.c
+@@ -67,13 +67,13 @@ static ssize_t coredump_store(struct device *dev, struct device_attribute *attr,
+ 	int length;
+ 	char *reason;
+ 	static time64_t last_trigger_time;
+-	struct sscd_segment seg;
++	struct sscd_segment seg = {};
+ 	time64_t trigger_time = ktime_get_seconds();
+ 	struct spi_device *spi = to_spi_device(dev);
+ 	struct bcm_spi_priv *priv = spi_get_drvdata(spi);
+ 	struct sscd_platform_data *pdata = dev_get_platdata(&priv->sscd_dev.dev);
+ 
+-	if (pdata->sscd_report)
++	if (!pdata || !pdata->sscd_report)
+ 		return -EPIPE;
+ 
+ 	/* Ignore the trigger time less than 30 seconds */
+@@ -463,6 +463,16 @@ static ssize_t bcm_spi_read(
+ 	return rd_size;
+ }
+ 
++static void bcm_spi_queue_rxtx(struct bcm_spi_priv *priv)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->irq_lock, flags);
++	if (!atomic_read(&priv->suspending) && priv->serial_wq)
++		queue_work(priv->serial_wq, &priv->rxtx_work);
++	spin_unlock_irqrestore(&priv->irq_lock, flags);
++}
++
+ static ssize_t bcm_spi_write(
+ 		struct file *filp, const char __user *buf,
+ 		size_t size, loff_t *ppos)
+@@ -499,9 +509,7 @@ static ssize_t bcm_spi_write(
+ 	 * kick start rxtx thread
+ 	 * we don't want to queue work in suspending and shutdown
+ 	 */
+-	if (!atomic_read(&priv->suspending))
+-		queue_work(priv->serial_wq,
+-				(struct work_struct *)&priv->rxtx_work);
++	bcm_spi_queue_rxtx(priv);
+ 
+ #ifdef DEBUG_1HZ_STAT
+ 	bbd_update_stat(priv->bbd, STAT_TX_LHD, wr_size);
+@@ -541,7 +549,7 @@ static const struct file_operations bcm_spi_fops = {
+ 
+ /* Misc. functions */
+ 
+-unsigned long bcm_clock_get_ms(void)
++static unsigned long bcm_clock_get_ms(void)
+ {
+ 	struct timespec64 t;
+ 	unsigned long now;
+@@ -555,7 +563,7 @@ unsigned long bcm_clock_get_ms(void)
+ 	return now - init_time;
+ }
+ 
+-void wait1secDelay(unsigned int count)
++static void wait1secDelay(unsigned int count)
+ {
+ 	if (count <= 100)
+ 		usleep_range(1000, 2000);
+@@ -1207,9 +1215,7 @@ static irqreturn_t bcm_irq_handler(int irq, void *pdata)
+ 	spin_unlock(&priv->irq_lock);
+ 
+ 	/* we don't want to queue work in suspending and shutdown */
+-	if (!atomic_read(&priv->suspending))
+-		queue_work(priv->serial_wq,
+-			(struct work_struct *)&priv->rxtx_work);
++	bcm_spi_queue_rxtx(priv);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1219,6 +1225,11 @@ static int gps_initialize_pinctrl(struct bcm_spi_priv *data)
+ 	int ret = 0;
+ 	struct device *dev = &data->spi->dev;
+ 
++	/* The device core selects the default state on boards without sleep pins. */
++	if (of_property_match_string(dev->of_node, "pinctrl-names", "gps_active") < 0 &&
++	    of_property_match_string(dev->of_node, "pinctrl-names", "gps_suspend") < 0)
++		return 0;
++
+ 	/* Get pinctrl if target uses pinctrl */
+ 	data->ts_pinctrl = devm_pinctrl_get(dev);
+ 	if (IS_ERR_OR_NULL(data->ts_pinctrl)) {
+@@ -1315,27 +1326,33 @@ static int bcm_spi_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++static void bcm_spi_stop_queue(struct bcm_spi_priv *priv)
++{
++	struct workqueue_struct *wq;
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->irq_lock, flags);
++	atomic_set(&priv->suspending, 1);
++	if (atomic_xchg(&priv->irq_enabled, 0))
++		disable_irq_nosync(priv->spi->irq);
++	wq = priv->serial_wq;
++	priv->serial_wq = NULL;
++	spin_unlock_irqrestore(&priv->irq_lock, flags);
++
++	synchronize_irq(priv->spi->irq);
++	if (wq)
++		destroy_workqueue(wq);
++}
++
+ static void bcm_spi_shutdown(struct spi_device *spi)
+ {
+ 	struct bcm_spi_priv *priv = spi_get_drvdata(spi);
+-	unsigned long flags;
+ 
+ #ifdef CONFIG_TRANSFER_STAT
+ 	bcm_ssi_print_trans_stat(priv);
+ #endif
+ 
+-	atomic_set(&priv->suspending, 1);
+-
+-	/* Disable irq */
+-	spin_lock_irqsave(&priv->irq_lock, flags);
+-	if (atomic_xchg(&priv->irq_enabled, 0))
+-		disable_irq_nosync(spi->irq);
+-
+-	spin_unlock_irqrestore(&priv->irq_lock, flags);
+-
+-	flush_workqueue(priv->serial_wq);
+-	destroy_workqueue(priv->serial_wq);
+-	priv->serial_wq = NULL;
++	bcm_spi_stop_queue(priv);
+ }
+ 
+ static int bcm_spi_probe(struct spi_device *spi)
+@@ -1347,7 +1364,6 @@ static int bcm_spi_probe(struct spi_device *spi)
+ 	bool skip_validity_check;
+ 	bool legacy_patch = false;
+ 	int ret;
+-	int error = 0;
+ 
+ 	/* Check GPIO# */
+ #ifndef CONFIG_OF
+@@ -1462,38 +1478,18 @@ static int bcm_spi_probe(struct spi_device *spi)
+ 		goto err_exit;
+ 	}
+ 	/* Init - pinctrl */
+-	error = gps_initialize_pinctrl(priv);
++	ret = gps_initialize_pinctrl(priv);
++	if (ret)
++		goto free_wq;
+ 
+ 	/* Register misc device */
+ 	priv->misc.minor = MISC_DYNAMIC_MINOR;
+ 	priv->misc.name = "ttyBCM";
+ 	priv->misc.fops = &bcm_spi_fops;
+ 
+-	ret = misc_register(&priv->misc);
+-	if (ret) {
+-		dev_err(&spi->dev, "Failed to register bcm_gps_spi's misc dev. err=%d\n", ret);
+-		goto free_wq;
+-	}
+-
+ 	/* Set driver data */
+ 	spi_set_drvdata(spi, priv);
+ 
+-	/* Register ssrdump platform */
+-	priv->sscd_dev = (struct platform_device){
+-		.name            = DEVICE_NAME,
+-		.driver_override = SSCD_NAME,
+-		.id              = -1,
+-		.dev             = {
+-			.platform_data = &priv->sscd_pdata,
+-			.release       = sscd_release,
+-			},
+-	};
+-
+-	platform_device_register(&priv->sscd_dev);
+-
+-	if (device_create_file(&spi->dev, &dev_attr_coredump))
+-		dev_err(&spi->dev, "Unable to create sysfs coredump entry");
+-
+ 	/* Init - miscdev stuff */
+ 	init_waitqueue_head(&priv->poll_wait);
+ 	priv->read_buf.buf = priv->_read_buf;
+@@ -1521,26 +1517,56 @@ static int bcm_spi_probe(struct spi_device *spi)
+ 	if (priv->bbd == NULL)
+ 		goto free_wq;
+ 
+-	if (device_create_file(&priv->spi->dev, &dev_attr_nstandby))
+-		dev_err(&spi->dev, "Unable to create sysfs 4775 nstandby entry");
+-
+-	if (device_create_file(&priv->spi->dev, &dev_attr_sspmcureq))
+-		dev_err(&spi->dev, "Unable to create sysfs 4775 sspmcureq entry");
+-
+ 	/* Request IRQ */
+ 	ret = devm_request_irq(&spi->dev, spi->irq, bcm_irq_handler,
+ 			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "ttyBCM", priv);
+ 	if (ret) {
+ 		dev_err(&spi->dev, "Failed to register BCM477x SPI TTY IRQ %d.\n",
+ 				spi->irq);
+-		goto free_wq;
++		goto free_bbd;
++	}
++
++	ret = misc_register(&priv->misc);
++	if (ret) {
++		dev_err(&spi->dev, "Failed to register bcm_gps_spi's misc dev. err=%d\n", ret);
++		goto free_bbd;
++	}
++
++	/* Register ssrdump platform */
++	priv->sscd_dev = (struct platform_device){
++		.name            = DEVICE_NAME,
++		.id              = -1,
++		.dev             = {
++			.platform_data = &priv->sscd_pdata,
++			.release       = sscd_release,
++			},
++	};
++
++	device_initialize(&priv->sscd_dev.dev);
++	if (device_set_driver_override(&priv->sscd_dev.dev, SSCD_NAME) ||
++	    platform_device_add(&priv->sscd_dev)) {
++		put_device(&priv->sscd_dev.dev);
++		dev_warn(&spi->dev, "Failed to register GPS coredump device\n");
++	} else {
++		priv->sscd_registered = true;
+ 	}
+ 
++	if (priv->sscd_registered && device_create_file(&spi->dev, &dev_attr_coredump))
++		dev_err(&spi->dev, "Unable to create sysfs coredump entry");
++
++	if (device_create_file(&priv->spi->dev, &dev_attr_nstandby))
++		dev_err(&spi->dev, "Unable to create sysfs 4775 nstandby entry");
++
++	if (device_create_file(&priv->spi->dev, &dev_attr_sspmcureq))
++		dev_err(&spi->dev, "Unable to create sysfs 4775 sspmcureq entry");
++
+ 	dev_info(&spi->dev, "Probe OK. ssp-host-req=%d, irq=%d, priv=0x%pK\n",
+ 			host_req, spi->irq, priv);
+ 
+ 	return 0;
+ 
++free_bbd:
++	bbd_exit(priv->bbd);
+ free_wq:
+ 	if (priv->serial_wq)
+ 		destroy_workqueue(priv->serial_wq);
+@@ -1552,37 +1578,28 @@ static int bcm_spi_probe(struct spi_device *spi)
+ static void bcm_spi_remove(struct spi_device *spi)
+ {
+ 	struct bcm_spi_priv *priv = spi_get_drvdata(spi);
+-	unsigned long flags;
+-
+-	atomic_set(&priv->suspending, 1);
+-
+-	/* Disable irq */
+-	spin_lock_irqsave(&priv->irq_lock, flags);
+-	if (atomic_xchg(&priv->irq_enabled, 0))
+-		disable_irq_nosync(spi->irq);
+ 
+-	spin_unlock_irqrestore(&priv->irq_lock, flags);
++	misc_deregister(&priv->misc);
++	device_remove_file(&spi->dev, &dev_attr_nstandby);
++	device_remove_file(&spi->dev, &dev_attr_sspmcureq);
++	if (priv->sscd_registered)
++		device_remove_file(&spi->dev, &dev_attr_coredump);
+ 
+-	/* Flush work */
+-	flush_workqueue(priv->serial_wq);
+-	destroy_workqueue(priv->serial_wq);
++	bcm_spi_stop_queue(priv);
+ 	if (priv->ts_pinctrl) {
+ 		if (gps_pinctrl_select(priv, false) < 0)
+ 			dev_err(&priv->spi->dev, "Cannot get idle pinctrl state\n");
+ 	}
+ 
+ 	/* Free everything */
+-	bbd_exit(&spi->dev);
+-
+-	/* Clean ssr dump driver */
+-	platform_device_unregister(&priv->sscd_dev);
++	bbd_exit(priv->bbd);
+ 
+-	device_remove_file(&priv->spi->dev, &dev_attr_nstandby);
+-	device_remove_file(&priv->spi->dev, &dev_attr_sspmcureq);
+-	device_remove_file(&priv->spi->dev, &dev_attr_coredump);
++	if (priv->sscd_registered)
++		platform_device_unregister(&priv->sscd_dev);
+ }
+ 
+ static const struct spi_device_id bcm_spi_id[] = {
++	{"bcm4775", 0},
+ 	{"ssp-spi", 0},
+ 	{}
+ };
+diff --git a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h
+index d4231a3ecbc6..8e0e7913e713 100644
+--- a/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h
++++ b/google-modules/gps/broadcom/bcm47765/bcm_gps_spi.h
+@@ -222,6 +222,7 @@ struct bcm_spi_priv {
+ 	struct bbd_device *bbd;
+ 	/* To register ssrdump platform */
+ 	struct platform_device sscd_dev;
++	bool sscd_registered;
+ 	/* To register ssrdump driver */
+ 	struct sscd_platform_data sscd_pdata;
+ };
+diff --git a/google-modules/nfc/ese/st33spi.c b/google-modules/nfc/ese/st33spi.c
+index e55461de2b00..5cfff1e47302 100644
+--- a/google-modules/nfc/ese/st33spi.c
++++ b/google-modules/nfc/ese/st33spi.c
+@@ -188,13 +188,16 @@ static ssize_t st33spi_state_store(struct device *dev,
+ 	struct s3c64xx_spi_csinfo *cs;
+ 	int new_spi_state;
+ 	int new_se_reset_state;
++	int ret;
+ 
+-	if (!kstrtoint(buf, 10, &new_spi_state)) {
+-		/* Only 0 or 33 allowed */
+-		if (new_spi_state != 0 && new_spi_state != 33) {
+-			dev_err(dev, "%s: incorrect parameter\n", __func__);
+-			return -EINVAL;
+-		}
++	ret = kstrtoint(buf, 10, &new_spi_state);
++	if (ret)
++		return ret;
++
++	/* Only 0 or 33 allowed */
++	if (new_spi_state != 0 && new_spi_state != 33) {
++		dev_err(dev, "%s: incorrect parameter\n", __func__);
++		return -EINVAL;
+ 	}
+ 
+ 	spi = to_spi_device(dev);
+@@ -202,8 +205,10 @@ static ssize_t st33spi_state_store(struct device *dev,
+ 		return -ENODEV;
+ 
+ 	st33spi = spi_get_drvdata(spi);
+-	if (st33spi == NULL)
++	if (st33spi == NULL) {
++		mutex_unlock(&device_list_lock);
+ 		return -ENODEV;
++	}
+ 
+ 	cs = st33spi->st33spi_csinfo;
+ 	if (cs == NULL)
+@@ -296,8 +301,10 @@ static ssize_t st33spi_read(struct file *filp, char __user *buf, size_t count,
+ 
+ 	st33spi = filp->private_data;
+ 
+-	if (st33spi == NULL)
++	if (st33spi == NULL) {
++		mutex_unlock(&device_list_lock);
+ 		return -ENODEV;
++	}
+ 
+ 	if (!st33spi->spi_state) {
+ 		dev_warn(&st33spi->spi->dev, "st33spi: spi is not enabled, abort read process\n");
+@@ -338,8 +345,10 @@ static ssize_t st33spi_write(struct file *filp, const char __user *buf,
+ 
+ 	st33spi = filp->private_data;
+ 
+-	if (st33spi == NULL)
++	if (st33spi == NULL) {
++		mutex_unlock(&device_list_lock);
+ 		return -ENODEV;
++	}
+ 
+ 	if (!st33spi->spi_state) {
+ 		dev_warn(&st33spi->spi->dev, "st33spi: spi is not enabled, abort write process\n");
+@@ -832,8 +841,10 @@ static int st33spi_open(struct inode *inode, struct file *filp)
+ 		}
+ 	}
+ 
+-	if (st33spi == NULL)
++	if (st33spi == NULL) {
++		mutex_unlock(&device_list_lock);
+ 		return -ENODEV;
++	}
+ 
+ 	if (status) {
+ 		dev_dbg(&st33spi->spi->dev, "st33spi: nothing for minor %d\n",
+@@ -1066,6 +1077,7 @@ static int st33spi_parse_dt(struct device *dev, struct st33spi_data *pdata)
+ 	} else {
+ 		pdata->spi_state = 0;
+ 	}
++	of_node_put(data_np);
+ 	dev_info(dev, "Default st33spi state: %d\n", pdata->spi_state);
+ 
+ 	pdata->pinctrl = devm_pinctrl_get(dev);
+@@ -1114,8 +1126,10 @@ static int st33spi_probe(struct spi_device *spi)
+ 
+ 	/* Allocate driver data */
+ 	st33spi = kzalloc(sizeof(*st33spi), GFP_KERNEL);
+-	if (!st33spi)
+-		return -ENOMEM;
++	if (!st33spi) {
++		status = -ENOMEM;
++		goto err_class;
++	}
+ 
+ 	/* Initialize the driver data */
+ 	st33spi->spi = spi;
+@@ -1135,13 +1149,18 @@ static int st33spi_probe(struct spi_device *spi)
+ 		st33spi->devt = MKDEV(st33spi_major, minor);
+ 		dev = device_create(st33spi_class, &spi->dev, st33spi->devt,
+ 				    st33spi, "st33spi");
+-		status = PTR_ERR_OR_ZERO(dev);
+-
+-		status = sysfs_create_group(&dev->kobj, &st33spi_attr_grp);
+-		if (status) {
+-			dev_err(&spi->dev, "sysfs_create_group failed\n");
++		if (IS_ERR(dev)) {
++			status = PTR_ERR(dev);
++			dev_err(&spi->dev, "device_create failed: %d\n", status);
++		} else {
++			status = sysfs_create_group(&dev->kobj, &st33spi_attr_grp);
++			if (status) {
++				dev_err(&spi->dev, "sysfs_create_group failed\n");
++				device_destroy(st33spi_class, st33spi->devt);
++			} else {
++				st33spi->st33spi_csinfo = spi_get_ctldata(spi);
++			}
+ 		}
+-		st33spi->st33spi_csinfo = spi_get_ctldata(spi);
+ 	} else {
+ 		dev_dbg(&spi->dev, "%s : no minor number available!\n",
+ 			__FILE__);
+@@ -1160,8 +1179,10 @@ static int st33spi_probe(struct spi_device *spi)
+ 	/* set timings for ST33 */
+ #ifdef ST33NFC_QCOM
+ 	spi_param = devm_kzalloc(dev, sizeof(spi_param), GFP_KERNEL);
+-	if (spi_param == NULL)
+-		return -ENOMEM;
++	if (spi_param == NULL) {
++		status = -ENOMEM;
++		goto err_device;
++	}
+ 
+ 	/* Initialize the driver data */
+ 	spi_param->spi_cs_clk_delay = 90;
+@@ -1180,18 +1201,34 @@ static int st33spi_probe(struct spi_device *spi)
+ 
+ 	if (status == 0) {
+ 		spi_set_drvdata(spi, st33spi);
+-		(void)st33spi_parse_dt(&spi->dev, st33spi);
++		status = st33spi_parse_dt(&spi->dev, st33spi);
++		if (status)
++			goto err_device;
+ 		if (!st33spi->spi_state) {
+ 			dev_dbg(&spi->dev, "st33spi: probe - put spi pins to low \n");
+ 			st33spi_pinctrl_configure(st33spi, false);
+ 		} else {
+ 			st33spi_pinctrl_configure(st33spi, true);
+ 		}
+-	} else {
+-		kfree(st33spi);
++		return 0;
+ 	}
+ 
++	kfree(st33spi);
++err_class:
++#ifdef GKI_MODULE
++	class_destroy(st33spi_class);
++	unregister_chrdev(st33spi_major, "spi");
++#endif
+ 	return status;
++
++err_device:
++	mutex_lock(&device_list_lock);
++	list_del(&st33spi->device_entry);
++	device_destroy(st33spi_class, st33spi->devt);
++	clear_bit(minor, minors);
++	mutex_unlock(&device_list_lock);
++	kfree(st33spi);
++	goto err_class;
+ }
+ 
+ static void st33spi_remove(struct spi_device *spi)
+diff --git a/google-modules/nfc/ese/st54spi.c b/google-modules/nfc/ese/st54spi.c
+index 13bef488e796..ad5977277c28 100644
+--- a/google-modules/nfc/ese/st54spi.c
++++ b/google-modules/nfc/ese/st54spi.c
+@@ -1049,12 +1049,14 @@ static int st54spi_probe(struct spi_device *spi)
+ 	BUILD_BUG_ON(N_SPI_MINORS > 256);
+ 	st54spi_major =
+ 		__register_chrdev(0, 0, N_SPI_MINORS, "spi", &st54spi_fops);
++	if (st54spi_major < 0)
++		return st54spi_major;
+ 	dev_info(&spi->dev, "Loading st54spi driver, major: %d\n",
+ 		 st54spi_major);
+ 
+ 	st54spi_class = class_create("st54spi");
+ 	if (IS_ERR(st54spi_class)) {
+-		unregister_chrdev(st54spi_major, "st54spi");
++		unregister_chrdev(st54spi_major, "spi");
+ 		return PTR_ERR(st54spi_class);
+ 	}
+ #endif
+diff --git a/google-modules/nfc/st21nfc.c b/google-modules/nfc/st21nfc.c
+index fac627ddf460..56c4792e4a6b 100644
+--- a/google-modules/nfc/st21nfc.c
++++ b/google-modules/nfc/st21nfc.c
+@@ -152,7 +152,7 @@ static int st21nfc_clock_select(struct st21nfc_device *st21nfc_dev)
+ {
+ 	int ret = 0;
+ 
+-	st21nfc_dev->s_clk = clk_get(&st21nfc_dev->client->dev, "nfc_ref_clk");
++	st21nfc_dev->s_clk = devm_clk_get(&st21nfc_dev->client->dev, "nfc_ref_clk");
+ 
+ 	/* if NULL we assume external crystal and dont fail */
+ 	if ((st21nfc_dev->s_clk == NULL) || IS_ERR(st21nfc_dev->s_clk))
+@@ -300,12 +300,30 @@ static int st21nfc_loc_set_polaritymode(struct st21nfc_device *st21nfc_dev,
+ }
+ 
+ 
+-static void st21nfc_power_stats_switch(
+-	struct st21nfc_device *st21nfc_dev, uint64_t current_time_ms,
+-	enum st21nfc_power_state old_state, enum st21nfc_power_state new_state,
+-	bool is_ntf)
++static void st21nfc_power_stats_switch(struct st21nfc_device *st21nfc_dev,
++				       enum st21nfc_power_state new_state, bool is_ntf)
+ {
++	enum st21nfc_power_state old_state;
++	uint64_t current_time_ms;
++
+ 	mutex_lock(&st21nfc_dev->pidle_mutex);
++	old_state = st21nfc_dev->pw_current;
++	if (!is_ntf) {
++		int level = gpiod_get_value_cansleep(st21nfc_dev->gpiod_pidle);
++
++		if (level < 0) {
++			dev_err_ratelimited(&st21nfc_dev->client->dev,
++					    "Cannot read PIDLE: %d\n", level);
++			goto out;
++		}
++		new_state = (!!level != st21nfc_dev->pidle_active_low) ?
++			    ST21NFC_ACTIVE : ST21NFC_IDLE;
++		/* A queued IRQ and a resume check can sample the same level. */
++		if ((new_state == ST21NFC_IDLE) == (old_state == ST21NFC_IDLE) &&
++		    st21nfc_dev->pw_states[old_state].count)
++			goto out;
++	}
++	current_time_ms = ktime_to_ms(ktime_get_boottime());
+ 
+ 	if (new_state == old_state) {
+ 		if ((st21nfc_dev->pw_states[ST21NFC_IDLE].last_entry != 0) ||
+@@ -322,8 +340,7 @@ static void st21nfc_power_stats_switch(
+ 			else if (new_state == ST21NFC_ACTIVE_RW)
+ 				st21nfc_dev->pw_states_err.act_rw_to_act_rw++;
+ 
+-			mutex_unlock(&st21nfc_dev->pidle_mutex);
+-			return;
++			goto out;
+ 		}
+ 	} else if (!is_ntf &&
+ 		new_state == ST21NFC_ACTIVE &&
+@@ -354,27 +371,17 @@ static void st21nfc_power_stats_switch(
+ 	st21nfc_dev->pw_current = new_state;
+ 	st21nfc_dev->pw_states[new_state].last_entry = current_time_ms;
+ 
++out:
+ 	mutex_unlock(&st21nfc_dev->pidle_mutex);
+ }
+ 
+-static void st21nfc_power_stats_idle_signal(struct st21nfc_device *st21nfc_dev)
+-{
+-	uint64_t current_time_ms = ktime_to_ms(ktime_get_boottime());
+-	bool is_active = (bool) gpiod_get_value(st21nfc_dev->gpiod_pidle);
+-	is_active = st21nfc_dev->pidle_active_low ? !is_active : is_active;
+-
+-	st21nfc_power_stats_switch(st21nfc_dev, current_time_ms,
+-		st21nfc_dev->pw_current, is_active ? ST21NFC_ACTIVE : ST21NFC_IDLE,
+-		false);
+-}
+-
+ static void st21nfc_pstate_wq(struct work_struct *work)
+ {
+ 	struct st21nfc_device *st21nfc_dev = container_of(work,
+ 							struct st21nfc_device,
+ 							st_p_work);
+ 
+-	st21nfc_power_stats_idle_signal(st21nfc_dev);
++	st21nfc_power_stats_switch(st21nfc_dev, ST21NFC_IDLE, false);
+ }
+ 
+ static irqreturn_t st21nfc_dev_power_stats_handler(int irq, void *dev_id)
+@@ -389,8 +396,7 @@ static irqreturn_t st21nfc_dev_power_stats_handler(int irq, void *dev_id)
+ static void st21nfc_power_stats_filter(
+ 	struct st21nfc_device *st21nfc_dev, char *buf, size_t count)
+ {
+-	uint64_t current_time_ms = ktime_to_ms(ktime_get_boottime());
+-	__u16 ntf_opcode = nci_opcode(buf);
++	__u16 ntf_opcode;
+ 
+ 	if (IS_ERR(st21nfc_dev->gpiod_pidle))
+ 		return;
+@@ -409,18 +415,17 @@ static void st21nfc_power_stats_filter(
+ 		return;
+ 	}
+ 
+-	if (nci_mt(buf) != NCI_MT_NTF_PKT
+-		&& nci_opcode_gid(ntf_opcode) != NCI_GID_PROPRIETARY)
++	ntf_opcode = nci_opcode(buf);
++	if (nci_mt(buf) != NCI_MT_NTF_PKT ||
++	    nci_opcode_gid(ntf_opcode) != NCI_GID_PROPRIETARY)
+ 		return;
+ 
+ 	switch (ntf_opcode) {
+ 	case PROP_PWR_MON_RW_OFF_NTF:
+-		st21nfc_power_stats_switch(st21nfc_dev, current_time_ms,
+-			st21nfc_dev->pw_current, ST21NFC_ACTIVE, true);
++		st21nfc_power_stats_switch(st21nfc_dev, ST21NFC_ACTIVE, true);
+ 		break;
+ 	case PROP_PWR_MON_RW_ON_NTF:
+-		st21nfc_power_stats_switch(st21nfc_dev, current_time_ms,
+-			st21nfc_dev->pw_current, ST21NFC_ACTIVE_RW, true);
++		st21nfc_power_stats_switch(st21nfc_dev, ST21NFC_ACTIVE_RW, true);
+ 		break;
+ 	default:
+ 		return;
+@@ -434,7 +439,7 @@ static ssize_t st21nfc_dev_read(struct file *filp, char __user *buf,
+ 	struct st21nfc_device *st21nfc_dev = container_of(filp->private_data,
+ 						       struct st21nfc_device,
+ 						       st21nfc_device);
+-	int ret, idle = 0;
++	int ret, total, idle = 0;
+ 
+ 	if (count == 0)
+ 		return 0;
+@@ -453,18 +458,22 @@ static ssize_t st21nfc_dev_read(struct file *filp, char __user *buf,
+ 		mutex_unlock(&st21nfc_dev->read_mutex);
+ 		return ret;
+ 	}
++	total = ret;
+ 	if (st21nfc_dev->r_state_current == ST21NFC_HEADER) {
+ 		/* Counting idle index */
+ 		for (idle = 0;
+-		     idle < ret && st21nfc_dev->buffer[idle] == IDLE_CHARACTER;
++		     idle < total && st21nfc_dev->buffer[idle] == IDLE_CHARACTER;
+ 		     idle++)
+ 			;
+ 
+ 		if (idle > 0 && idle < HEADER_LENGTH) {
+-			memmove(st21nfc_dev->buffer,
+-				st21nfc_dev->buffer + idle, ret - idle);
++			int remaining = total - idle;
++
++			if (remaining > 0)
++				memmove(st21nfc_dev->buffer,
++					st21nfc_dev->buffer + idle, remaining);
+ 			ret = i2c_master_recv(st21nfc_dev->client,
+-					      st21nfc_dev->buffer + ret - idle,
++					      st21nfc_dev->buffer + remaining,
+ 					      idle);
+ 			if (ret < 0) {
+ 				dev_err(&st21nfc_dev->client->dev,
+@@ -472,26 +481,22 @@ static ssize_t st21nfc_dev_read(struct file *filp, char __user *buf,
+ 				mutex_unlock(&st21nfc_dev->read_mutex);
+ 				return ret;
+ 			}
+-			ret = count;
++			total = remaining + ret;
+ 		}
+ 	}
+-	mutex_unlock(&st21nfc_dev->read_mutex);
+ 
+-	if (ret < 0) {
+-		dev_err(&st21nfc_dev->client->dev, "i2c_master_recv returned %d\n", ret);
+-		return ret;
+-	}
+-	if (ret > count) {
+-		dev_err(&st21nfc_dev->client->dev, "received too many bytes from i2c (%d)\n", ret);
++	if (total > count) {
++		dev_err(&st21nfc_dev->client->dev, "received too many bytes from i2c (%d)\n", total);
++		mutex_unlock(&st21nfc_dev->read_mutex);
+ 		return -EIO;
+ 	}
+ 
+ 	if (idle < HEADER_LENGTH) {
+ 		st21nfc_power_stats_filter(st21nfc_dev, st21nfc_dev->buffer,
+-					   ret);
++					   total);
+ 		/* change state only if a payload is detected, i.e. size > 0*/
+ 		if ((st21nfc_dev->r_state_current == ST21NFC_HEADER) &&
+-			(st21nfc_dev->buffer[2] > 0)) {
++		    (total >= 3) && (st21nfc_dev->buffer[2] > 0)) {
+ 			st21nfc_dev->r_state_current = ST21NFC_PAYLOAD;
+ 			dev_dbg(&st21nfc_dev->client->dev, "new state = ST21NFC_PAYLOAD\n");
+ 		} else {
+@@ -500,12 +505,14 @@ static ssize_t st21nfc_dev_read(struct file *filp, char __user *buf,
+ 		}
+ 	}
+ 
+-	if (copy_to_user(buf, st21nfc_dev->buffer, ret)) {
++	if (copy_to_user(buf, st21nfc_dev->buffer, total)) {
+ 		dev_warn(&st21nfc_dev->client->dev, "failed to copy to user space\n");
++		mutex_unlock(&st21nfc_dev->read_mutex);
+ 		return -EFAULT;
+ 	}
+ 
+-	return ret;
++	mutex_unlock(&st21nfc_dev->read_mutex);
++	return total;
+ }
+ 
+ static ssize_t st21nfc_dev_write(struct file *filp, const char __user *buf,
+@@ -518,6 +525,9 @@ static ssize_t st21nfc_dev_write(struct file *filp, const char __user *buf,
+ 
+ 	dev_dbg(&st21nfc_dev->client->dev, "st21nfc_dev ptr %p\n", st21nfc_dev);
+ 
++	if (count == 0)
++		return 0;
++
+ 	if (count > MAX_BUFFER_SIZE)
+ 		count = MAX_BUFFER_SIZE;
+ 
+@@ -545,14 +555,18 @@ static int st21nfc_dev_open(struct inode *inode, struct file *filp)
+ 	struct st21nfc_device *st21nfc_dev = container_of(filp->private_data,
+ 						       struct st21nfc_device,
+ 						       st21nfc_device);
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&st21nfc_dev->irq_enabled_lock, flags);
+ 	if (st21nfc_dev->device_open) {
+ 		ret = -EBUSY;
+ 	} else {
+ 		st21nfc_dev->device_open = true;
+-		if (st21nfc_dev->clk_pad)
+-			st21nfc_exynos_clk_control(st21nfc_dev, true);
+ 	}
++	spin_unlock_irqrestore(&st21nfc_dev->irq_enabled_lock, flags);
++
++	if (!ret && st21nfc_dev->clk_pad)
++		st21nfc_exynos_clk_control(st21nfc_dev, true);
+ 	return ret;
+ }
+ 
+@@ -562,8 +576,11 @@ static int st21nfc_release(struct inode *inode, struct file *file)
+ 	struct st21nfc_device *st21nfc_dev = container_of(file->private_data,
+ 						       struct st21nfc_device,
+ 						       st21nfc_device);
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&st21nfc_dev->irq_enabled_lock, flags);
+ 	st21nfc_dev->device_open = false;
++	spin_unlock_irqrestore(&st21nfc_dev->irq_enabled_lock, flags);
+ 	if (st21nfc_dev->clk_pad) {
+ 		st21nfc_exynos_clk_control(st21nfc_dev, false);
+ 	}
+@@ -885,6 +902,7 @@ static const struct acpi_gpio_mapping acpi_st21nfc_gpios[] = {
+ static int st21nfc_probe(struct i2c_client *client)
+ {
+ 	int ret;
++	bool pidle_irq_requested = false;
+ 	struct st21nfc_device *st21nfc_dev;
+ 	struct device *dev = &client->dev;
+ 
+@@ -902,6 +920,7 @@ static int st21nfc_probe(struct i2c_client *client)
+ 	/* store for later use */
+ 	st21nfc_dev->client = client;
+ 	st21nfc_dev->r_state_current = ST21NFC_HEADER;
++	spin_lock_init(&st21nfc_dev->irq_enabled_lock);
+ 	client->adapter->retries = 1;
+ 
+ 	ret = acpi_dev_add_driver_gpios(ACPI_COMPANION(dev),
+@@ -960,6 +979,7 @@ static int st21nfc_probe(struct i2c_client *client)
+ 			dev_err(dev, "devm_request_irq for power stats idle failed\n");
+ 			goto err_pidle_workqueue;
+ 		}
++		pidle_irq_requested = true;
+ 
+ 		ret = sysfs_create_file(&dev->kobj,
+ 					&dev_attr_power_stats.attr);
+@@ -1031,7 +1051,6 @@ static int st21nfc_probe(struct i2c_client *client)
+ 	/* init mutex and queues */
+ 	init_waitqueue_head(&st21nfc_dev->read_wq);
+ 	mutex_init(&st21nfc_dev->read_mutex);
+-	spin_lock_init(&st21nfc_dev->irq_enabled_lock);
+ 	dev_dbg(dev, "debug irq_gpio = %d, client-irq =  %d\n",
+ 		desc_to_gpio(st21nfc_dev->gpiod_irq), client->irq);
+ 	if (!IS_ERR(st21nfc_dev->gpiod_pidle)) {
+@@ -1075,8 +1094,11 @@ static int st21nfc_probe(struct i2c_client *client)
+ 	}
+ err_pidle_workqueue:
+ 	if (!IS_ERR(st21nfc_dev->gpiod_pidle)) {
+-		mutex_destroy(&st21nfc_dev->pidle_mutex);
++		if (pidle_irq_requested)
++			devm_free_irq(dev, st21nfc_dev->irq_pw_stats_idle,
++				      st21nfc_dev);
+ 		destroy_workqueue(st21nfc_dev->st_p_wq);
++		mutex_destroy(&st21nfc_dev->pidle_mutex);
+ 	}
+ 	return ret;
+ }
+@@ -1088,6 +1110,10 @@ static void st21nfc_remove(struct i2c_client *client)
+ 	st21nfc_clock_deselect(st21nfc_dev);
+ 	misc_deregister(&st21nfc_dev->st21nfc_device);
+ 	if (!IS_ERR(st21nfc_dev->gpiod_pidle)) {
++		devm_free_irq(&client->dev, st21nfc_dev->irq_pw_stats_idle,
++			      st21nfc_dev);
++		if (st21nfc_dev->st_p_wq)
++			destroy_workqueue(st21nfc_dev->st_p_wq);
+ 		sysfs_remove_file(&client->dev.kobj,
+ 				  &dev_attr_power_stats.attr);
+ 		mutex_destroy(&st21nfc_dev->pidle_mutex);
+@@ -1120,15 +1146,8 @@ static int st21nfc_resume(struct device *device)
+ 			st21nfc_dev->irq_wake_up = false;
+ 	}
+ 
+-	if (!IS_ERR(st21nfc_dev->gpiod_pidle)) {
+-		bool is_active = (bool) gpiod_get_value(st21nfc_dev->gpiod_pidle);
+-		is_active = st21nfc_dev->pidle_active_low ? !is_active : is_active;
+-		if((st21nfc_dev->pw_current == ST21NFC_IDLE && is_active) ||
+-		   (st21nfc_dev->pw_current == ST21NFC_ACTIVE && !is_active)) {
+-			queue_work(st21nfc_dev->st_p_wq,
+-				   &(st21nfc_dev->st_p_work));
+-		}
+-	}
++	if (!IS_ERR(st21nfc_dev->gpiod_pidle))
++		queue_work(st21nfc_dev->st_p_wq, &st21nfc_dev->st_p_work);
+ 	return 0;
+ }
+ 
+diff --git a/google-modules/touch/common/goog_touch_interface.c b/google-modules/touch/common/goog_touch_interface.c
+index f51195f2c2a5..5bc3c80173a8 100644
+--- a/google-modules/touch/common/goog_touch_interface.c
++++ b/google-modules/touch/common/goog_touch_interface.c
+@@ -2116,18 +2116,33 @@ void gti_debug_input_update(struct goog_touch_interface *gti) { }
+  */
+ struct drm_connector *get_bridge_connector(struct drm_bridge *bridge)
+ {
+-	struct drm_connector *connector;
++	struct drm_connector *connector = NULL;
+ 	struct drm_connector_list_iter conn_iter;
+ 
++	if (!bridge || !bridge->dev || !bridge->encoder)
++		return NULL;
++
+ 	drm_connector_list_iter_begin(bridge->dev, &conn_iter);
+ 	drm_for_each_connector_iter(connector, &conn_iter) {
+-		if (connector->encoder == bridge->encoder)
++		if (connector->encoder == bridge->encoder) {
++			drm_connector_get(connector);
+ 			break;
++		}
+ 	}
+ 	drm_connector_list_iter_end(&conn_iter);
+ 	return connector;
+ }
+ 
++static void gti_update_bridge_connector(struct goog_touch_interface *gti,
++					struct drm_bridge *bridge)
++{
++	struct drm_connector *conn = get_bridge_connector(bridge);
++
++	if (gti->connector)
++		drm_connector_put(gti->connector);
++	gti->connector = conn;
++}
++
+ static void panel_set_op_hz(struct work_struct *work)
+ {
+ 	struct goog_touch_interface *gti = container_of(work,
+@@ -2153,7 +2168,7 @@ static int panel_notifier_call(
+ 	GOOG_LOGI(gti, "\n");
+ 
+ 	if (!gti->connector || !gti->connector->state)
+-		gti->connector = get_bridge_connector(&gti->panel_bridge);
++		gti_update_bridge_connector(gti, gti->panel_bridge);
+ 
+ 	if (!gti->connector) return 0;
+ 
+@@ -2177,14 +2192,15 @@ static int panel_notifier_call(
+ 	return 0;
+ }
+ 
+-static int panel_bridge_attach(struct drm_bridge *bridge, enum drm_bridge_attach_flags flags)
++static int panel_bridge_attach(struct drm_bridge *bridge, struct drm_encoder *encoder,
++			       enum drm_bridge_attach_flags flags)
+ {
+ 	struct goog_touch_interface *gti =
+-		container_of(bridge, struct goog_touch_interface, panel_bridge);
++		container_of(bridge, struct gti_panel_bridge, bridge)->gti;
+ 
+ 	if (gti->panel_notifier_enabled) {
+ 		if (!gti->connector || !gti->connector->state)
+-			gti->connector = get_bridge_connector(&gti->panel_bridge);
++			gti->connector = get_bridge_connector(gti->panel_bridge);
+ 
+ 		if (!gti->connector) {
+ 			GOOG_LOGW(gti, "can't get panel connector to resgister notification!\n");
+@@ -2206,11 +2222,11 @@ static int panel_bridge_attach(struct drm_bridge *bridge, enum drm_bridge_attach
+ static void panel_bridge_detach(struct drm_bridge *bridge)
+ {
+ 	struct goog_touch_interface *gti =
+-		container_of(bridge, struct goog_touch_interface, panel_bridge);
++		container_of(bridge, struct gti_panel_bridge, bridge)->gti;
+ 
+ 	if (gti->panel_notifier_enabled) {
+ 		if (!gti->connector || !gti->connector->state)
+-			gti->connector = get_bridge_connector(&gti->panel_bridge);
++			gti_update_bridge_connector(gti, gti->panel_bridge);
+ 
+ 		if (!gti->connector) return;
+ 
+@@ -2221,12 +2237,16 @@ static void panel_bridge_detach(struct drm_bridge *bridge)
+ 		if (is_exynos_drm_connector(gti->connector))
+ 			exynos_panel_unregister_notifier(gti->connector, &gti->panel_notifier);
+ 	}
++	if (gti->connector) {
++		drm_connector_put(gti->connector);
++		gti->connector = NULL;
++	}
+ }
+ 
+-static void panel_bridge_enable(struct drm_bridge *bridge)
++static void panel_bridge_enable(struct drm_bridge *bridge, struct drm_atomic_commit *state)
+ {
+ 	struct goog_touch_interface *gti =
+-		container_of(bridge, struct goog_touch_interface, panel_bridge);
++		container_of(bridge, struct gti_panel_bridge, bridge)->gti;
+ 
+ 	if (gti->panel_is_lp_mode) {
+ 		GOOG_DBG(gti, "skip screen-on because of panel_is_lp_mode enabled!\n");
+@@ -2236,10 +2256,10 @@ static void panel_bridge_enable(struct drm_bridge *bridge)
+ 	goog_set_display_state(gti, GTI_DISPLAY_STATE_ON);
+ }
+ 
+-static void panel_bridge_disable(struct drm_bridge *bridge)
++static void panel_bridge_disable(struct drm_bridge *bridge, struct drm_atomic_commit *state)
+ {
+ 	struct goog_touch_interface *gti =
+-		container_of(bridge, struct goog_touch_interface, panel_bridge);
++		container_of(bridge, struct gti_panel_bridge, bridge)->gti;
+ 
+ 	if (bridge->encoder && bridge->encoder->crtc) {
+ 		const struct drm_crtc_state *crtc_state = bridge->encoder->crtc->state;
+@@ -2279,10 +2299,10 @@ static void panel_bridge_mode_set(struct drm_bridge *bridge,
+ 	int ret = 0;
+ 	bool panel_is_lp_mode;
+ 	struct goog_touch_interface *gti =
+-		container_of(bridge, struct goog_touch_interface, panel_bridge);
++		container_of(bridge, struct gti_panel_bridge, bridge)->gti;
+ 
+ 	if (!gti->connector || !gti->connector->state)
+-		gti->connector = get_bridge_connector(bridge);
++		gti_update_bridge_connector(gti, bridge);
+ 
+ 	panel_is_lp_mode = panel_bridge_is_lp_mode(gti->connector);
+ 	if (gti->panel_is_lp_mode != panel_is_lp_mode) {
+@@ -2315,52 +2335,51 @@ static void panel_bridge_mode_set(struct drm_bridge *bridge,
+ 	}
+ }
+ 
++#include <drm/drm_atomic_state_helper.h>
+ static const struct drm_bridge_funcs panel_bridge_funcs = {
+ 	.attach = panel_bridge_attach,
+ 	.detach = panel_bridge_detach,
+-	.enable = panel_bridge_enable,
+-	.disable = panel_bridge_disable,
++	.atomic_create_state = drm_atomic_helper_bridge_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
++	.atomic_enable = panel_bridge_enable,
++	.atomic_disable = panel_bridge_disable,
+ 	.mode_set = panel_bridge_mode_set,
+ };
+ 
+ static int register_panel_bridge(struct goog_touch_interface *gti)
+ {
++	struct gti_panel_bridge *pbridge;
++
+ 	GOOG_LOGI(gti, "\n");
+ 
+ 	INIT_WORK(&gti->set_op_hz_work, panel_set_op_hz);
+ 
++	pbridge = devm_drm_bridge_alloc(gti->vendor_dev, struct gti_panel_bridge,
++					bridge, &panel_bridge_funcs);
++	if (IS_ERR(pbridge))
++		return PTR_ERR(pbridge);
++	pbridge->gti = gti;
++	gti->panel_bridge = &pbridge->bridge;
+ #ifdef CONFIG_OF
+-	gti->panel_bridge.of_node = gti->vendor_dev->of_node;
++	gti->panel_bridge->of_node = gti->vendor_dev->of_node;
+ #endif
+-	gti->panel_bridge.funcs = &panel_bridge_funcs;
+-	drm_bridge_add(&gti->panel_bridge);
++	drm_bridge_add(gti->panel_bridge);
+ 
+ 	return 0;
+ }
+ 
+ static void unregister_panel_bridge(struct drm_bridge *bridge)
+ {
+-	struct goog_touch_interface *gti =
+-		container_of(bridge, struct goog_touch_interface, panel_bridge);
+-	struct drm_bridge *node;
++	struct goog_touch_interface *gti;
+ 
++	if (!bridge)
++		return;
++	gti = container_of(bridge, struct gti_panel_bridge, bridge)->gti;
+ 	GOOG_LOGI(gti, "\n");
++	/* Bridges are auto-detached during encoder cleanup on Linux 7.4. */
+ 	drm_bridge_remove(bridge);
+-
+-	if (!bridge->dev) /* not attached */
+-		return;
+-
+-	drm_modeset_lock(&bridge->dev->mode_config.connection_mutex, NULL);
+-	list_for_each_entry(node, &bridge->encoder->bridge_chain, chain_node) {
+-		if (node == bridge) {
+-			if (bridge->funcs->detach)
+-				bridge->funcs->detach(bridge);
+-			list_del(&bridge->chain_node);
+-			break;
+-		}
+-	}
+-	drm_modeset_unlock(&bridge->dev->mode_config.connection_mutex);
+-	bridge->dev = NULL;
++	gti->panel_bridge = NULL;
+ }
+ 
+ /*-----------------------------------------------------------------------------
+@@ -2423,7 +2442,7 @@ static int goog_do_selftest(struct goog_touch_interface *gti)
+ {
+ 	int ret = 0;
+ 	ret = goog_process_vendor_cmd(gti, GTI_CMD_SELFTEST);
+-	if (gti->reset_after_selftest && ret != EOPNOTSUPP) {
++	if (gti->reset_after_selftest && ret != -EOPNOTSUPP) {
+ 		gti->cmd.reset_cmd.setting = GTI_RESET_MODE_AUTO;
+ 		goog_process_vendor_cmd(gti, GTI_CMD_RESET);
+ 	}
+@@ -2516,7 +2535,7 @@ int goog_get_config_name(struct device_node *node, int id, char *name, size_t si
+ 
+ 	err = of_property_read_string_index(node, "goog,config_names", id, &config_name);
+ 	if (err == 0) {
+-		strncpy(name, config_name, size);
++		strscpy(name, config_name, size);
+ 		pr_info("%s: found config name: %s\n", __func__, name);
+ 	} else {
+ 		pr_warn("%s: Fail to find config name!\n", __func__);
+@@ -2532,7 +2551,7 @@ int goog_get_test_limits_name(struct device_node *node, int id, char *name, size
+ 
+ 	err = of_property_read_string_index(node, "goog,test_limits_names", id, &limits_name);
+ 	if (err == 0) {
+-		strncpy(name, limits_name, size);
++		strscpy(name, limits_name, size);
+ 		pr_info("%s: found test limits name: %s\n", __func__, name);
+ 	} else {
+ 		pr_warn("%s: Fail to find test limits name!\n", __func__);
+@@ -2957,12 +2976,13 @@ static int goog_get_sensor_data(struct goog_touch_interface *gti,
+ 			goto exit;
+ 		}
+ 
+-		memset(gti->heatmap_buf, 0, cmd->size);
++		if (gti->heatmap_buf)
++			memset(gti->heatmap_buf, 0, cmd->size);
+ 		cmd->buffer = gti->heatmap_buf;
+ 		goto exit;
+ 	}
+ 
+-	err = goog_pm_wake_lock(gti, GTI_PM_WAKELOCK_TYPE_SENSOR_DATA, true);
++	err = goog_pm_wake_lock_nosync(gti, GTI_PM_WAKELOCK_TYPE_SENSOR_DATA, true);
+ 	if (err < 0) {
+ 		GOOG_WARN(gti, "Fail to lock GTI_PM_WAKELOCK_TYPE_SENSOR_DATA: %d!\n", err);
+ 		ret = err;
+@@ -3433,7 +3453,7 @@ void goog_offload_input_report(void *handle,
+ 	}
+ 
+ 	if (gti->pm.state == GTI_PM_RESUME) {
+-		error = goog_pm_wake_lock(gti, GTI_PM_WAKELOCK_TYPE_OFFLOAD_REPORT, true);
++		error = goog_pm_wake_lock_nosync(gti, GTI_PM_WAKELOCK_TYPE_OFFLOAD_REPORT, true);
+ 		if (error < 0) {
+ 			GOOG_WARN(gti, "Error while obtaining OFFLOAD_REPORT wakelock: %d!\n",
+ 				error);
+@@ -3698,8 +3718,13 @@ int goog_offload_probe(struct goog_touch_interface *gti)
+ 		goto err_offload_probe;
+ 	}
+ 
+-	gti_update_charger_state(gti,
+-		power_supply_get_by_name(gti->usb_psy_name));
++	{
++		struct power_supply *psy = power_supply_get_by_name(gti->usb_psy_name);
++
++		gti_update_charger_state(gti, psy);
++		if (psy)
++			power_supply_put(psy);
++	}
+ 
+ err_offload_probe:
+ 	return ret;
+@@ -3795,7 +3820,7 @@ int goog_input_process(struct goog_touch_interface *gti, bool reset_data)
+ 	input_flush = true;
+ 	if (gti->offload_enabled) {
+ 		ret = touch_offload_reserve_frame(&gti->offload, frame);
+-		if (ret != 0 || frame == NULL) {
++		if (ret != 0 || *frame == NULL) {
+ #ifdef GTI_DEBUG_INPUT_KFIFO_LEN
+ 			if (gti->offload.offload_running && gti->debug_warning_limit) {
+ 				gti->debug_warning_limit--;
+@@ -4574,7 +4599,7 @@ bool goog_pm_wake_check_locked(struct goog_touch_interface *gti,
+ 		enum gti_pm_wakelock_type type)
+ {
+ 	if ((gti == NULL) || !gti->pm.enabled)
+-		return -ENODEV;
++		return false;
+ 
+ 	return gti->pm.locks & type ? true : false;
+ }
+@@ -4583,7 +4608,7 @@ EXPORT_SYMBOL_GPL(goog_pm_wake_check_locked);
+ u32 goog_pm_wake_get_locks(struct goog_touch_interface *gti)
+ {
+ 	if ((gti == NULL) || !gti->pm.enabled)
+-		return -ENODEV;
++		return 0;
+ 
+ 	return gti->pm.locks;
+ }
+@@ -4899,9 +4924,9 @@ static int goog_init_variable_report_rate(struct goog_touch_interface *gti)
+ 
+ 	table_size = of_property_count_u32_elems(gti->vendor_dev->of_node,
+ 			"goog,vrr-display-rate");
+-	if (table_size != of_property_count_u32_elems(gti->vendor_dev->of_node,
+-			"goog,vrr-touch-rate")) {
+-		GOOG_ERR(gti, "Table size mismatch!\n");
++	if (table_size <= 0 || table_size != of_property_count_u32_elems(
++			gti->vendor_dev->of_node, "goog,vrr-touch-rate")) {
++		GOOG_ERR(gti, "Table size invalid or mismatch (%d)!\n", table_size);
+ 		goto init_variable_report_rate_failed;
+ 	}
+ 
+@@ -4956,8 +4981,11 @@ static int goog_init_variable_report_rate(struct goog_touch_interface *gti)
+ 
+ init_variable_report_rate_failed:
+ 	gti->vrr_enabled = false;
++	gti->report_rate_table_size = 0;
+ 	devm_kfree(gti->vendor_dev, gti->display_refresh_rate_table);
+ 	devm_kfree(gti->vendor_dev, gti->touch_report_rate_table);
++	gti->display_refresh_rate_table = NULL;
++	gti->touch_report_rate_table = NULL;
+ 
+ 	return 0;
+ }
+@@ -5063,7 +5091,7 @@ static irqreturn_t gti_irq_thread_fn(int irq, void *data)
+ 	 * after pm_suspend() complete without requiring a prior request for an IRQ
+ 	 * wakelock. This is only for the tbn_enabled disabled case.
+ 	 */
+-	pm_ret = goog_pm_wake_lock(gti, GTI_PM_WAKELOCK_TYPE_IRQ, true);
++	pm_ret = goog_pm_wake_lock_nosync(gti, GTI_PM_WAKELOCK_TYPE_IRQ, true);
+ 	if (pm_ret < 0 && gti->tbn_enabled) {
+ 		GOOG_WARN(gti, "Skipping stray interrupt, pm state: (%d, %d)\n",
+ 				gti->pm.state, gti->pm.new_state);
+@@ -5188,10 +5216,16 @@ struct goog_touch_interface *goog_touch_interface_probe(
+ 		}
+ 	}
+ 
+-	if (!gti_class)
++	if (!gti_class) {
+ 		gti_class = class_create(GTI_NAME);
++		if (IS_ERR(gti_class)) {
++			pr_err("%s: class_create failed, ret=%ld!\n", __func__,
++				PTR_ERR(gti_class));
++			gti_class = NULL;
++		}
++	}
+ 
+-	if (gti && gti_class) {
++	if (gti && !IS_ERR_OR_NULL(gti_class)) {
+ 		u32 dev_id = gti_dev_num;
+ 		char *name;
+ 
+@@ -5206,7 +5240,11 @@ struct goog_touch_interface *goog_touch_interface_probe(
+ 			!alloc_chrdev_region(&gti->dev_id, 0, 1, name)) {
+ 			gti->dev = device_create(gti_class, NULL,
+ 					gti->dev_id, gti, name);
+-			if (gti->dev) {
++			if (IS_ERR(gti->dev)) {
++				GOOG_ERR(gti, "device_create failed for \"%s\", ret=%ld!\n",
++					name, PTR_ERR(gti->dev));
++				gti->dev = NULL;
++			} else if (gti->dev) {
+ 				gti_dev_num++;
+ 				GOOG_LOGI(gti, "device create \"%s\".\n", name);
+ 				if (gti->vendor_dev) {
+@@ -5230,7 +5268,7 @@ struct goog_touch_interface *goog_touch_interface_probe(
+ 		kfree(name);
+ 	}
+ 
+-	if (gti && gti->dev) {
++	if (gti && !IS_ERR_OR_NULL(gti->dev)) {
+ 		goog_init_proc(gti);
+ 		goog_init_options(gti, options);
+ 		goog_offload_probe(gti);
+@@ -5258,20 +5296,29 @@ int goog_touch_interface_remove(struct goog_touch_interface *gti)
+ 	if (!gti)
+ 		return -ENODEV;
+ 
++	unregister_panel_bridge(gti->panel_bridge);
++	if (gti->connector) {
++		drm_connector_put(gti->connector);
++		gti->connector = NULL;
++	}
++	goog_pm_remove(gti);
++
++	if (gti->lptw_suppress_coords_enabled)
++		cancel_delayed_work_sync(&gti->lptw_cancel_delayed_work);
++	if (gti->vrr_enabled)
++		cancel_delayed_work_sync(&gti->set_report_rate_work);
++
+ 	if (gti->event_wq) {
+ 		destroy_workqueue(gti->event_wq);
+ 		gti->event_wq = NULL;
+ 	}
+ 
+-	unregister_panel_bridge(&gti->panel_bridge);
+-	goog_pm_remove(gti);
+-
+ 	if (gti->tbn_enabled && gti->tbn_register_mask)
+ 		unregister_tbn(&gti->tbn_register_mask);
+ 
+ 	goog_offload_remove(gti);
+ 
+-	if (gti->dev) {
++	if (!IS_ERR_OR_NULL(gti->dev)) {
+ 		sysfs_remove_group(&gti->dev->kobj, &goog_attr_group);
+ 		if (gti->vendor_dev)
+ 			sysfs_remove_link(&gti->dev->kobj, "vendor");
+@@ -5282,7 +5329,7 @@ int goog_touch_interface_remove(struct goog_touch_interface *gti)
+ 		gti_dev_num--;
+ 	}
+ 
+-	if (gti_class) {
++	if (!IS_ERR_OR_NULL(gti_class)) {
+ 		unregister_chrdev_region(gti->dev_id, 1);
+ 		if (!gti_dev_num) {
+ 			proc_remove(gti_proc_dir_root);
+diff --git a/google-modules/touch/common/goog_touch_interface.h b/google-modules/touch/common/goog_touch_interface.h
+index 7e85290dd531..90035eb1b141 100644
+--- a/google-modules/touch/common/goog_touch_interface.h
++++ b/google-modules/touch/common/goog_touch_interface.h
+@@ -871,6 +871,11 @@ struct gti_pm {
+  * @debug_fifo_healthcheck: kfifo struct to track touch interrupt information.
+  */
+ 
++struct gti_panel_bridge {
++	struct drm_bridge bridge;
++	struct goog_touch_interface *gti;
++};
++
+ struct goog_touch_interface {
+ 	void *vendor_private_data;
+ 	struct device *vendor_dev;
+@@ -883,7 +888,7 @@ struct goog_touch_interface {
+ 	struct touch_offload_context offload;
+ 	struct touch_offload_frame *offload_frame;
+ 	struct v4l2_heatmap v4l2;
+-	struct drm_bridge panel_bridge;
++	struct drm_bridge *panel_bridge;
+ 	struct drm_connector *connector;
+ 	struct gti_union_cmd_data cmd;
+ 	struct proc_dir_entry *proc_dir;
+diff --git a/google-modules/touch/common/heatmap.c b/google-modules/touch/common/heatmap.c
+index c3321a275050..8b7c45324b23 100644
+--- a/google-modules/touch/common/heatmap.c
++++ b/google-modules/touch/common/heatmap.c
+@@ -20,7 +20,6 @@ static const int FIRST_FREE_NODE = -1;
+  * when no one is likely to consume the buffers.
+  */
+ static const unsigned int NUM_BUFFERS_BEFORE_DROP = 3;
+-static unsigned int consecutive_frames_dropped;
+ 
+ struct heatmap_vb2_buffer {
+ 	struct vb2_v4l2_buffer v4l2_vb;
+@@ -90,20 +89,19 @@ void heatmap_read(struct v4l2_heatmap *v4l2, uint64_t timestamp)
+ 	}
+ 
+ 	/* Optimization */
+-	if (consecutive_frames_dropped >= NUM_BUFFERS_BEFORE_DROP) {
+-		spin_lock(&v4l2->heatmap_lock);
+-		if (list_empty(&v4l2->heatmap_buffer_list)) {
+-			/*
+-			 * Already dropped some frames, and still don't have
+-			 * any free buffers. A buffer could become available
+-			 * during read_frame(..), but given that we already
+-			 * dropped some frames, this is unlikely.
+-			 */
+-			spin_unlock(&v4l2->heatmap_lock);
+-			return; /* Drop the frame */
+-		}
++	spin_lock(&v4l2->heatmap_lock);
++	if (v4l2->consecutive_frames_dropped >= NUM_BUFFERS_BEFORE_DROP &&
++	    list_empty(&v4l2->heatmap_buffer_list)) {
++		/*
++		 * Already dropped some frames, and still don't have
++		 * any free buffers. A buffer could become available
++		 * during read_frame(..), but given that we already
++		 * dropped some frames, this is unlikely.
++		 */
+ 		spin_unlock(&v4l2->heatmap_lock);
++		return; /* Drop the frame */
+ 	}
++	spin_unlock(&v4l2->heatmap_lock);
+ 
+ 	/* This is a potentially slow operation */
+ 	read_success = v4l2->read_frame(v4l2);
+@@ -121,17 +119,17 @@ void heatmap_read(struct v4l2_heatmap *v4l2, uint64_t timestamp)
+ 		 * slowness in the userspace for reading or
+ 		 * processing buffers.
+ 		 */
+-		if (consecutive_frames_dropped == 0)
++		if (v4l2->consecutive_frames_dropped == 0)
+ 			dev_warn(v4l2->parent_dev, "v4l2: No buffers available %s\n", index_tag);
+-		consecutive_frames_dropped++;
++		v4l2->consecutive_frames_dropped++;
+ 		spin_unlock(&v4l2->heatmap_lock);
+ 		return;
+ 	}
+-	if (consecutive_frames_dropped > 1) {
++	if (v4l2->consecutive_frames_dropped > 1) {
+ 		dev_info(v4l2->parent_dev, "v4l2: unhandled frames=%u %s\n",
+-				consecutive_frames_dropped, index_tag);
++				v4l2->consecutive_frames_dropped, index_tag);
+ 	}
+-	consecutive_frames_dropped = 0;
++	v4l2->consecutive_frames_dropped = 0;
+ 	new_buf = list_entry(v4l2->heatmap_buffer_list.next,
+ 		struct heatmap_vb2_buffer, list);
+ 	list_del(&new_buf->list);
+@@ -208,8 +206,6 @@ static const struct vb2_ops heatmap_queue_ops = {
+ 	.queue_setup        = heatmap_queue_setup,
+ 	.buf_queue          = heatmap_buffer_queue,
+ 	.stop_streaming     = stop_streaming,
+-	.wait_prepare       = vb2_ops_wait_prepare,
+-	.wait_finish        = vb2_ops_wait_finish,
+ };
+ 
+ static const struct vb2_queue heatmap_queue = {
+@@ -345,14 +341,31 @@ int heatmap_probe(struct v4l2_heatmap *v4l2)
+ {
+ 	int error;
+ 
++	INIT_LIST_HEAD(&v4l2->heatmap_buffer_list);
++	v4l2->consecutive_frames_dropped = 0;
++
++	/* initialize the queue */
++	spin_lock_init(&v4l2->heatmap_lock);
++	mutex_init(&v4l2->lock);
++
++	v4l2->queue = heatmap_queue;
++	v4l2->queue.drv_priv = v4l2;
++	v4l2->queue.lock = &v4l2->lock;
++
++	error = vb2_queue_init(&v4l2->queue);
++	if (error)
++		goto err_probe;
++
+ 	/* init channel to zero */
+-	heatmap_set_input(v4l2, 0);
++	error = heatmap_set_input(v4l2, 0);
++	if (error)
++		goto err_release_queue;
+ 
+ 	v4l2->frame = devm_kzalloc(v4l2->parent_dev,
+ 		v4l2->format.sizeimage, GFP_KERNEL);
+ 	if(!v4l2->frame) {
+ 		error = -ENOMEM;
+-		goto err_probe;
++		goto err_release_queue;
+ 	}
+ 
+ 	/* register video device */
+@@ -362,20 +375,6 @@ int heatmap_probe(struct v4l2_heatmap *v4l2)
+ 	if (error)
+ 		goto err_free_frame_storage;
+ 
+-	INIT_LIST_HEAD(&v4l2->heatmap_buffer_list);
+-
+-	/* initialize the queue */
+-	spin_lock_init(&v4l2->heatmap_lock);
+-	mutex_init(&v4l2->lock);
+-
+-	v4l2->queue = heatmap_queue;
+-	v4l2->queue.drv_priv = v4l2;
+-	v4l2->queue.lock = &v4l2->lock;
+-
+-	error = vb2_queue_init(&v4l2->queue);
+-	if (error)
+-		goto err_unreg_v4l2;
+-
+ 	v4l2->vdev = heatmap_video_device;
+ 
+ 	v4l2->vdev.v4l2_dev = &v4l2->device;
+@@ -391,15 +390,14 @@ int heatmap_probe(struct v4l2_heatmap *v4l2)
+ 	return 0;
+ 
+ err_video_device_release:
+-	mutex_lock(&v4l2->lock);
+-	vb2_queue_release(&v4l2->queue);
+-	mutex_unlock(&v4l2->lock);
+ 	video_device_release(&v4l2->vdev);
+-
+-err_unreg_v4l2:
+ 	v4l2_device_unregister(&v4l2->device);
+ err_free_frame_storage:
+-	kfree(v4l2->frame);
++	devm_kfree(v4l2->parent_dev, v4l2->frame);
++err_release_queue:
++	mutex_lock(&v4l2->lock);
++	vb2_queue_release(&v4l2->queue);
++	mutex_unlock(&v4l2->lock);
+ err_probe:
+ 	return error;
+ }
+diff --git a/google-modules/touch/common/heatmap.h b/google-modules/touch/common/heatmap.h
+index 17a5a13748cd..72a5dabf4dee 100644
+--- a/google-modules/touch/common/heatmap.h
++++ b/google-modules/touch/common/heatmap.h
+@@ -37,6 +37,7 @@ struct v4l2_heatmap {
+ 	spinlock_t heatmap_lock;
+ 	/* guarded by heatmap_lock */
+ 	struct list_head heatmap_buffer_list;
++	unsigned int consecutive_frames_dropped;
+ 
+ 	/*
+ 	 * Function read_frame must be provided by the driver.
+diff --git a/google-modules/touch/common/touch_bus_negotiator.c b/google-modules/touch/common/touch_bus_negotiator.c
+index 08128cd55c1b..44f4c693015f 100644
+--- a/google-modules/touch/common/touch_bus_negotiator.c
++++ b/google-modules/touch/common/touch_bus_negotiator.c
+@@ -361,6 +361,10 @@ int tbn_release_bus(u32 dev_mask)
+ 	/* Release the bus when the last requested_dev_mask bit releases. */
+ 	if (tbn_context->requested_dev_mask == dev_mask) {
+ 		ret = tbn_handshaking(tbn_context, TBN_OPERATION_AP_RELEASE_BUS);
++		if (ret) {
++			mutex_unlock(&tbn_context->dev_mask_mutex);
++			return ret;
++		}
+ 	} else {
+ 		dev_dbg(tbn_context->dev,
+ 			 "%s: Bus is still in use, requested_dev_mask %#x dev_mask %#x.\n",
+@@ -405,6 +409,9 @@ EXPORT_SYMBOL_GPL(register_tbn);
+ 
+ void register_tbn_lptw_callback(void* callback, void* cbdata)
+ {
++	if (!tbn_context)
++		return;
++
+ 	tbn_context->lptw_event_cb = callback;
+ 	tbn_context->lptw_event_cbdata = cbdata;
+ }
+@@ -415,10 +422,12 @@ void tbn_aoc_reset_work(struct work_struct *work) {
+ 	struct tbn_context *tbn = container_of(work, struct tbn_context, aoc_reset_work);
+ 
+ 	pr_warn("%s: AOC has been reset", __func__);
++	mutex_lock(&tbn->dev_mask_mutex);
+ 	if (tbn->requested_dev_mask == 0)
+ 		tbn_handshaking(tbn, TBN_OPERATION_AP_RELEASE_BUS);
+ 	else
+ 		tbn_handshaking(tbn, TBN_OPERATION_AP_REQUEST_BUS);
++	mutex_unlock(&tbn->dev_mask_mutex);
+ }
+ #endif
+ 
+@@ -429,6 +438,7 @@ void unregister_tbn(u32 *output)
+ 
+ 	mutex_lock(&tbn_context->dev_mask_mutex);
+ 	tbn_context->registered_mask &= ~(*output);
++	tbn_context->requested_dev_mask &= ~(*output);
+ 	*output = 0;
+ 	mutex_unlock(&tbn_context->dev_mask_mutex);
+ }
+@@ -455,7 +465,6 @@ static int tbn_probe(struct platform_device *pdev)
+ 
+ 	tbn->dev = dev;
+ 	tbn->event_resp.lptw_triggered = false;
+-	tbn_context = tbn;
+ 	dev_set_drvdata(tbn->dev, tbn);
+ 
+ 	if (of_property_read_u32(np, "tbn,max_devices", &tbn->max_devices))
+@@ -553,6 +562,8 @@ static int tbn_probe(struct platform_device *pdev)
+ 	complete_all(&tbn->bus_requested);
+ 	complete_all(&tbn->bus_released);
+ 
++	tbn_context = tbn;
++
+ 	pr_info("bus negotiator initialized: %pK, mode: %d\n", tbn, tbn->mode);
+ 
+ failed:
+@@ -571,17 +582,21 @@ static void tbn_remove(struct platform_device *pdev)
+ 		return;
+ 
+ 	/* The GPIOs and the aoc2ap IRQ are devm-managed; devres frees them. */
++	tbn_context = NULL;
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_TBN_AOC_CHANNEL_MODE)
+ 	if (tbn->mode == TBN_MODE_AOC_CHANNEL) {
+-		if (!IS_ERR(tbn->aoc_channel_task))
++		if (tbn->event_wq) {
++			struct workqueue_struct *wq = tbn->event_wq;
++
++			WRITE_ONCE(tbn->event_wq, NULL);
++			destroy_workqueue(wq);
++		}
++		if (!IS_ERR_OR_NULL(tbn->aoc_channel_task))
+ 			kthread_stop(tbn->aoc_channel_task);
+-		if (tbn->event_wq)
+-			destroy_workqueue(tbn->event_wq);
+ 	}
+ #endif
+ 
+ 	devm_kfree(dev, tbn);
+-	tbn_context = NULL;
+ }
+ 
+ static struct of_device_id tbn_of_match_table[] = {
+diff --git a/google-modules/touch/common/touch_offload.c b/google-modules/touch/common/touch_offload.c
+index 83f665860b31..1ffac89b55f3 100644
+--- a/google-modules/touch/common/touch_offload.c
++++ b/google-modules/touch/common/touch_offload.c
+@@ -159,8 +159,15 @@ static ssize_t touch_offload_read(struct file *file, char __user *user_buffer,
+ 
+ 	}
+ 
++	if (*offset >= context->packed_frame_size) {
++		context->packed_frame = NULL;
++		*offset = 0;
++		mutex_unlock(&context->buffer_lock);
++		return 0;
++	}
++
+ 	/* Transfer the maximum amount of data */
+-	copy_size = min((long long)size, context->packed_frame_size - *offset);
++	copy_size = min_t(size_t, size, context->packed_frame_size - *offset);
+ 	remaining = copy_to_user(user_buffer, context->packed_frame + *offset,
+ 			      copy_size);
+ 	if (remaining != 0)
+@@ -208,8 +215,8 @@ static int touch_offload_allocate_buffers(struct touch_offload_context *context,
+ 	__u32 size = 0;
+ 	int max_packed_frame_size =
+ 		sizeof(struct touch_offload_frame) +
+-		TOUCH_OFFLOAD_DATA_SIZE_2D(context->caps.heatmap_height,
+-					   context->caps.heatmap_width) *
++		TOUCH_OFFLOAD_FRAME_SIZE_2D(context->caps.heatmap_height,
++					    context->caps.heatmap_width) *
+ 		MAX_CHANNELS;
+ 
+ 	pr_debug("%s\n", __func__);
+@@ -226,9 +233,11 @@ static int touch_offload_allocate_buffers(struct touch_offload_context *context,
+ 
+ 
+ 	mutex_lock(&context->buffer_lock);
++	kfree(context->prealloc_packed_frame);
+ 	context->prealloc_packed_frame =
+-		devm_kzalloc(context->device, max_packed_frame_size, GFP_KERNEL);
++		kzalloc(max_packed_frame_size, GFP_KERNEL);
+ 	if (context->prealloc_packed_frame == NULL) {
++		context->prealloc_packed_frame_size = 0;
+ 		mutex_unlock(&context->buffer_lock);
+ 		return -ENOMEM;
+ 	}
+@@ -237,8 +246,7 @@ static int touch_offload_allocate_buffers(struct touch_offload_context *context,
+ 	/* Add new buffers to the free_pool */
+ 	for (i = 0; i < nb; i++) {
+ 		int chan = 0;
+-		struct touch_offload_frame *frame =
+-		    kzalloc(sizeof(struct touch_offload_frame), GFP_KERNEL);
++		frame = kzalloc(sizeof(struct touch_offload_frame), GFP_KERNEL);
+ 
+ 		if (frame == NULL) {
+ 			mutex_unlock(&context->buffer_lock);
+@@ -426,6 +434,10 @@ static int touch_offload_free_buffers(struct touch_offload_context *context)
+ 		       __func__, context->num_buffers, freed);
+ 
+ 	/* clean up */
++	kfree(context->prealloc_packed_frame);
++	context->prealloc_packed_frame = NULL;
++	context->prealloc_packed_frame_size = 0;
++	context->packed_frame = NULL;
+ 	context->num_buffers = 0;
+ 	context->reserved_frame = NULL;
+ 	INIT_LIST_HEAD(&context->free_pool);
+@@ -460,7 +472,7 @@ static long touch_offload_ioctl(struct file *file, unsigned int ioctl_num,
+ 		if (err != 0) {
+ 			pr_err("%s: copy_to_failed with err=0x%08lX",
+ 			       __func__, err);
+-			return err;
++			return -EFAULT;
+ 		}
+ 		break;
+ 	}
+@@ -475,15 +487,11 @@ static long touch_offload_ioctl(struct file *file, unsigned int ioctl_num,
+ 		if (err != 0) {
+ 			pr_err("%s: copy_from_user failed with err=0x%08lX",
+ 			       __func__, err);
+-			return err;
++			return -EFAULT;
+ 		}
+ 
+ 		/* TODO: stop any active streaming */
+ 
+-		/* Purge any previously-allocated buffers */
+-		touch_offload_free_buffers(context);
+-
+-		memset(&context->config, 0, sizeof(context->config));
+ 		if ((configure.config.continuous_reporting &&
+ 		     !context->caps.continuous_reporting) ||
+ 		    (configure.config.noise_reporting &&
+@@ -538,6 +546,10 @@ static long touch_offload_ioctl(struct file *file, unsigned int ioctl_num,
+ 			return err;
+ 		}
+ 
++		/* Purge any previously-allocated buffers */
++		touch_offload_free_buffers(context);
++		memset(&context->config, 0, sizeof(context->config));
++
+ 		/* Copy sanitized config */
+ 		memcpy(&context->config, &configure.config,
+ 		       sizeof(context->config));
+@@ -562,9 +574,11 @@ static long touch_offload_ioctl(struct file *file, unsigned int ioctl_num,
+ 		if (err != 0) {
+ 			pr_err("%s: copy_from_user failed with err=0x%08lx.\n",
+ 			       __func__, err);
+-			return err;
++			return -EFAULT;
+ 		}
+ 
++		if (!context->report_cb)
++			return -EINVAL;
+ 		context->report_cb(context->hcallback, &report);
+ 		break;
+ 	}
+diff --git a/google-modules/touch/focaltech/ft3658/focaltech_core.c b/google-modules/touch/focaltech/ft3658/focaltech_core.c
+index a4e573ab3cd5..02cff250a456 100644
+--- a/google-modules/touch/focaltech/ft3658/focaltech_core.c
++++ b/google-modules/touch/focaltech/ft3658/focaltech_core.c
+@@ -38,6 +38,7 @@
+ #include <linux/of_gpio.h>
+ #include <linux/of_irq.h>
+ #include <linux/pinctrl/consumer.h>
++#include <linux/unaligned.h>
+ #if defined(CONFIG_FB)
+ #include <linux/notifier.h>
+ #include <linux/fb.h>
+@@ -1111,7 +1112,7 @@ int fts_ts_set_bus_ref(struct fts_ts_data *ts, u16 ref, bool enable)
+     return result;
+ }
+ 
+-struct drm_connector *get_bridge_connector(struct drm_bridge *bridge)
++static struct drm_connector *get_bridge_connector(struct drm_bridge *bridge)
+ {
+     struct drm_connector *connector;
+     struct drm_connector_list_iter conn_iter;
+@@ -1135,19 +1136,21 @@ static bool bridge_is_lp_mode(struct drm_connector *connector)
+     return false;
+ }
+ 
+-static void panel_bridge_enable(struct drm_bridge *bridge)
++static void panel_bridge_enable(struct drm_bridge *bridge,
++		struct drm_atomic_commit *state)
+ {
+     struct fts_ts_data *ts =
+-        container_of(bridge, struct fts_ts_data, panel_bridge);
++        container_of(bridge, struct fts_panel_bridge, bridge)->ts;
+ 
+     if (!ts->is_panel_lp_mode)
+         fts_ts_set_bus_ref(ts, FTS_TS_BUS_REF_SCREEN_ON, true);
+ }
+ 
+-static void panel_bridge_disable(struct drm_bridge *bridge)
++static void panel_bridge_disable(struct drm_bridge *bridge,
++		struct drm_atomic_commit *state)
+ {
+     struct fts_ts_data *ts =
+-        container_of(bridge, struct fts_ts_data, panel_bridge);
++        container_of(bridge, struct fts_panel_bridge, bridge)->ts;
+ 
+     if (bridge->encoder && bridge->encoder->crtc) {
+         const struct drm_crtc_state *crtc_state = bridge->encoder->crtc->state;
+@@ -1164,7 +1167,7 @@ static void panel_bridge_mode_set(struct drm_bridge *bridge,
+     const struct drm_display_mode *adjusted_mode)
+ {
+     struct fts_ts_data *ts =
+-        container_of(bridge, struct fts_ts_data, panel_bridge);
++        container_of(bridge, struct fts_panel_bridge, bridge)->ts;
+ 
+     if (!ts->connector || !ts->connector->state)
+         ts->connector = get_bridge_connector(bridge);
+@@ -1183,44 +1186,42 @@ static void panel_bridge_mode_set(struct drm_bridge *bridge,
+     }
+ }
+ 
++#include <drm/drm_atomic_state_helper.h>
+ static const struct drm_bridge_funcs panel_bridge_funcs = {
+-    .enable = panel_bridge_enable,
+-    .disable = panel_bridge_disable,
++	.atomic_create_state = drm_atomic_helper_bridge_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
++    .atomic_enable = panel_bridge_enable,
++    .atomic_disable = panel_bridge_disable,
+     .mode_set = panel_bridge_mode_set,
+ };
+ 
+ static int register_panel_bridge(struct fts_ts_data *ts)
+ {
++    struct fts_panel_bridge *pbridge;
++
+     FTS_FUNC_ENTER();
++    pbridge = devm_drm_bridge_alloc(&ts->spi->dev, struct fts_panel_bridge,
++                                    bridge, &panel_bridge_funcs);
++    if (IS_ERR(pbridge))
++        return PTR_ERR(pbridge);
++    pbridge->ts = ts;
++    ts->panel_bridge = &pbridge->bridge;
+ #ifdef CONFIG_OF
+-    ts->panel_bridge.of_node = ts->spi->dev.of_node;
++    ts->panel_bridge->of_node = ts->spi->dev.of_node;
+ #endif
+-    ts->panel_bridge.funcs = &panel_bridge_funcs;
+-    drm_bridge_add(&ts->panel_bridge);
++    drm_bridge_add(ts->panel_bridge);
+     FTS_FUNC_EXIT();
+     return 0;
+ }
+ 
+ static void unregister_panel_bridge(struct drm_bridge *bridge)
+ {
+-    struct drm_bridge *node;
+-
++    if (!bridge)
++        return;
+     FTS_FUNC_ENTER();
++    /* Bridges are auto-detached during encoder cleanup on Linux 7.4. */
+     drm_bridge_remove(bridge);
+-
+-    if (!bridge->dev) /* not attached */
+-        return;
+-
+-    drm_modeset_lock(&bridge->dev->mode_config.connection_mutex, NULL);
+-    list_for_each_entry(node, &bridge->encoder->bridge_chain, chain_node)
+-        if (node == bridge) {
+-            if (bridge->funcs->detach)
+-                bridge->funcs->detach(bridge);
+-            list_del(&bridge->chain_node);
+-            break;
+-        }
+-    drm_modeset_unlock(&bridge->dev->mode_config.connection_mutex);
+-    bridge->dev = NULL;
+     FTS_FUNC_EXIT();
+ }
+ #endif
+@@ -1526,8 +1527,14 @@ static int fts_get_heatmap(struct fts_ts_data *ts_data) {
+          * |-     91     -|-   68*2   -|-   68*2    -|- (B2[1]<<8+B2[2])*2    -|
+          */
+ 
++        int max_compress_wlen = 0;
++
++        if (ts_data->heatmap_raw_size > idx_ms_raw)
++            max_compress_wlen = (ts_data->heatmap_raw_size - idx_ms_raw) / sizeof(u16);
++        max_compress_wlen = min_t(int, max_compress_wlen, mutual_data_size / sizeof(u16));
++
+         if (ts_data->compress_heatmap_wlen < 0 ||
+-            (ts_data->compress_heatmap_wlen * sizeof(u16)) > mutual_data_size) {
++            ts_data->compress_heatmap_wlen > max_compress_wlen) {
+             FTS_DEBUG("Warning : The compressed heatmap size is %d!!",
+                 ts_data->compress_heatmap_wlen);
+             ts_data->compress_heatmap_wlen = 0;
+@@ -1559,18 +1566,20 @@ static int fts_get_heatmap(struct fts_ts_data *ts_data) {
+ 
+         if (ts_data->compress_heatmap_wlen > 0) {
+             /* decode the compressed data from heatmap_raw to heatmap_buff. */
+-            fts_ptflib_decoder(ts_data,
++            if (fts_ptflib_decoder(ts_data,
+                 (u16*)(&ts_data->heatmap_raw[idx_ms_raw]),
+                 ts_data->compress_heatmap_wlen,
+                 ts_data->heatmap_buff,
+-                mutual_data_size / sizeof(u16));
+-
+-            /* MS: Transform the order from RX->TX. */
+-            /* After decoding, the data become to little-endian, but the output of
+-             * transpose_raw is big-endian.
+-             */
+-            transpose_raw(&((u8*)ts_data->heatmap_buff)[0], ts_data->trans_raw,
+-                tx, rx, false);
++                mutual_data_size / sizeof(u16)) < 0) {
++                memset(ts_data->trans_raw, 0, ts_data->trans_raw_size);
++            } else {
++                /* MS: Transform the order from RX->TX. */
++                /* After decoding, the data become to little-endian, but the output of
++                 * transpose_raw is big-endian.
++                 */
++                transpose_raw(&((u8*)ts_data->heatmap_buff)[0], ts_data->trans_raw,
++                    tx, rx, false);
++            }
+         }
+     }
+ #if IS_ENABLED(GOOGLE_HEATMAP_DEBUG)
+@@ -2251,7 +2260,7 @@ static int fts_power_source_init(struct fts_ts_data *ts_data)
+     fts_pinctrl_select_normal(ts_data);
+ #endif
+ 
+-    if (of_property_read_bool(ts_data->dev->of_node, "avdd-supply")) {
++    if (of_property_present(ts_data->dev->of_node, "avdd-supply")) {
+         ts_data->avdd = regulator_get(ts_data->dev, "avdd");
+         if (IS_ERR_OR_NULL(ts_data->avdd)) {
+             ret = PTR_ERR(ts_data->avdd);
+@@ -2263,7 +2272,7 @@ static int fts_power_source_init(struct fts_ts_data *ts_data)
+         FTS_ERROR("avdd-supply not found!");
+     }
+ 
+-    if (of_property_read_bool(ts_data->dev->of_node, "vdd-supply")) {
++    if (of_property_present(ts_data->dev->of_node, "vdd-supply")) {
+         ts_data->dvdd = regulator_get(ts_data->dev, "vdd");
+ 
+         if (IS_ERR_OR_NULL(ts_data->dvdd)) {
+@@ -2435,7 +2444,7 @@ static int fts_check_panel_map(struct device_node *np,
+     struct of_phandle_args panelmap;
+     struct drm_panel *panel = NULL;
+ 
+-    if (of_property_read_bool(np, "focaltech,panel_map")) {
++    if (of_property_present(np, "focaltech,panel_map")) {
+         for (index = 0 ;; index++) {
+             ret = of_parse_phandle_with_fixed_args(np,
+                     "focaltech,panel_map",
+@@ -2484,13 +2493,13 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
+         ret = of_property_read_u32(np, "focaltech,key-number", &pdata->key_number);
+         if (ret < 0)
+             FTS_ERROR("Key number undefined!");
++        if (pdata->key_number > FTS_MAX_KEYS)
++            pdata->key_number = FTS_MAX_KEYS;
+ 
+         ret = of_property_read_u32_array(np, "focaltech,keys",
+                                          pdata->keys, pdata->key_number);
+         if (ret < 0)
+             FTS_ERROR("Keys undefined!");
+-        else if (pdata->key_number > FTS_MAX_KEYS)
+-            pdata->key_number = FTS_MAX_KEYS;
+ 
+         ret = of_property_read_u32_array(np, "focaltech,key-x-coords",
+                                          pdata->key_x_coords,
+@@ -2522,11 +2531,11 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
+     pdata->offload_id = 0;
+     ret = of_property_read_u8_array(np, "focaltech,touch_offload_id",
+                                     offload_id, 4);
+-    if (ret == -EINVAL) {
++    if (ret) {
+         FTS_ERROR("Failed to read focaltech,touch_offload_id with error = %d\n",
+             ret);
+     } else {
+-        pdata->offload_id = *(u32 *)offload_id;
++        pdata->offload_id = get_unaligned_le32(offload_id);
+         FTS_DEBUG("Offload device ID = \"%c%c%c%c\" / 0x%08X\n",
+             offload_id[0], offload_id[1], offload_id[2], offload_id[3],
+             pdata->offload_id);
+@@ -2590,7 +2599,6 @@ static void fts_suspend_work(struct work_struct *work)
+ 
+     mutex_lock(&ts_data->device_mutex);
+ 
+-    reinit_completion(&ts_data->bus_resumed);
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_PANEL_BRIDGE)
+     if (ts_data->power_status == FTS_TS_STATE_SUSPEND) {
+         FTS_ERROR("Already suspended.\n");
+@@ -2598,6 +2606,7 @@ static void fts_suspend_work(struct work_struct *work)
+         return;
+     }
+ #endif
++    reinit_completion(&ts_data->bus_resumed);
+     fts_ts_suspend(ts_data->dev);
+ 
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_PANEL_BRIDGE)
+@@ -2616,29 +2625,38 @@ static void fts_resume_work(struct work_struct *work)
+ {
+     struct fts_ts_data *ts_data = container_of(work, struct fts_ts_data,
+                                   resume_work);
++    int ret;
+ 
+     FTS_DEBUG("Entry");
+     mutex_lock(&ts_data->device_mutex);
+ 
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_TBN)
+     if (ts_data->tbn_register_mask) {
+-        tbn_request_bus(ts_data->tbn_register_mask);
++        ret = tbn_request_bus(ts_data->tbn_register_mask);
++        if (ret) {
++            FTS_ERROR("Failed to request TBN bus, ret=%d.\n", ret);
++            goto out;
++        }
+         ts_data->tbn_owner = TBN_AP;
+     }
+ #endif
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_PANEL_BRIDGE)
+     if (ts_data->power_status == FTS_TS_STATE_POWER_ON) {
+         FTS_ERROR("Already resumed.\n");
+-        mutex_unlock(&ts_data->device_mutex);
+-        return;
++        goto out;
+     }
+ #endif
+-    fts_ts_resume(ts_data->dev);
++    ret = fts_ts_resume(ts_data->dev);
++    if (ret) {
++        FTS_ERROR("fts_ts_resume failed, ret=%d.\n", ret);
++        goto out;
++    }
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_PANEL_BRIDGE)
+     ts_data->power_status = FTS_TS_STATE_POWER_ON;
+ #endif
+     complete_all(&ts_data->bus_resumed);
+ 
++out:
+     mutex_unlock(&ts_data->device_mutex);
+ }
+ 
+@@ -2843,8 +2861,13 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
+ 
+     if (ts_data->dev->of_node) {
+         ret = fts_parse_dt(ts_data->dev, ts_data->pdata);
+-        if (ret)
++        if (ret) {
+             FTS_ERROR("device-tree parse fail");
++            if (ret == -EPROBE_DEFER) {
++                kfree_safe(ts_data->pdata);
++                return ret;
++            }
++        }
+ 
+ #if defined(CONFIG_DRM)
+ #if defined(CONFIG_DRM_PANEL)
+@@ -2859,6 +2882,7 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
+             memcpy(ts_data->pdata, ts_data->dev->platform_data, pdata_size);
+         } else {
+             FTS_ERROR("platform_data is null");
++            kfree_safe(ts_data->pdata);
+             return -ENODEV;
+         }
+     }
+@@ -3273,7 +3297,8 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
+         unregister_tbn(&ts_data->tbn_register_mask);
+ #endif
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_PANEL_BRIDGE)
+-    unregister_panel_bridge(&ts_data->panel_bridge);
++    unregister_panel_bridge(ts_data->panel_bridge);
++    ts_data->panel_bridge = NULL;
+ #endif
+ 
+     if (ts_data->ts_workqueue)
+@@ -3587,11 +3612,14 @@ static int fts_ts_suspend(struct device *dev)
+         if (ts_data->bus_refmask == FTS_TS_BUS_REF_BUGREPORT &&
+             ktime_ms_delta(ktime_get(), ts_data->bugreport_ktime_start) >
+             30 * MSEC_PER_SEC) {
+-            fts_ts_set_bus_ref(ts_data, FTS_TS_BUS_REF_BUGREPORT, false);
++#if IS_ENABLED(CONFIG_TOUCHSCREEN_PANEL_BRIDGE)
++            mutex_lock(&ts_data->bus_mutex);
++            ts_data->bus_refmask &= ~FTS_TS_BUS_REF_BUGREPORT;
++            mutex_unlock(&ts_data->bus_mutex);
++#endif
+             pm_relax(ts_data->dev);
+             ts_data->bugreport_ktime_start = 0;
+             FTS_DEBUG("Force release FTS_TS_BUS_REF_BUGREPORT reference bit.");
+-            return -EBUSY;
+         }
+ 
+         /* Disable irq */
+@@ -3818,6 +3846,7 @@ static int fts_ts_probe(struct spi_device *spi)
+     ret = fts_ts_probe_entry(ts_data);
+     if (ret) {
+         FTS_ERROR("Touch Screen(SPI BUS) driver probe fail");
++        fts_data = NULL;
+         kfree_safe(ts_data);
+         return ret;
+     }
+@@ -3837,6 +3866,7 @@ static void fts_ts_shutdown(struct spi_device *spi)
+ }
+ 
+ static const struct spi_device_id fts_ts_id[] = {
++    {"ts", 0},
+     {FTS_DRIVER_NAME, 0},
+     {},
+ };
+diff --git a/google-modules/touch/focaltech/ft3658/focaltech_core.h b/google-modules/touch/focaltech/ft3658/focaltech_core.h
+index c86c92d3e07e..445904cda102 100644
+--- a/google-modules/touch/focaltech/ft3658/focaltech_core.h
++++ b/google-modules/touch/focaltech/ft3658/focaltech_core.h
+@@ -229,6 +229,11 @@ enum SS_TYPE {
+     SS_WATER,
+ };
+ 
++struct fts_panel_bridge {
++    struct drm_bridge bridge;
++    struct fts_ts_data *ts;
++};
++
+ struct fts_ts_data {
+     struct i2c_client *client;
+     struct spi_device *spi;
+@@ -352,7 +357,7 @@ struct fts_ts_data {
+     volatile int power_status;
+     u16 bus_refmask;
+     struct mutex bus_mutex;
+-    struct drm_bridge panel_bridge;
++    struct drm_bridge *panel_bridge;
+     struct drm_connector *connector;
+     bool is_panel_lp_mode;
+     int display_refresh_rate;
+diff --git a/google-modules/touch/focaltech/ft3658/focaltech_spi.c b/google-modules/touch/focaltech/ft3658/focaltech_spi.c
+index 1ba178016b57..722032b144e4 100644
+--- a/google-modules/touch/focaltech/ft3658/focaltech_spi.c
++++ b/google-modules/touch/focaltech/ft3658/focaltech_spi.c
+@@ -216,8 +216,8 @@ int fts_write(u8 *writebuf, u32 writelen)
+     } else {
+         txbuf = ts_data->bus_tx_buf;
+         rxbuf = ts_data->bus_rx_buf;
+-        memset(txbuf, 0x0, SPI_BUF_LENGTH);
+-        memset(rxbuf, 0x0, SPI_BUF_LENGTH);
++        memset(txbuf, 0x0, txlen_need);
++        memset(rxbuf, 0x0, SPI_HEADER_LENGTH);
+     }
+ 
+     txbuf[txlen++] = writebuf[0];
+@@ -244,7 +244,7 @@ int fts_write(u8 *writebuf, u32 writelen)
+             if (ret == -EACCES)
+                 break;
+             ret = -EIO;
+-            udelay(CS_HIGH_DELAY);
++            usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 50);
+         }
+     }
+     if (ret < 0) {
+@@ -265,7 +265,7 @@ int fts_write(u8 *writebuf, u32 writelen)
+         }
+     }
+ 
+-    udelay(CS_HIGH_DELAY);
++    usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 50);
+     mutex_unlock(&ts_data->bus_lock);
+     return ret;
+ }
+@@ -320,8 +320,8 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
+     } else {
+         txbuf = ts_data->bus_tx_buf;
+         rxbuf = ts_data->bus_rx_buf;
+-        memset(txbuf, 0x0, SPI_BUF_LENGTH);
+-        memset(rxbuf, 0x0, SPI_BUF_LENGTH);
++        memset(txbuf, 0x0, SPI_HEADER_LENGTH + SPI_DUMMY_BYTE);
++        memset(rxbuf, 0x0, SPI_HEADER_LENGTH);
+     }
+ 
+     txbuf[txlen++] = cmd[0];
+@@ -347,17 +347,17 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
+     for (i = 0; i < SPI_RETRY_NUMBER; i++) {
+         ret = fts_spi_transfer(txbuf, rxbuf, aligned_txlen);
+         if ((0 == ret) && ((rxbuf[3] & 0xA0) == 0)) {
+-            memcpy(data, &rxbuf[dp], datalen);
+             /* crc check */
+             if (ctrl & DATA_CRC_EN) {
+                 ret = rdata_check(&rxbuf[dp], aligned_txlen - dp);
+                 if (ret < 0) {
+                     FTS_DEBUG("data read(addr:%x) crc abnormal,retry:%d",
+                               cmd[0], i);
+-                    udelay(CS_HIGH_DELAY);
++                    usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 50);
+                     continue;
+                 }
+             }
++            memcpy(data, &rxbuf[dp], datalen);
+             break;
+         } else {
+             FTS_DEBUG("data read(addr:%x) status:%x,retry:%d,ret:%d",
+@@ -365,7 +365,7 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
+             if (ret == -EACCES)
+                 break;
+             ret = -EIO;
+-            udelay(CS_HIGH_DELAY);
++            usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 50);
+         }
+     }
+ 
+@@ -388,7 +388,7 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
+         }
+     }
+ 
+-    udelay(CS_HIGH_DELAY);
++    usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 50);
+     mutex_unlock(&ts_data->bus_lock);
+     return ret;
+ }
+@@ -431,8 +431,8 @@ int fts_spi_transfer_direct(u8 *writebuf, u32 writelen, u8 *readbuf, u32 readlen
+     } else {
+         txbuf = ts_data->bus_tx_buf;
+         rxbuf = ts_data->bus_rx_buf;
+-        memset(txbuf, 0x0, SPI_BUF_LENGTH);
+-        memset(rxbuf, 0x0, SPI_BUF_LENGTH);
++        memset(txbuf, 0x0, txlen);
++        memset(rxbuf, 0x0, min_t(u32, txlen, SPI_HEADER_LENGTH));
+     }
+ 
+     memcpy(txbuf, writebuf, writelen);
+@@ -443,7 +443,7 @@ int fts_spi_transfer_direct(u8 *writebuf, u32 writelen, u8 *readbuf, u32 readlen
+     }
+ 
+     if (read_cmd) {
+-        memcpy(readbuf, rxbuf, txlen);
++        memcpy(readbuf, rxbuf + writelen, readlen);
+     }
+ 
+     ret = 0;
+@@ -460,7 +460,7 @@ int fts_spi_transfer_direct(u8 *writebuf, u32 writelen, u8 *readbuf, u32 readlen
+         }
+     }
+ 
+-    udelay(CS_HIGH_DELAY);
++    usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 50);
+     mutex_unlock(&ts_data->bus_lock);
+     return ret;
+ }
+diff --git a/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.c b/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.c
+index 59af01be5092..f29253a8122a 100644
+--- a/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.c
++++ b/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.c
+@@ -380,7 +380,7 @@ int read_mass_data(u8 addr, int byte_num, int *buf)
+     return ret;
+ }
+ 
+-int read_mass_data_u16(u8 addr, int byte_num, int *buf)
++static int read_mass_data_u16(u8 addr, int byte_num, int *buf)
+ {
+     int ret = 0;
+     int i = 0;
+@@ -2616,15 +2616,6 @@ static const struct file_operations proc_test_int_fops = {
+ #endif
+ 
+ 
+-extern int fts_test_get_raw(int *raw, u8 tx, u8 rx);
+-extern int fts_test_get_baseline(int *raw,int *base_raw, u8 tx, u8 rx);
+-extern int fts_test_get_strength(u8 *base_raw, u16 base_raw_size);
+-extern int fts_test_get_uniformity_data(int *rawdata_linearity, u8 tx, u8 rx);
+-extern int fts_test_get_scap_raw(int *scap_raw, u8 tx, u8 rx, int *fwcheck);
+-extern int fts_test_get_scap_cb(int *scap_cb, u8 tx, u8 rx, int *fwcheck);
+-extern int fts_test_get_short(int *short_data, u8 tx, u8 rx);
+-extern int fts_test_get_noise(int *noise, u8 tx, u8 rx);
+-extern int fts_test_get_panel_differ(int *panel_differ, u8 tx, u8 rx);
+ 
+ /* Rawdata test */
+ static int proc_test_raw_show(struct seq_file *s, void *v)
+diff --git a/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.h b/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.h
+index 0977fd30ffac..e1a10d99b6eb 100644
+--- a/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.h
++++ b/google-modules/touch/focaltech/ft3658/focaltech_test/focaltech_test.h
+@@ -661,4 +661,15 @@ void fts_test_save_data(char *name, int code, int *data, int datacnt,
+     } \
+     printk(KERN_ERR "[FTS_TS/E][TEST]%s:"fmt"\n", __func__, ##args);\
+ } while (0)
++int fts_test_get_raw(int *raw, u8 tx, u8 rx);
++int fts_test_get_baseline(int *raw,int *base_raw, u8 tx, u8 rx);
++int fts_test_get_strength(u8 *base_raw, u16 base_raw_size);
++int fts_test_get_uniformity_data(int *rawdata_linearity, u8 tx, u8 rx);
++int fts_test_get_scap_raw(int *scap_raw, u8 tx, u8 rx, int *fwcheck);
++int fts_test_get_scap_cb(int *scap_cb, u8 tx, u8 rx, int *fwcheck);
++int fts_test_get_short(int *short_data, u8 tx, u8 rx);
++int fts_test_get_noise(int *noise, u8 tx, u8 rx);
++int fts_test_get_panel_differ(int *panel_differ, u8 tx, u8 rx);
++void transpose_raw(u8 *src, u8 *dist, int tx, int rx, bool big_endian);
++
+ #endif
+diff --git a/google-modules/touch/focaltech/ft3658/focaltech_test/supported_ic/focaltech_test_ft3658u.c b/google-modules/touch/focaltech/ft3658/focaltech_test/supported_ic/focaltech_test_ft3658u.c
+index 719dc2920622..c8f5d4694a96 100644
+--- a/google-modules/touch/focaltech/ft3658/focaltech_test/supported_ic/focaltech_test_ft3658u.c
++++ b/google-modules/touch/focaltech/ft3658/focaltech_test/supported_ic/focaltech_test_ft3658u.c
+@@ -266,7 +266,7 @@ static int short_test_ch_to_ch(
+ /*
+  * start_scan - start to scan a frame
+  */
+-int ft5652_start_scan(int frame_num)
++static int ft5652_start_scan(int frame_num)
+ {
+     int ret = 0;
+     u8 addr = 0;
+diff --git a/google-modules/touch/focaltech/ft3683u/focaltech_core.c b/google-modules/touch/focaltech/ft3683u/focaltech_core.c
+index 14ca2308c305..377fdf7b046e 100644
+--- a/google-modules/touch/focaltech/ft3683u/focaltech_core.c
++++ b/google-modules/touch/focaltech/ft3683u/focaltech_core.c
+@@ -1496,7 +1496,7 @@ static int fts_power_source_init(struct fts_ts_data *ts_data)
+     fts_pinctrl_select_normal(ts_data);
+ #endif
+ 
+-    if (of_property_read_bool(ts_data->dev->of_node, "avdd-supply")) {
++    if (of_property_present(ts_data->dev->of_node, "avdd-supply")) {
+         ts_data->avdd = regulator_get(ts_data->dev, "avdd");
+         if (IS_ERR_OR_NULL(ts_data->avdd)) {
+             ret = PTR_ERR(ts_data->avdd);
+@@ -1508,7 +1508,7 @@ static int fts_power_source_init(struct fts_ts_data *ts_data)
+         FTS_ERROR("avdd-supply not found!");
+     }
+ 
+-    if (of_property_read_bool(ts_data->dev->of_node, "vdd-supply")) {
++    if (of_property_present(ts_data->dev->of_node, "vdd-supply")) {
+         ts_data->dvdd = regulator_get(ts_data->dev, "vdd");
+ 
+         if (IS_ERR_OR_NULL(ts_data->dvdd)) {
+diff --git a/google-modules/touch/synaptics/syna_c10/syna_tcm2.c b/google-modules/touch/synaptics/syna_c10/syna_tcm2.c
+index 90e183f5503c..19904e1c6e11 100644
+--- a/google-modules/touch/synaptics/syna_c10/syna_tcm2.c
++++ b/google-modules/touch/synaptics/syna_c10/syna_tcm2.c
+@@ -902,7 +902,7 @@ static void syna_dev_report_input_events(struct syna_tcm *tcm)
+ 	unsigned int status;
+ 	unsigned int touch_count;
+ 	struct input_dev *input_dev = tcm->input_dev;
+-	unsigned int max_objects = tcm->tcm_dev->max_objects;
++	unsigned int max_objects = min_t(unsigned int, tcm->tcm_dev->max_objects, MAX_NUM_OBJECTS);
+ 	struct tcm_touch_data_blob __maybe_unused *touch_data;
+ 	struct tcm_objects_data_blob *object_data;
+ 	s64 ms_delta;
+@@ -1186,7 +1186,9 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
+ 	retval = input_register_device(input_dev);
+ 	if (retval < 0) {
+ 		LOGE("Fail to register input device\n");
++#ifndef DEV_MANAGED_API
+ 		input_free_device(input_dev);
++#endif
+ 		input_dev = NULL;
+ 		return retval;
+ 	}
+@@ -1213,7 +1215,6 @@ static void syna_dev_release_input_device(struct syna_tcm *tcm)
+ 		return;
+ 
+ 	input_unregister_device(tcm->input_dev);
+-	input_free_device(tcm->input_dev);
+ 
+ 	tcm->input_dev = NULL;
+ }
+@@ -1814,6 +1815,10 @@ static irqreturn_t syna_dev_interrupt_thread(int irq, void *data)
+ 		/* for 'fw status' ($c2) report,
+ 		 * report size shall be 2-byte only; the
+ 		 */
++		if (tcm->event_data.data_length < sizeof(*status)) {
++			LOGE("Invalid fw status length: %u\n", tcm->event_data.data_length);
++			break;
++		}
+ 		status = (struct custom_fw_status *)&tcm->event_data.buf[0];
+ 		LOGI("Status: moisture:%d noise:%d freq-change:%d, grip:%d, palm:%d\n",
+ 			status->b0_moisture, status->b1_noise_state,
+@@ -2291,10 +2296,14 @@ static void syna_check_finger_status(struct syna_tcm *tcm)
+ 		LOGI("Poll finger events.");
+ 		while (ktime_get() < timeout) {
+ 			msleep(30);
+-			syna_tcm_get_event_data(tcm->tcm_dev,
++			retval = syna_tcm_get_event_data(tcm->tcm_dev,
+ 				&code,
+ 				&tcm->event_data);
++			if (retval < 0)
++				continue;
+ 			if (code == REPORT_TOUCH) {
++				if (tcm->event_data.data_length < 6)
++					continue;
+ 				x = syna_pal_le2_to_uint(&tcm->event_data.buf[1]);
+ 				y = syna_pal_le2_to_uint(&tcm->event_data.buf[3]);
+ 				major = tcm->event_data.buf[4];
+@@ -2609,9 +2618,15 @@ static int syna_dev_fb_notifier_cb(struct notifier_block *nb,
+ 		}
+ 	}
+ 
+-	if (action == disp_early_event_blank &&
+-		transition == disp_blank_powerdown) {
+-		retval = syna_dev_early_suspend(&tcm->pdev->dev);
++	if (action == disp_early_event_blank) {
++		if (transition == disp_blank_powerdown) {
++			retval = syna_dev_early_suspend(&tcm->pdev->dev);
++		} else if (transition == disp_blank_unblank) {
++#ifdef RESUME_EARLY_UNBLANK
++			retval = syna_dev_resume(&tcm->pdev->dev);
++			tcm->fb_ready++;
++#endif
++		}
+ 	} else if (action == disp_blank) {
+ 		if (transition == disp_blank_powerdown) {
+ 			retval = syna_dev_suspend(&tcm->pdev->dev);
+@@ -2620,12 +2635,6 @@ static int syna_dev_fb_notifier_cb(struct notifier_block *nb,
+ #ifndef RESUME_EARLY_UNBLANK
+ 			retval = syna_dev_resume(&tcm->pdev->dev);
+ 			tcm->fb_ready++;
+-#endif
+-		} else if (action == disp_early_event_blank &&
+-			transition == disp_blank_unblank) {
+-#ifdef RESUME_EARLY_UNBLANK
+-			retval = syna_dev_resume(&tcm->pdev->dev);
+-			tcm->fb_ready++;
+ #endif
+ 		}
+ 	}
+@@ -2727,8 +2736,10 @@ static struct drm_connector *syna_get_bridge_connector(struct drm_bridge *bridge
+ 
+ 	drm_connector_list_iter_begin(bridge->dev, &conn_iter);
+ 	drm_for_each_connector_iter(connector, &conn_iter) {
+-		if (connector->encoder == bridge->encoder)
++		if (connector->encoder == bridge->encoder) {
++			drm_connector_get(connector);
+ 			break;
++		}
+ 	}
+ 	drm_connector_list_iter_end(&conn_iter);
+ 	return connector;
+@@ -2744,20 +2755,22 @@ static bool syna_bridge_is_lp_mode(struct drm_connector *connector)
+ 	return false;
+ }
+ 
+-static void syna_panel_bridge_enable(struct drm_bridge *bridge)
++static void syna_panel_bridge_enable(struct drm_bridge *bridge,
++		struct drm_atomic_commit *state)
+ {
+ 	struct syna_tcm *tcm =
+-			container_of(bridge, struct syna_tcm, panel_bridge);
++			container_of(bridge, struct syna_panel_bridge, bridge)->tcm;
+ 
+ 	LOGD("%s\n", __func__);
+ 	if (!tcm ->is_panel_lp_mode)
+ 		syna_set_bus_ref(tcm, SYNA_BUS_REF_SCREEN_ON, true);
+ }
+ 
+-static void syna_panel_bridge_disable(struct drm_bridge *bridge)
++static void syna_panel_bridge_disable(struct drm_bridge *bridge,
++		struct drm_atomic_commit *state)
+ {
+ 	struct syna_tcm *tcm =
+-			container_of(bridge, struct syna_tcm, panel_bridge);
++			container_of(bridge, struct syna_panel_bridge, bridge)->tcm;
+ 
+ 	if (bridge->encoder && bridge->encoder->crtc) {
+ 		const struct drm_crtc_state *crtc_state = bridge->encoder->crtc->state;
+@@ -2775,12 +2788,14 @@ static void syna_panel_bridge_mode_set(struct drm_bridge *bridge,
+ 				       const struct drm_display_mode *adjusted_mode)
+ {
+ 	struct syna_tcm *tcm =
+-			container_of(bridge, struct syna_tcm, panel_bridge);
++			container_of(bridge, struct syna_panel_bridge, bridge)->tcm;
+ 
+ 	LOGD("%s\n", __func__);
+ 
+ 	if (!tcm->connector || !tcm->connector->state) {
+ 		LOGI("%s: Get bridge connector.\n", __func__);
++		if (tcm->connector)
++			drm_connector_put(tcm->connector);
+ 		tcm->connector = syna_get_bridge_connector(bridge);
+ 	}
+ 
+@@ -2816,42 +2831,40 @@ static void syna_panel_bridge_mode_set(struct drm_bridge *bridge,
+ 	}
+ }
+ 
++#include <drm/drm_atomic_state_helper.h>
+ static const struct drm_bridge_funcs panel_bridge_funcs = {
+-	.enable = syna_panel_bridge_enable,
+-	.disable = syna_panel_bridge_disable,
++	.atomic_create_state = drm_atomic_helper_bridge_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
++	.atomic_enable = syna_panel_bridge_enable,
++	.atomic_disable = syna_panel_bridge_disable,
+ 	.mode_set = syna_panel_bridge_mode_set,
+ };
+ 
+ static int syna_register_panel_bridge(struct syna_tcm *tcm)
+ {
++	struct syna_panel_bridge *pbridge;
++
++	pbridge = devm_drm_bridge_alloc(&tcm->pdev->dev, struct syna_panel_bridge,
++					bridge, &panel_bridge_funcs);
++	if (IS_ERR(pbridge))
++		return PTR_ERR(pbridge);
++	pbridge->tcm = tcm;
++	tcm->panel_bridge = &pbridge->bridge;
+ #ifdef CONFIG_OF
+-	tcm->panel_bridge.of_node = tcm->pdev->dev.parent->of_node;
++	tcm->panel_bridge->of_node = tcm->pdev->dev.parent->of_node;
+ #endif
+-	tcm->panel_bridge.funcs = &panel_bridge_funcs;
+-	drm_bridge_add(&tcm->panel_bridge);
++	drm_bridge_add(tcm->panel_bridge);
+ 
+ 	return 0;
+ }
+ 
+ static void syna_unregister_panel_bridge(struct drm_bridge *bridge)
+ {
+-	struct drm_bridge *node;
+-
+-	drm_bridge_remove(bridge);
+-
+-	if (!bridge->dev) /* not attached */
++	if (!bridge)
+ 		return;
+-
+-	drm_modeset_lock(&bridge->dev->mode_config.connection_mutex, NULL);
+-	list_for_each_entry(node, &bridge->encoder->bridge_chain, chain_node)
+-		if (node == bridge) {
+-			if (bridge->funcs->detach)
+-				bridge->funcs->detach(bridge);
+-			list_del(&bridge->chain_node);
+-			break;
+-		}
+-	drm_modeset_unlock(&bridge->dev->mode_config.connection_mutex);
+-	bridge->dev = NULL;
++	/* Bridges are auto-detached during encoder cleanup on Linux 7.4. */
++	drm_bridge_remove(bridge);
+ }
+ #endif
+ 
+@@ -3133,7 +3146,6 @@ static int syna_dev_probe(struct platform_device *pdev)
+ 	if (retval < 0) {
+ 		LOGE("Fail to connect to the device\n");
+ 		retval = -EPROBE_DEFER;
+-		syna_pal_mutex_free(&tcm->tp_event_mutex);
+ 		goto err_connect;
+ 	}
+ #endif
+@@ -3176,8 +3188,10 @@ static int syna_dev_probe(struct platform_device *pdev)
+ 	tcm->offload.report_cb = syna_offload_report;
+ 	touch_offload_init(&tcm->offload);
+ 
+-	if (syna_heatmap_alloc_check(tcm) != 0)
+-		goto err_connect;
++	if (syna_heatmap_alloc_check(tcm) != 0) {
++		retval = -ENOMEM;
++		goto err_offload_init;
++	}
+ 
+ 	tcm->touch_offload_active_coords = 0;
+ #endif
+@@ -3238,13 +3252,16 @@ static int syna_dev_probe(struct platform_device *pdev)
+ 	retval = syna_cdev_create_sysfs(tcm, pdev);
+ 	if (retval < 0) {
+ 		LOGE("Fail to create the device sysfs\n");
+-		syna_pal_mutex_free(&tcm->tp_event_mutex);
+ 		goto err_create_cdev;
+ 	}
+ #endif
+ 
+ #if defined(USE_DRM_BRIDGE)
+ 	retval = syna_register_panel_bridge(tcm);
++	if (retval < 0) {
++		LOGE("Fail to register panel bridge\n");
++		goto err_create_cdev;
++	}
+ #elif defined(ENABLE_DISP_NOTIFIER)
+ #if defined(USE_DRM_PANEL_NOTIFIER)
+ 	dev = syna_request_managed_device();
+@@ -3288,28 +3305,26 @@ static int syna_dev_probe(struct platform_device *pdev)
+ 
+ #ifdef HAS_SYSFS_INTERFACE
+ err_create_cdev:
+-	syna_tcm_remove_device(tcm->tcm_dev);
++	/* free interrupt line before removing tcm device */
++	if (tcm->hw_if->bdata_attn.irq_id)
++		syna_dev_release_irq(tcm);
+ #ifdef STARTUP_REFLASH
+ 	cancel_delayed_work_sync(&tcm->reflash_work);
+-	flush_workqueue(tcm->reflash_workqueue);
+ 	destroy_workqueue(tcm->reflash_workqueue);
+ #endif
+-	/* free interrupt line */
+-	if (tcm->hw_if->bdata_attn.irq_id)
+-		syna_dev_release_irq(tcm);
++	syna_tcm_remove_device(tcm->tcm_dev);
+ #endif
+ err_request_irq:
+-#if defined(TCM_CONNECT_IN_PROBE)
+-	tcm->dev_disconnect(tcm);
+-
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_HEATMAP)
+ 	heatmap_remove(&tcm->v4l2);
+ err_heatmap_probe:
+ #endif
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_OFFLOAD)
++err_offload_init:
+ 	touch_offload_cleanup(&tcm->offload);
+ #endif
+-
++#if defined(TCM_CONNECT_IN_PROBE)
++	tcm->dev_disconnect(tcm);
+ err_connect:
+ #endif
+ #if IS_ENABLED(CONFIG_TOUCHSCREEN_TBN)
+@@ -3348,24 +3363,13 @@ static void syna_dev_remove(struct platform_device *pdev)
+ 		LOGW("Invalid handle to remove\n");
+ 		return;
+ 	}
+-#if defined(ENABLE_HELPER)
+-	cancel_work_sync(&tcm->helper.work);
+-#endif
+-
+-	cancel_work_sync(&tcm->suspend_work);
+-	cancel_work_sync(&tcm->resume_work);
+-	cancel_work_sync(&tcm->motion_filter_work);
+-	cancel_work_sync(&tcm->set_grip_mode_work);
+-	cancel_work_sync(&tcm->set_palm_mode_work);
+-	cancel_delayed_work_sync(&tcm->set_report_rate_work);
+-
+-#if IS_ENABLED(CONFIG_TOUCHSCREEN_TBN)
+-	if (tcm->tbn_register_mask)
+-		unregister_tbn(&tcm->tbn_register_mask);
+-#endif
+-
+ #if defined(USE_DRM_BRIDGE)
+-	syna_unregister_panel_bridge(&tcm->panel_bridge);
++	syna_unregister_panel_bridge(tcm->panel_bridge);
++	tcm->panel_bridge = NULL;
++	if (tcm->connector) {
++		drm_connector_put(tcm->connector);
++		tcm->connector = NULL;
++	}
+ #elif defined(ENABLE_DISP_NOTIFIER)
+ #if defined(USE_DRM_PANEL_NOTIFIER)
+ 	if (active_panel)
+@@ -3381,15 +3385,35 @@ static void syna_dev_remove(struct platform_device *pdev)
+ 	syna_cdev_remove_sysfs(tcm);
+ #endif
+ 
++	/* free interrupt line */
++	if (tcm->hw_if->bdata_attn.irq_id)
++		syna_dev_release_irq(tcm);
++
++#if defined(ENABLE_HELPER)
++	cancel_work_sync(&tcm->helper.work);
++#endif
++
+ #ifdef STARTUP_REFLASH
+ 	cancel_delayed_work_sync(&tcm->reflash_work);
+-	flush_workqueue(tcm->reflash_workqueue);
+ 	destroy_workqueue(tcm->reflash_workqueue);
+ #endif
+ 
+-	/* free interrupt line */
+-	if (tcm->hw_if->bdata_attn.irq_id)
+-		syna_dev_release_irq(tcm);
++	cancel_work_sync(&tcm->suspend_work);
++	cancel_work_sync(&tcm->resume_work);
++	cancel_work_sync(&tcm->motion_filter_work);
++	cancel_work_sync(&tcm->set_grip_mode_work);
++	cancel_work_sync(&tcm->set_palm_mode_work);
++	cancel_delayed_work_sync(&tcm->set_report_rate_work);
++
++	if (tcm->event_wq) {
++		destroy_workqueue(tcm->event_wq);
++		tcm->event_wq = NULL;
++	}
++
++#if IS_ENABLED(CONFIG_TOUCHSCREEN_TBN)
++	if (tcm->tbn_register_mask)
++		unregister_tbn(&tcm->tbn_register_mask);
++#endif
+ 
+ 	/* check the connection statusm, and do disconnection */
+ 	if (tcm->dev_disconnect(tcm) < 0)
+@@ -3418,6 +3442,7 @@ static void syna_dev_remove(struct platform_device *pdev)
+ 	syna_tcm_remove_device(tcm->tcm_dev);
+ 
+ 	/* release the device context */
++	platform_set_drvdata(pdev, NULL);
+ 	syna_pal_mem_free((void *)tcm);
+ }
+ 
+diff --git a/google-modules/touch/synaptics/syna_c10/syna_tcm2.h b/google-modules/touch/synaptics/syna_c10/syna_tcm2.h
+index d013eb458e42..461bc8e61519 100644
+--- a/google-modules/touch/synaptics/syna_c10/syna_tcm2.h
++++ b/google-modules/touch/synaptics/syna_c10/syna_tcm2.h
+@@ -438,6 +438,11 @@ struct syna_health_check {
+  *
+  * The structure defines the kernel specific data in linux-based driver
+  */
++struct syna_panel_bridge {
++	struct drm_bridge bridge;
++	struct syna_tcm *tcm;
++};
++
+ struct syna_tcm {
+ 
+ 	/* TouchComm device core context */
+@@ -570,7 +575,7 @@ struct syna_tcm {
+ 	u8 next_enable_fw_palm;
+ 
+ #if defined(USE_DRM_BRIDGE)
+-	struct drm_bridge panel_bridge;
++	struct drm_bridge *panel_bridge;
+ 	struct drm_connector *connector;
+ 	bool is_panel_lp_mode;
+ #endif
+diff --git a/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_i2c.c b/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_i2c.c
+index 9826ee7af8e0..3014f3fd969b 100644
+--- a/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_i2c.c
++++ b/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_i2c.c
+@@ -126,7 +126,8 @@ static int syna_i2c_request_gpio(int gpio, bool config, int dir,
+ 			return retval;
+ 		}
+ #ifdef DEV_MANAGED_API
+-		retval = devm_gpio_request(dev, gpio, label);
++		retval = devm_gpio_request_one(dev, gpio, !dir ? GPIOF_IN :
++			(state ? GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW), label);
+ #else /* Legacy API */
+ 		retval = gpio_request(gpio, label);
+ #endif
+diff --git a/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_spi.c b/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_spi.c
+index fedbafbaa283..319a7d1a478a 100644
+--- a/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_spi.c
++++ b/google-modules/touch/synaptics/syna_c10/syna_tcm2_platform_spi.c
+@@ -134,7 +134,8 @@ static int syna_spi_request_gpio(int gpio, bool config, int dir,
+ 			return retval;
+ 		}
+ #ifdef DEV_MANAGED_API
+-		retval = devm_gpio_request(dev, gpio, label);
++		retval = devm_gpio_request_one(dev, gpio, !dir ? GPIOF_IN :
++			(state ? GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW), label);
+ #else /* Legacy API */
+ 		retval = gpio_request(gpio, label);
+ #endif
+@@ -329,6 +330,7 @@ static int syna_spi_get_regulator(struct syna_hw_interface *hw_if,
+ 		if (IS_ERR((struct regulator *)pwr->vdd_reg_dev)) {
+ 			LOGW("Vdd regulator is not ready\n");
+ 			retval = PTR_ERR((struct regulator *)pwr->vdd_reg_dev);
++			pwr->vdd_reg_dev = NULL;
+ 			goto exit;
+ 		}
+ 	}
+@@ -342,6 +344,7 @@ static int syna_spi_get_regulator(struct syna_hw_interface *hw_if,
+ 		if (IS_ERR((struct regulator *)pwr->avdd_reg_dev)) {
+ 			LOGW("AVdd regulator is not ready\n");
+ 			retval = PTR_ERR((struct regulator *)pwr->avdd_reg_dev);
++			pwr->avdd_reg_dev = NULL;
+ 			goto regulator_vdd_put;
+ 		}
+ 	}
+@@ -349,22 +352,22 @@ static int syna_spi_get_regulator(struct syna_hw_interface *hw_if,
+ 	return 0;
+ 
+ regulator_put:
+-	if (pwr->vdd_reg_dev) {
++	if (pwr->avdd_reg_dev && !IS_ERR(pwr->avdd_reg_dev)) {
+ #ifdef DEV_MANAGED_API
+-		devm_regulator_put(pwr->vdd_reg_dev);
++		devm_regulator_put(pwr->avdd_reg_dev);
+ #else /* Legacy API */
+-		regulator_put(pwr->vdd_reg_dev);
++		regulator_put(pwr->avdd_reg_dev);
+ #endif
+-		pwr->vdd_reg_dev = NULL;
++		pwr->avdd_reg_dev = NULL;
+ 	}
+ regulator_vdd_put:
+-	if (pwr->avdd_reg_dev) {
++	if (pwr->vdd_reg_dev && !IS_ERR(pwr->vdd_reg_dev)) {
+ #ifdef DEV_MANAGED_API
+-		devm_regulator_put(pwr->avdd_reg_dev);
++		devm_regulator_put(pwr->vdd_reg_dev);
+ #else /* Legacy API */
+-		regulator_put(pwr->avdd_reg_dev);
++		regulator_put(pwr->vdd_reg_dev);
+ #endif
+-		pwr->avdd_reg_dev = NULL;
++		pwr->vdd_reg_dev = NULL;
+ 	}
+ exit:
+ 	return retval;
+diff --git a/google-modules/touch/synaptics/syna_c10/syna_tcm2_runtime.h b/google-modules/touch/synaptics/syna_c10/syna_tcm2_runtime.h
+index e26a162fe34a..0485a05af74e 100644
+--- a/google-modules/touch/synaptics/syna_c10/syna_tcm2_runtime.h
++++ b/google-modules/touch/synaptics/syna_c10/syna_tcm2_runtime.h
+@@ -139,15 +139,19 @@ extern struct device *syna_request_managed_device(void);
+  * @brief: GET_BIT
+  *         Return the value of target bit
+  */
++#ifndef MAX
+ #define MAX(a, b) \
+ 	({__typeof__(a) _a = (a); \
+ 	__typeof__(b) _b = (b); \
+ 	_a > _b ? _a : _b; })
++#endif
+ 
++#ifndef MIN
+ #define MIN(a, b) \
+ 	({__typeof__(a) _a = (a); \
+ 	__typeof__(b) _b = (b); \
+ 	_a < _b ? _a : _b; })
++#endif
+ 
+ #define GET_BIT(var, pos) \
+ 	(((var) & (1 << (pos))) >> (pos))
+@@ -676,7 +680,7 @@ static inline int syna_pal_str_cpy(char *dest, unsigned int dest_size,
+ 		return -1;
+ 	}
+ 
+-	strncpy(dest, src, num);
++	memcpy_and_pad(dest, num, src, strnlen(src, num), 0);
+ 
+ 	return 0;
+ }
+diff --git a/google-modules/touch/synaptics/syna_c10/tcm/synaptics_touchcom_func_touch.c b/google-modules/touch/synaptics/syna_c10/tcm/synaptics_touchcom_func_touch.c
+index 137169f83b94..291c97743167 100644
+--- a/google-modules/touch/synaptics/syna_c10/tcm/synaptics_touchcom_func_touch.c
++++ b/google-modules/touch/synaptics/syna_c10/tcm/synaptics_touchcom_func_touch.c
+@@ -328,6 +328,8 @@ int syna_tcm_parse_touch_report(struct tcm_dev *tcm_dev,
+ 			offset += bits;
+ 			break;
+ 		case TOUCH_REPORT_OBJECT_N_INDEX:
++			if (idx >= config_size)
++				return _EINVAL;
+ 			bits = config_data[idx++];
+ 			retval = syna_tcm_get_touch_data(report, report_size,
+ 					offset, bits, &data);
+@@ -335,11 +337,17 @@ int syna_tcm_parse_touch_report(struct tcm_dev *tcm_dev,
+ 				LOGE("Fail to get object index\n");
+ 				return retval;
+ 			}
++			if (data >= MAX_NUM_OBJECTS) {
++				LOGE("Invalid object index: %u\n", data);
++				return _EINVAL;
++			}
+ 			obj = data;
+ 			touch_data->obji = data;
+ 			offset += bits;
+ 			break;
+ 		case TOUCH_REPORT_OBJECT_N_CLASSIFICATION:
++			if (idx >= config_size)
++				return _EINVAL;
+ 			bits = config_data[idx++];
+ 			retval = syna_tcm_get_touch_data(report, report_size,
+ 					offset, bits, &data);
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_c0.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_c0.c
+index 2401504029dd..5389896eb7b5 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_c0.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_c0.c
+@@ -90,14 +90,14 @@ static const struct dw3000_chip_register c0_registers[] = {
+ 	{ "digi_diag_clr", 0x0f0000, 0x01, 0x2, DW3000_CHIPREG_WP, NULL },
+ };
+ 
+-const struct dw3000_chip_register *dw3000_c0_get_registers(struct dw3000 *dw,
++static const struct dw3000_chip_register *dw3000_c0_get_registers(struct dw3000 *dw,
+ 							   size_t *count)
+ {
+ 	*count = ARRAY_SIZE(c0_registers);
+ 	return c0_registers;
+ }
+ 
+-const u32 *dw3000_c0_get_config_mrxlut_chan(struct dw3000 *dw, u8 channel)
++static const u32 *dw3000_c0_get_config_mrxlut_chan(struct dw3000 *dw, u8 channel)
+ {
+ 	/* Lookup table default values for channel 5 */
+ 	static const u32 dw3000_c0_configmrxlut_ch5[DW3000_CONFIGMRXLUT_MAX] = {
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_d0.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_d0.c
+index 8bf3fb8e06d3..2b3f853e8a67 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_d0.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_d0.c
+@@ -27,10 +27,6 @@
+ #include "dw3000_nfcc_coex_core.h"
+ #include "dw3000_trc.h"
+ 
+-int dw3000_c0_get_dgc_dec(struct dw3000 *dw, u8 *value);
+-int dw3000_c0_prog_pll_coarse_code(struct dw3000 *dw);
+-int dw3000_c0_set_mrxlut(struct dw3000 *dw, const u32 *lut);
+-
+ static const struct dw3000_chip_register d0_registers[] = {
+ 	/* registres virtuels pour dump des fileID */
+ 	{ "GEN_CFG0", 0x00, 0x7e, 0, DW3000_CHIPREG_DUMP, NULL },
+@@ -101,7 +97,7 @@ const struct dw3000_chip_register *dw3000_d0_get_registers(struct dw3000 *dw,
+ 	return d0_registers;
+ }
+ 
+-const u32 *dw3000_d0_get_config_mrxlut_chan(struct dw3000 *dw, u8 channel)
++static const u32 *dw3000_d0_get_config_mrxlut_chan(struct dw3000 *dw, u8 channel)
+ {
+ 	/* Lookup table default values for channel 5 */
+ 	static const u32 dw3000_d0_configmrxlut_ch5[DW3000_CONFIGMRXLUT_MAX] = {
+@@ -221,7 +217,7 @@ static int dw3000_d0_check_tx_ok(struct dw3000 *dw)
+  *
+  * Return: zero on success, else a negative error code.
+  */
+-int dw3000_d0_prog_ldo_and_bias_tune(struct dw3000 *dw)
++static int dw3000_d0_prog_ldo_and_bias_tune(struct dw3000 *dw)
+ {
+ 	struct dw3000_local_data *local = &dw->data;
+ 	struct dw3000_otp_data *otp = &dw->otp_data;
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_e0.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_e0.c
+index f4158be11a8c..aa8869c6eabe 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_e0.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_chip_e0.c
+@@ -26,16 +26,7 @@
+ #include "dw3000_chip_e0.h"
+ #include "dw3000_trc.h"
+ 
+-int dw3000_c0_prog_pll_coarse_code(struct dw3000 *dw);
+-int dw3000_d0_softreset(struct dw3000 *dw);
+-int dw3000_d0_init(struct dw3000 *dw);
+-int dw3000_d0_coex_init(struct dw3000 *dw);
+-const struct dw3000_chip_register *dw3000_d0_get_registers(struct dw3000 *dw,
+-							   size_t *count);
+-u32 dw3000_d0_compute_rssi(struct dw3000 *dw, struct dw3000_rssi *rssi,
+-			   bool rx_tune, u8 sts);
+-
+-const u32 *dw3000_e0_get_config_mrxlut_chan(struct dw3000 *dw, u8 channel)
++static const u32 *dw3000_e0_get_config_mrxlut_chan(struct dw3000 *dw, u8 channel)
+ {
+ 	/* Lookup table default values for channel 5 */
+ 	static const u32 dw3000_e0_configmrxlut_ch5[DW3000_CONFIGMRXLUT_MAX] = {
+@@ -210,7 +201,7 @@ static int dw3000_e0_check_tx_ok(struct dw3000 *dw)
+  *
+  * Return: zero on success, else a negative error code.
+  */
+-int dw3000_e0_prog_ldo_and_bias_tune(struct dw3000 *dw)
++static int dw3000_e0_prog_ldo_and_bias_tune(struct dw3000 *dw)
+ {
+ 	struct dw3000_local_data *local = &dw->data;
+ 	struct dw3000_otp_data *otp = &dw->otp_data;
+@@ -428,7 +419,7 @@ static int dw3000_e0_adc_calibration_monitor_thresholds(struct dw3000 *dw,
+  *
+  * Return: zero on success, else a negative error code.
+  */
+-int dw3000_e0_adc_offset_calibration(struct dw3000 *dw)
++static int dw3000_e0_adc_offset_calibration(struct dw3000 *dw)
+ {
+ 	int rc, k;
+ 	u32 switch_control_reg_backup;
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.c
+index f1a8074a14df..8e7d7574f67e 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.c
+@@ -1308,7 +1308,7 @@ static int dw3000_clear_all_sys_status(struct dw3000 *dw, u64 clear_bits)
+  *
+  * Return: 0 on success, else a negative error code.
+  */
+-int dw3000_read_all_sys_status(struct dw3000 *dw, u64 *status)
++static int dw3000_read_all_sys_status(struct dw3000 *dw, u64 *status)
+ {
+ 	/* Use a prebuilt SPI message to be as fast as possible. */
+ 	struct spi_message *msg = dw->msg_read_all_sys_status;
+@@ -1351,7 +1351,7 @@ int dw3000_clear_dss_status(struct dw3000 *dw, u8 clear_bits)
+  *
+  * Return: 0 on success, else a negative error code.
+  */
+-int dw3000_read_dss_status(struct dw3000 *dw, u8 *status)
++static int dw3000_read_dss_status(struct dw3000 *dw, u8 *status)
+ {
+ 	/* Use a prebuilt SPI message to be as fast as possible. */
+ 	struct spi_message *msg = dw->msg_read_dss_status;
+@@ -2242,7 +2242,7 @@ static int dw3000_handle_idle_timeout(struct dw3000 *dw, const void *in,
+  *
+  * Return: True when the wakeup is started, false otherwise.
+  */
+-bool dw3000_deepsleep_wakeup(struct dw3000 *dw)
++static bool dw3000_deepsleep_wakeup(struct dw3000 *dw)
+ {
+ 	trace_dw3000_deepsleep_wakeup(dw);
+ 	if (dw->current_operational_state == DW3000_OP_STATE_DEEP_SLEEP &&
+@@ -2352,7 +2352,7 @@ void dw3000_wakeup_and_wait(struct dw3000 *dw)
+  * Return: 0 if ready, 1 if in deep-sleep or waking-up, or a negative error
+  *         code.
+  */
+-int dw3000_check_operational_state(struct dw3000 *dw, int delay_dtu,
++static int dw3000_check_operational_state(struct dw3000 *dw, int delay_dtu,
+ 				   bool can_sync)
+ {
+ 	int delay_us = DTU_TO_US(delay_dtu);
+@@ -3462,7 +3462,7 @@ static int dw3000_setrxaftertxdelay(struct dw3000 *dw, u32 rx_delay_time)
+  *
+  * Return: zero on success, else a negative error code.
+  */
+-int dw3000_tx_frame(struct dw3000 *dw, struct sk_buff *skb, bool tx_delayed,
++static int dw3000_tx_frame(struct dw3000 *dw, struct sk_buff *skb, bool tx_delayed,
+ 		    u32 tx_date_dtu, int rx_delay_dly, u32 rx_timeout_pac,
+ 		    bool ranging)
+ {
+@@ -4354,7 +4354,7 @@ static int dw3000_configmrxlut(struct dw3000 *dw)
+ 	return rc;
+ }
+ 
+-int dw3000_configure_dgc(struct dw3000 *dw)
++static int dw3000_configure_dgc(struct dw3000 *dw)
+ {
+ 	struct dw3000_config *config = &dw->config;
+ 	/* Only enable DGC for PRF 64. */
+@@ -5730,7 +5730,7 @@ int dw3000_set_promiscuous(struct dw3000 *dw, bool on)
+  *
+  * Return: zero on success, else a negative error code.
+  */
+-int dw3000_set_autoack_reply_delay(struct dw3000 *dw,
++static int dw3000_set_autoack_reply_delay(struct dw3000 *dw,
+ 				   u8 response_delay_time_symbols)
+ {
+ 	struct dw3000_local_data *local = &dw->data;
+@@ -6813,7 +6813,7 @@ int dw3000_read_frame_cir_data(struct dw3000 *dw,
+ 	int rc = 0;
+ 
+ 	/* Check if CIR data gathering is enabled */
+-	if (!dw->cir_data)
++	if (!cir)
+ 		return 0;
+ 
+ 	trace_dw3000_read_frame_cir_data(dw, prf, stsMode, utime);
+@@ -6822,6 +6822,9 @@ int dw3000_read_frame_cir_data(struct dw3000 *dw,
+ 	if (rc)
+ 		return -EINTR;
+ 
++	if (dw->cir_data != cir || !cir->count)
++		goto read_frame_cir_error;
++
+ 	/* Get packet type */
+ 	cir->type = stsMode;
+ 
+@@ -6857,7 +6860,7 @@ int dw3000_read_frame_cir_data(struct dw3000 *dw,
+ 				 ~DW3000_CIA_CONF_MINDIAG_BIT_MASK, 0x0);
+ 
+ read_frame_cir_error:
+-	mutex_unlock(&dw->cir_data->mutex);
++	mutex_unlock(&cir->mutex);
+ 	trace_dw3000_read_frame_cir_data_return(dw, cir->ts, cir->fp_power1,
+ 						cir->fp_power2, cir->fp_power3,
+ 						cir->acc, cir->fp_index,
+@@ -6877,12 +6880,14 @@ int dw3000_cir_data_alloc_count(struct dw3000 *dw, u16 nrecord)
+ 		/* Avoid using dw->cir_data elsewhere and force consumer release
+ 		 * because pointer target is changed */
+ 		struct dw3000_cir_data *cir = dw->cir_data;
++
++		mutex_lock(&cir->mutex);
+ 		dw->cir_data = NULL;
+ 		dw->cir_data_changed = true;
+ 		smp_wmb();
+-		mutex_lock(&cir->mutex);
+ 		cir->count = 0;
+ 		complete(&cir->complete);
++		mutex_unlock(&cir->mutex);
+ 		mutex_destroy(&cir->mutex);
+ 		kfree(cir);
+ 	}
+@@ -7037,7 +7042,7 @@ int dw3000_transfers_init(struct dw3000 *dw)
+ 		goto alloc_err;
+ 	dw->msg_read_all_sys_status = dw3000_alloc_prepare_xfer(
+ 		dw, DW3000_SYS_STATUS_ID, 0, 8, DW3000_SPI_RD_BIT);
+-	if (!dw->msg_read_sys_status)
++	if (!dw->msg_read_all_sys_status)
+ 		goto alloc_err;
+ 	dw->msg_read_sys_time = dw3000_alloc_prepare_xfer(
+ 		dw, DW3000_SYS_TIME_ID, 0, 4, DW3000_SPI_RD_BIT);
+@@ -7081,6 +7086,8 @@ int dw3000_transfers_init(struct dw3000 *dw)
+ 					DW3000_MAX_QUEUED_SPI_XFER *
+ 						sizeof(struct spi_transfer),
+ 				GFP_KERNEL);
++	if (!dw->msg_queue)
++		goto alloc_err;
+ 	return 0;
+ 
+ alloc_err:
+@@ -7679,8 +7686,16 @@ static inline int dw3000_isr_handle_rxfcg_event(struct dw3000 *dw,
+ 	}
+ 	/* Report frame length, standard frame length up to 127, extended frame
+ 	   length up to 1023 bytes */
+-	isr->datalength =
+-		(finfo16 & dw->data.max_frames_len) - IEEE802154_FCS_LEN;
++	{
++		u16 frame_len = finfo16 & dw->data.max_frames_len;
++
++		if (unlikely(frame_len < IEEE802154_FCS_LEN)) {
++			dev_warn(dw->dev, "invalid rx frame length: %u\n", frame_len);
++			isr->datalength = 0;
++		} else {
++			isr->datalength = frame_len - IEEE802154_FCS_LEN;
++		}
++	}
+ 	/* Report ranging bit */
+ 	if (finfo16 & DW3000_RX_FINFO_RNG_BIT_MASK)
+ 		isr->rx_flags = DW3000_RX_FLAG_RNG;
+@@ -8002,7 +8017,7 @@ int dw3000_testmode_continuous_tx_start(struct dw3000 *dw, u32 frame_length,
+ 			return rc;
+ 	}
+ 
+-	if (frame_length > dw->data.max_frames_len)
++	if (frame_length < IEEE802154_FCS_LEN || frame_length > dw->data.max_frames_len)
+ 		return -EINVAL;
+ 
+ 	for (i = 2; i < frame_length - IEEE802154_FCS_LEN; i++)
+@@ -8161,7 +8176,11 @@ static ssize_t dw3000_sysfs_show(struct kobject *kobj,
+ 		(DW3000_DTU_FREQ / 100000);
+ 	tx_ns = dw->power.stats[DW3000_PWR_TX].dur * 10000 /
+ 		(DW3000_DTU_FREQ / 100000);
+-	idle_dur = dw->power.stats[DW3000_PWR_RUN].dur - tx_ns - rx_ns;
++	if (tx_ns + rx_ns < tx_ns ||
++	    dw->power.stats[DW3000_PWR_RUN].dur < tx_ns + rx_ns)
++		idle_dur = 0;
++	else
++		idle_dur = dw->power.stats[DW3000_PWR_RUN].dur - tx_ns - rx_ns;
+ 	ret = scnprintf(buf, PAGE_SIZE,
+ 			"Off state:\n\tcount:\t%llu\n\tdur ns:\t%llu\n"
+ 			"Deep sleep state:\n\tcount:\t%llu\n\tdur ns:\t%llu\n"
+@@ -8201,8 +8220,13 @@ static ssize_t dw3000_sysfs_store(struct kobject *kobj,
+ 	return length;
+ }
+ 
++static void dw3000_kobj_release(struct kobject *kobj)
++{
++}
++
+ static struct kobj_type dw3000_kobj_type = {
+ 	.sysfs_ops = &kobj_sysfs_ops,
++	.release = dw3000_kobj_release,
+ };
+ 
+ void dw3000_sysfs_init(struct dw3000 *dw)
+@@ -8211,18 +8235,20 @@ void dw3000_sysfs_init(struct dw3000 *dw)
+ 	dev_dbg(dw->dev, "creating sysfs\n");
+ 	rc = kobject_init_and_add(&dw->sysfs_power_dir, &dw3000_kobj_type,
+ 				  &dw->dev->kobj, "uwb");
+-	if (rc)
++	if (rc) {
++		kobject_put(&dw->sysfs_power_dir);
+ 		return;
++	}
+ 	rc = sysfs_create_file(&dw->sysfs_power_dir, &dw3000_attribute.attr);
+ 	if (rc)
+-		kobject_del(&dw->sysfs_power_dir);
++		kobject_put(&dw->sysfs_power_dir);
+ }
+ 
+ void dw3000_sysfs_remove(struct dw3000 *dw)
+ {
+ 	if (dw->sysfs_power_dir.state_in_sysfs) {
+ 		sysfs_remove_file(&dw->sysfs_power_dir, &dw3000_attribute.attr);
+-		kobject_del(&dw->sysfs_power_dir);
++		kobject_put(&dw->sysfs_power_dir);
+ 	}
+ }
+ 
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.h b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.h
+index aa7c4ed60909..cbcee108747e 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.h
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_core.h
+@@ -740,4 +740,19 @@ static inline int dtu_to_dly(struct mcps802154_llhw *llhw, int dtu)
+ 	return (dtu * DW3000_CHIP_PER_DTU / DW3000_CHIP_PER_DLY);
+ }
+ 
++int dw3000_c0_get_dgc_dec(struct dw3000 *dw, u8 *value);
++int dw3000_c0_prog_pll_coarse_code(struct dw3000 *dw);
++int dw3000_c0_set_mrxlut(struct dw3000 *dw, const u32 *lut);
++int dw3000_d0_softreset(struct dw3000 *dw);
++int dw3000_d0_init(struct dw3000 *dw);
++int dw3000_d0_coex_init(struct dw3000 *dw);
++const struct dw3000_chip_register *dw3000_d0_get_registers(struct dw3000 *dw,
++							   size_t *count);
++u32 dw3000_d0_compute_rssi(struct dw3000 *dw, struct dw3000_rssi *rssi,
++			   bool rx_tune, u8 sts);
++int set_channel(struct mcps802154_llhw *llhw, u8 page, u8 channel,
++                u8 preamble_code);
++int set_hrp_uwb_params(struct mcps802154_llhw *llhw,
++                       const struct mcps802154_hrp_uwb_params *params);
++
+ #endif /* __DW3000_CORE_H */
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_nfcc_coex_core.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_nfcc_coex_core.c
+index 9d8aef9d4de5..c3b3460864a7 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_nfcc_coex_core.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_nfcc_coex_core.c
+@@ -259,7 +259,7 @@ static int dw3000_nfcc_coex_do_spi1_avail(struct dw3000 *dw, const void *in,
+ static void dw3000_nfcc_coex_watchdog_timeout(struct timer_list *timer)
+ {
+ 	struct dw3000_nfcc_coex *nfcc_coex =
+-		from_timer(nfcc_coex, timer, watchdog_timer);
++		timer_container_of(nfcc_coex, timer, watchdog_timer);
+ 	struct dw3000 *dw = nfcc_coex_to_dw(nfcc_coex);
+ 	struct dw3000_stm_command cmd = { dw3000_nfcc_coex_do_watchdog_timeout,
+ 					  NULL, NULL };
+@@ -280,7 +280,7 @@ int dw3000_nfcc_coex_cancel_watchdog(struct dw3000 *dw)
+ 
+ 	trace_dw3000_nfcc_coex_cancel_watchdog(dw);
+ 	/* Is watchdog timer running? */
+-	if (!del_timer(&nfcc_coex->watchdog_timer))
++	if (!timer_delete(&nfcc_coex->watchdog_timer))
+ 		return -ENOENT;
+ 	return 0;
+ }
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_spi.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_spi.c
+index e1196227dd7f..4c724da2bb1a 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_spi.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_spi.c
+@@ -102,7 +102,8 @@ static int dw3000_spi_probe(struct spi_device *spi)
+ 	dw->lna_pa_mode = (s8)dw3000_lna_pa_mode;
+ #if (KERNEL_VERSION(4, 13, 0) <= LINUX_VERSION_CODE)
+ #if (KERNEL_VERSION(5, 9, 0) <= LINUX_VERSION_CODE)
+-	dw->spi_pid = spi->controller->kworker->task->pid;
++	if (spi->controller->kworker && spi->controller->kworker->task)
++		dw->spi_pid = spi->controller->kworker->task->pid;
+ #else
+ 	dw->spi_pid = spi->controller->kworker.task->pid;
+ #endif
+@@ -113,8 +114,7 @@ static int dw3000_spi_probe(struct spi_device *spi)
+ 	dw->current_operational_state = DW3000_OP_STATE_OFF;
+ 	init_waitqueue_head(&dw->operational_state_wq);
+ 	/* Initialization of the idle timer for wakeup. */
+-	hrtimer_init(&dw->idle_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-	dw->idle_timer.function = dw3000_idle_timeout;
++	hrtimer_setup(&dw->idle_timer, dw3000_idle_timeout, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 
+ 	dev_info(dw->dev, "Loading driver uwbm-5.2.0-rc1...");
+ 	dw3000_sysfs_init(dw);
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_stm.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_stm.c
+index b6f0bbd2ec8b..3c8593f14691 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_stm.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_stm.c
+@@ -159,7 +159,7 @@ void dw3000_enqueue_timer(struct dw3000 *dw, struct dw3000_stm_command *cmd)
+ }
+ 
+ /* Dequeue work item(s) */
+-void dw3000_dequeue(struct dw3000 *dw, unsigned long work)
++static void dw3000_dequeue(struct dw3000 *dw, unsigned long work)
+ {
+ 	struct dw3000_state *stm = &dw->stm;
+ 	unsigned long flags;
+@@ -185,7 +185,7 @@ void dw3000_enqueue_irq(struct dw3000 *dw)
+ 	spin_unlock_irqrestore(&stm->work_wq.lock, flags);
+ }
+ 
+-void dw3000_clear_irq(struct dw3000 *dw)
++static void dw3000_clear_irq(struct dw3000 *dw)
+ {
+ 	struct dw3000_state *stm = &dw->stm;
+ 	unsigned long flags;
+@@ -197,7 +197,7 @@ void dw3000_clear_irq(struct dw3000 *dw)
+ }
+ 
+ /* Wait for new work in the queue */
+-void dw3000_wait_pending_work(struct dw3000 *dw)
++static void dw3000_wait_pending_work(struct dw3000 *dw)
+ {
+ 	struct dw3000_state *stm = &dw->stm;
+ 	unsigned long flags;
+@@ -209,7 +209,7 @@ void dw3000_wait_pending_work(struct dw3000 *dw)
+ }
+ 
+ /* Read work queue state */
+-unsigned long dw3000_get_pending_work(struct dw3000 *dw)
++static unsigned long dw3000_get_pending_work(struct dw3000 *dw)
+ {
+ 	struct dw3000_state *stm = &dw->stm;
+ 	unsigned long work;
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_testmode.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_testmode.c
+index 1097d2d90434..88fdcb577ae7 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_testmode.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/dw3000_testmode.c
+@@ -30,11 +30,6 @@
+ #include "dw3000_testmode.h"
+ #include "dw3000_testmode_nl.h"
+ 
+-int set_hrp_uwb_params(struct mcps802154_llhw *llhw, int prf, int psr,
+-		       int sfd_selector, int phr_rate, int data_rate);
+-int set_channel(struct mcps802154_llhw *llhw, u8 page, u8 channel,
+-		u8 preamble_code);
+-
+ static const struct nla_policy dw3000_tm_policy[DW3000_TM_ATTR_MAX + 1] = {
+ 	[DW3000_TM_ATTR_CMD] = { .type = NLA_U32 },
+ 	[DW3000_TM_ATTR_RX_GOOD_CNT] = { .type = NLA_U32 },
+@@ -355,8 +350,15 @@ static int do_tm_cmd_set_hrp_uwb_params(struct dw3000 *dw, const void *in,
+ 		return -EINVAL;
+ 	data_rate = nla_get_u32(params->nl_attr[DW3000_TM_ATTR_DATA_RATE]);
+ 
+-	return set_hrp_uwb_params(params->llhw, 0, psr, sfd, phr_rate,
+-				  data_rate);
++	return set_hrp_uwb_params(params->llhw,
++		&(const struct mcps802154_hrp_uwb_params) {
++			.prf = dw->config.txCode >= 9 ? MCPS802154_PRF_64 :
++				MCPS802154_PRF_16,
++			.psr = psr,
++			.sfd_selector = sfd,
++			.phr_hi_rate = phr_rate,
++			.data_rate = data_rate,
++		});
+ }
+ 
+ static int do_tm_cmd_set_channel(struct dw3000 *dw, const void *in, void *out)
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/mcps802154_fake.c b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/mcps802154_fake.c
+index 082b20b08c4e..cb9112338a24 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/mcps802154_fake.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/drivers/net/ieee802154/mcps802154_fake.c
+@@ -481,7 +481,7 @@ static void __exit fake_exit(void)
+ 	driver_llhw = NULL;
+ 	/*Deleting the timer aka the periodic task.*/
+ 	stop_timer = true;
+-	del_timer(&g_timer);
++	timer_delete(&g_timer);
+ }
+ 
+ module_init(fake_init);
+diff --git a/google-modules/uwb/qorvo/dw3000/kernel/net/mcps802154/nl.c b/google-modules/uwb/qorvo/dw3000/kernel/net/mcps802154/nl.c
+index c95480ab51b4..5fdc34e712e3 100644
+--- a/google-modules/uwb/qorvo/dw3000/kernel/net/mcps802154/nl.c
++++ b/google-modules/uwb/qorvo/dw3000/kernel/net/mcps802154/nl.c
+@@ -819,6 +819,10 @@ static int mcps802154_nl_get_calibration(struct sk_buff *skb,
+ 	}
+ 
+ 	calibrations = nla_nest_start(msg, MCPS802154_ATTR_CALIBRATIONS);
++	if (!calibrations) {
++		err = -EMSGSIZE;
++		goto nla_put_failure;
++	}
+ 	if (info->attrs[MCPS802154_ATTR_CALIBRATIONS]) {
+ 		int rem;
+ 
+@@ -917,6 +921,10 @@ static int mcps802154_nl_list_calibration(struct sk_buff *skb,
+ 	}
+ 
+ 	calibrations = nla_nest_start(msg, MCPS802154_ATTR_CALIBRATIONS);
++	if (!calibrations) {
++		err = -EMSGSIZE;
++		goto nla_put_failure;
++	}
+ 	for (entry = list; *entry; entry++) {
+ 		/* Put the result in the response message. */
+ 		err = mcps802154_nl_put_calibration(msg, *entry, 0, NULL, true);
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/ca.c b/google-modules/uwb/qorvo/dw3000/mac/ca.c
+index 6c8301fddbf5..b15719548e09 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/ca.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/ca.c
+@@ -372,7 +372,7 @@ static int mcps802154_ca_next_region(struct mcps802154_local *local,
+  *
+  * Return: Pointer to access allocated inside the context.
+  */
+-struct mcps802154_access *mcps802154_ca_nothing(struct mcps802154_local *local,
++static struct mcps802154_access *mcps802154_ca_nothing(struct mcps802154_local *local,
+ 						u32 timestamp_dtu,
+ 						int duration_dtu)
+ {
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fira_access.c b/google-modules/uwb/qorvo/dw3000/mac/fira_access.c
+index e2747c8c5555..01d297339f14 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fira_access.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/fira_access.c
+@@ -259,8 +259,12 @@ fira_diagnostic_rssis(const struct mcps802154_rx_measurement_info *info,
+ 		      struct fira_diagnostic *diagnostic)
+ {
+ 	if (info->flags & MCPS802154_RX_MEASUREMENTS_RSSIS) {
+-		int max = max(MCPS802154_RSSIS_N_MAX - 1, info->n_rssis);
++		int max = info->n_rssis > 0 ?
++				  min_t(int, ARRAY_SIZE(diagnostic->rssis_q1),
++					info->n_rssis) :
++				  0;
+ 		int i;
++
+ 		for (i = 0; i < max; i++)
+ 			diagnostic->rssis_q1[i] = info->rssis_q1[i];
+ 		diagnostic->n_rssis = i;
+@@ -271,12 +275,15 @@ static void
+ fira_diagnostic_aoas(const struct mcps802154_rx_measurement_info *info,
+ 		     struct fira_diagnostic *diagnostic)
+ {
+-	int max = max(MCPS802154_RX_AOA_MEASUREMENTS_MAX - 1, info->n_aoas);
++	int max = info->n_aoas > 0 ?
++			  min_t(int, ARRAY_SIZE(diagnostic->aoas),
++				info->n_aoas) :
++			  0;
+ 	int i;
+ 
+ 	for (i = 0; i < max; i++)
+ 		diagnostic->aoas[i] = info->aoas[i];
+-	diagnostic->n_aoas = info->n_aoas;
++	diagnostic->n_aoas = i;
+ }
+ 
+ static struct mcps802154_rx_cir *
+@@ -497,7 +504,8 @@ static void fira_rx_frame_ranging(struct fira_local *local,
+ 		}
+ 	}
+ 
+-	if (info->flags & MCPS802154_RX_FRAME_INFO_RANGING_OFFSET) {
++	if ((info->flags & MCPS802154_RX_FRAME_INFO_RANGING_OFFSET) &&
++	    info->ranging_tracking_interval_rctu) {
+ 		ranging_info->clock_offset_q26 =
+ 			div64_s64((s64)info->ranging_offset_rctu << 26,
+ 				  info->ranging_tracking_interval_rctu);
+@@ -736,8 +744,10 @@ static void fira_rx_frame(struct mcps802154_access *access, int frame_idx,
+ 				   error);
+ 
+ 	if (info && info->flags & MCPS802154_RX_FRAME_INFO_RSSI) {
+-		if ((ri->n_rx_rssis + 1) > FIRA_MESSAGE_ID_MAX)
++		if ((ri->n_rx_rssis + 1) > FIRA_MESSAGE_ID_MAX) {
++			kfree_skb(skb);
+ 			return;
++		}
+ 
+ 		ri->rx_rssis[ri->n_rx_rssis++] =
+ 			info->rssi < FIRA_RSSI_MAX ? info->rssi : FIRA_RSSI_MAX;
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fira_region.c b/google-modules/uwb/qorvo/dw3000/mac/fira_region.c
+index 9e4bf536d64f..2433f54f4688 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fira_region.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/fira_region.c
+@@ -459,7 +459,7 @@ void fira_check_all_missed_ranging(struct fira_local *local,
+ 	}
+ }
+ 
+-int __init fira_region_init(void)
++static int __init fira_region_init(void)
+ {
+ 	if (do_crypto_selftest_on_module_init)
+ 		WARN_RETURN(fira_crypto_test());
+@@ -467,7 +467,7 @@ int __init fira_region_init(void)
+ 	return mcps802154_region_register(&fira_region_ops);
+ }
+ 
+-void __exit fira_region_exit(void)
++static void __exit fira_region_exit(void)
+ {
+ 	mcps802154_region_unregister(&fira_region_ops);
+ }
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fira_round_hopping_sequence.c b/google-modules/uwb/qorvo/dw3000/mac/fira_round_hopping_sequence.c
+index 01ca5bd7e836..f49f4c7bcfd2 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fira_round_hopping_sequence.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/fira_round_hopping_sequence.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "fira_session.h"
++#include "fira_round_hopping_sequence.h"
+ #include <linux/string.h>
+ #include <linux/unaligned.h>
+ 
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fira_session.c b/google-modules/uwb/qorvo/dw3000/mac/fira_session.c
+index 583ebf3bc081..931dbe4a6121 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fira_session.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/fira_session.c
+@@ -638,6 +638,7 @@ int fira_session_set_controlees(struct fira_local *local,
+ 		list_del(&controlee->entry);
+ 		kfree(controlee);
+ 	}
++	session->n_current_controlees = 0;
+ 	list_for_each_entry_safe (controlee, tmp_controlee, controlees, entry) {
+ 		r = fira_sts_controlee_init(
+ 			session, controlee, slot_duration_us,
+@@ -645,8 +646,8 @@ int fira_session_set_controlees(struct fira_local *local,
+ 		if (r)
+ 			return r;
+ 		list_move_tail(&controlee->entry, &session->current_controlees);
++		session->n_current_controlees++;
+ 	}
+-	session->n_current_controlees = n_controlees;
+ 	return 0;
+ }
+ 
+@@ -784,6 +785,7 @@ void fira_session_update_controlees(struct fira_local *local,
+ 			   FIRA_CONTROLEE_STATE_PENDING_DEL) {
+ 			controlee->state = FIRA_CONTROLEE_STATE_DELETING;
+ 		} else if (controlee->state == FIRA_CONTROLEE_STATE_DELETING) {
++			fira_sts_controlee_deinit(controlee);
+ 			list_del(&controlee->entry);
+ 			kfree(controlee);
+ 			session->n_current_controlees--;
+@@ -1008,7 +1010,7 @@ void fira_session_set_range_data_ntf_status(const struct fira_session *session,
+ 		break;
+ 	case FIRA_RANGE_DATA_NTF_PROXIMITY_AND_AOA:
+ 	case FIRA_RANGE_DATA_NTF_PROXIMITY_AND_AOA_CROSSING:
+-		if (FIRA_STATUS_RANGING_SUCCESS || !ri->tof_present)
++		if (ri->status != FIRA_STATUS_RANGING_SUCCESS || !ri->tof_present)
+ 			ri->range_data_ntf_status = FIRA_RANGE_DATA_NTF_ERROR;
+ 		else
+ 			ri->range_data_ntf_status =
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_idle.h b/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_idle.h
+index a8dd0aa581ef..e94be6636def 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_idle.h
++++ b/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_idle.h
+@@ -28,4 +28,7 @@
+ 
+ extern const struct fira_session_fsm_state fira_session_fsm_idle;
+ 
++int fira_session_fsm_idle_check_parameters(const struct fira_session *session,
++					   struct nlattr **attrs);
++
+ #endif /* NET_MCPS802154_FIRA_SESSION_FSM_IDLE_H */
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_init.c b/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_init.c
+index 5c12e620f093..91a4b90ef3c5 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_init.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/fira_session_fsm_init.c
+@@ -40,7 +40,7 @@ static void fira_session_fsm_init_enter(struct fira_local *local,
+ 	}
+ }
+ 
+-void fira_session_fsm_init_parameters_updated(struct fira_local *local,
++static void fira_session_fsm_init_parameters_updated(struct fira_local *local,
+ 					      struct fira_session *session)
+ {
+ 	const struct fira_session_params *params = &session->params;
+@@ -65,9 +65,6 @@ fira_session_fsm_init_controlee_list_updated(struct fira_local *local,
+ 	}
+ }
+ 
+-int fira_session_fsm_idle_check_parameters(const struct fira_session *session,
+-					   struct nlattr **attrs);
+-
+ const struct fira_session_fsm_state fira_session_fsm_init = {
+ 	.id = FIRA_SESSION_STATE_ID_INIT,
+ 	.enter = fira_session_fsm_init_enter,
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fproc.c b/google-modules/uwb/qorvo/dw3000/mac/fproc.c
+index 4e1274cc58af..b55547f61d57 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fproc.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/fproc.c
+@@ -23,6 +23,7 @@
+ #include <linux/module.h>
+ 
+ #include "mcps802154_i.h"
++#include "mcps802154_fproc.h"
+ #include "llhw-ops.h"
+ 
+ bool mcps802154_fproc_is_non_recoverable_error(struct mcps802154_access *access)
+@@ -142,6 +143,9 @@ void mcps802154_fproc_access_done(struct mcps802154_local *local, bool error)
+ {
+ 	struct mcps802154_access *access = local->fproc.access;
+ 
++	if (!access)
++		return;
++
+ 	if (access->common_ops->access_done)
+ 		access->common_ops->access_done(access, error);
+ 	local->fproc.access = NULL;
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/fproc_tx.c b/google-modules/uwb/qorvo/dw3000/mac/fproc_tx.c
+index f96a43126cc9..4a860bdc02cf 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/fproc_tx.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/fproc_tx.c
+@@ -65,9 +65,12 @@ static void mcps802154_fproc_tx_wack_rx_frame(struct mcps802154_local *local)
+ 	access->error = llhw_rx_get_frame(local, &skb, &info);
+ 	if (!access->error) {
+ 		/* Is it an ack frame? With same seq number? */
+-		if (IEEE802154_FC_TYPE(skb->data[0]) ==
++		if (skb && skb->len > IEEE802154_FC_LEN &&
++		    local->fproc.tx_skb &&
++		    local->fproc.tx_skb->len > IEEE802154_FC_LEN &&
++		    IEEE802154_FC_TYPE(skb->data[0]) ==
+ 				IEEE802154_FC_TYPE_ACK &&
+-				skb->data[IEEE802154_FC_LEN] ==
++		    skb->data[IEEE802154_FC_LEN] ==
+ 				local->fproc.tx_skb->data[IEEE802154_FC_LEN]) {
+ 			/* Ack frame. */
+ 			access->ops->tx_return(
+@@ -84,6 +87,12 @@ static void mcps802154_fproc_tx_wack_rx_frame(struct mcps802154_local *local)
+ 		mcps802154_fproc_access_done(local, false);
+ 		mcps802154_fproc_access_now(local);
+ 	} else if (access->error && mcps802154_fproc_is_non_recoverable_error(access)) {
++		if (local->fproc.tx_skb) {
++			access->ops->tx_return(
++					access, 0, local->fproc.tx_skb,
++					MCPS802154_ACCESS_TX_RETURN_REASON_FAILURE);
++			local->fproc.tx_skb = NULL;
++		}
+ 		mcps802154_fproc_broken_handle(local);
+ 	} else {
+ 		mcps802154_fproc_access_done(local, false);
+@@ -146,6 +155,13 @@ int mcps802154_fproc_tx_handle(struct mcps802154_local *local,
+ 	if (!skb)
+ 		return -ENOMEM;
+ 
++	if (skb->len < 1) {
++		access->ops->tx_return(
++			access, 0, skb,
++			MCPS802154_ACCESS_TX_RETURN_REASON_CANCEL);
++		return -EINVAL;
++	}
++
+ 	ack_req = skb->data[0] & IEEE802154_FC_ACK_REQ;
+ 	if (ack_req) {
+ 		tx_config.rx_enable_after_tx_dtu =
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/include/net/mcps802154_frame.h b/google-modules/uwb/qorvo/dw3000/mac/include/net/mcps802154_frame.h
+index 2bc810511eba..bffcd72fdeaa 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/include/net/mcps802154_frame.h
++++ b/google-modules/uwb/qorvo/dw3000/mac/include/net/mcps802154_frame.h
+@@ -331,4 +331,8 @@ int mcps802154_vendor_cmd(struct mcps802154_llhw *llhw, u32 vendor_id,
+ int mcps802154_rx_get_measurement(struct mcps802154_llhw *llhw, void *rx_ctx,
+ 				  struct mcps802154_rx_measurement_info *info);
+ 
++int mcps802154_check_hrp_uwb_params(
++	struct mcps802154_llhw *llhw,
++	const struct mcps802154_hrp_uwb_params *hrp_uwb_params);
++
+ #endif /* NET_MCPS802154_FRAME_H */
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/mcps_main.c b/google-modules/uwb/qorvo/dw3000/mac/mcps_main.c
+index f3c2590530a6..774fd79480b8 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/mcps_main.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/mcps_main.c
+@@ -30,6 +30,7 @@
+ #include <net/rtnetlink.h>
+ 
+ #include "mcps802154_i.h"
++#include <net/mcps802154_frame.h>
+ #include "llhw-ops.h"
+ #include "default_region.h"
+ #include "idle_region.h"
+@@ -138,7 +139,7 @@ int mcps802154_register_llhw(struct mcps802154_llhw *llhw)
+ 	local->mac_pan_coord = false;
+ 
+ 	mutex_lock(&registered_llhw_lock);
+-	list_add(&local->registered_entry, &registered_llhw);
++	list_add_tail(&local->registered_entry, &registered_llhw);
+ 	mutex_unlock(&registered_llhw_lock);
+ 
+ 	return 0;
+@@ -284,7 +285,7 @@ struct mcps802154_local *mcps802154_get_first_by_idx(int hw_idx)
+ 	return result;
+ }
+ 
+-int __init mcps802154_init(void)
++static int __init mcps802154_init(void)
+ {
+ 	int r;
+ 
+@@ -305,7 +306,7 @@ int __init mcps802154_init(void)
+ 	return r;
+ }
+ 
+-void __exit mcps802154_exit(void)
++static void __exit mcps802154_exit(void)
+ {
+ 	mcps802154_on_demand_scheduler_exit();
+ 	mcps802154_default_scheduler_exit();
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/mcps_skb_frag.c b/google-modules/uwb/qorvo/dw3000/mac/mcps_skb_frag.c
+index 6657612fe34b..66d28dfdea8b 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/mcps_skb_frag.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/mcps_skb_frag.c
+@@ -24,6 +24,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/module.h>
+ #include <linux/errno.h>
++#include <net/mcps_skb_frag.h>
+ 
+ int mcps_skb_frags_len(struct sk_buff *skb)
+ {
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/nfcc_coex_region.c b/google-modules/uwb/qorvo/dw3000/mac/nfcc_coex_region.c
+index 1e26b645cabd..1ac59cd31158 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/nfcc_coex_region.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/nfcc_coex_region.c
+@@ -179,12 +179,12 @@ static struct mcps802154_region_ops nfcc_coex_region_ops = {
+ 	/* clang-format on */
+ };
+ 
+-int __init nfcc_coex_region_init(void)
++static int __init nfcc_coex_region_init(void)
+ {
+ 	return mcps802154_region_register(&nfcc_coex_region_ops);
+ }
+ 
+-void __exit nfcc_coex_region_exit(void)
++static void __exit nfcc_coex_region_exit(void)
+ {
+ 	mcps802154_region_unregister(&nfcc_coex_region_ops);
+ }
+diff --git a/google-modules/uwb/qorvo/dw3000/mac/pctt_region.c b/google-modules/uwb/qorvo/dw3000/mac/pctt_region.c
+index 4c11f5bd0698..49b71a47d40f 100644
+--- a/google-modules/uwb/qorvo/dw3000/mac/pctt_region.c
++++ b/google-modules/uwb/qorvo/dw3000/mac/pctt_region.c
+@@ -291,12 +291,12 @@ static struct mcps802154_region_ops pctt_region_ops = {
+ 	/* clang-format on */
+ };
+ 
+-int __init pctt_region_init(void)
++static int __init pctt_region_init(void)
+ {
+ 	return mcps802154_region_register(&pctt_region_ops);
+ }
+ 
+-void __exit pctt_region_exit(void)
++static void __exit pctt_region_exit(void)
+ {
+ 	mcps802154_region_unregister(&pctt_region_ops);
+ }

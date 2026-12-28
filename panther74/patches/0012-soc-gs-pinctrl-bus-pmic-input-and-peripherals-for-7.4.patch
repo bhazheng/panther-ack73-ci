@@ -1,0 +1,3587 @@
+From 2473df6963726281fdfc055a103e271711b65a77 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:39 +0700
+Subject: [PATCH] soc: gs: port pinctrl, I2C/SPI/UART, PMIC, regulators, and
+ input to 7.4
+
+Adapt Samsung pinctrl (get_direction, shared GPIOs, wakeup warning
+rate-limiting), Exynos5 I2C, S3C64xx SPI, Exynos UART, S2MPG12/13 and
+SLG5100x MFD/regulators, RTC, WDT, IIO, and key/input drivers to 7.4.
+---
+ .../soc/gs/drivers/i2c/busses/i2c-acpm.c      |  11 +-
+ .../soc/gs/drivers/i2c/busses/i2c-exynos5.c   | 122 ++++++++++++------
+ .../soc/gs/drivers/i2c/busses/i2c-exynos5.h   |   1 +
+ .../soc/gs/drivers/iio/power/odpm.c           |  16 +--
+ .../soc/gs/drivers/input/fingerprint/gf_spi.c |  54 +++++---
+ .../gs/drivers/input/fingerprint/platform.c   |   6 +-
+ .../gs/drivers/input/keyboard/s2mpg12-key.c   |   2 +-
+ .../soc/gs/drivers/input/keycombo.c           |  27 ++--
+ .../soc/gs/drivers/input/keydebug-core.c      |   2 +-
+ .../input/misc/vl53l1/inc/vl53l1_ll_def.h     |   2 +-
+ .../input/misc/vl53l1/src/vl53l1_api.c        |  16 +--
+ .../input/misc/vl53l1/stmvl53l1_module.c      |  37 +++---
+ .../soc/gs/drivers/mfd/s2mpg12-core.c         |  55 +++++++-
+ .../soc/gs/drivers/mfd/s2mpg13-core.c         |  49 ++++++-
+ .../soc/gs/drivers/mfd/s2mpg1x-gpio-gs201.c   |  70 +++++++---
+ .../soc/gs/drivers/mfd/slg51000-core.c        |  30 +++--
+ .../soc/gs/drivers/mfd/slg51002-core.c        |  25 ++--
+ .../soc/gs/drivers/misc/access_ramoops.c      |   4 +-
+ .../soc/gs/drivers/misc/bbdpl/bbd.c           |  89 +++++++++----
+ google-modules/soc/gs/drivers/misc/gsc-spi.c  |  45 ++++---
+ .../gs/drivers/misc/sscoredump/sscoredump.c   |  23 +++-
+ .../gs/drivers/pinctrl/gs/pinctrl-exynos.c    |   4 +-
+ .../gs/drivers/pinctrl/gs/pinctrl-samsung.c   | 100 ++++++++++----
+ .../gs/drivers/pinctrl/gs/pinctrl-samsung.h   |   1 +
+ .../soc/gs/drivers/pinctrl/pinctrl-slg51000.c |  45 +++++--
+ .../soc/gs/drivers/pinctrl/pinctrl-slg51002.c |  45 +++++--
+ .../soc/gs/drivers/power/reset/debug-reboot.c |   2 +-
+ .../gs/drivers/regulator/s2mpg12-regulator.c  |  27 +++-
+ .../gs/drivers/regulator/s2mpg13-regulator.c  |  15 ++-
+ .../gs/drivers/regulator/slg51000-regulator.c |  38 +++---
+ .../gs/drivers/regulator/slg51002-regulator.c |  31 +++--
+ .../soc/gs/drivers/rtc/rtc-s2mpg12.c          |  13 +-
+ .../soc/gs/drivers/spi/spi-s3c64xx.c          | 106 ++++++++++-----
+ .../soc/gs/drivers/tty/serial/exynos_tty.c    |  65 +++++++---
+ .../soc/gs/drivers/watchdog/s3c2410_wdt.c     |  74 +++++++----
+ 35 files changed, 880 insertions(+), 372 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/i2c/busses/i2c-acpm.c b/google-modules/soc/gs/drivers/i2c/busses/i2c-acpm.c
+index 5626d3625a63..1c22b0ada6cc 100644
+--- a/google-modules/soc/gs/drivers/i2c/busses/i2c-acpm.c
++++ b/google-modules/soc/gs/drivers/i2c/busses/i2c-acpm.c
+@@ -40,7 +40,7 @@ static u32 acpm_mfd_bus_func(struct i2c_adapter *adap)
+ }
+ 
+ static const struct i2c_algorithm acpm_mfd_bus_algorithm = {
+-	.master_xfer		= acpm_mfd_bus_xfer,
++	.xfer			= acpm_mfd_bus_xfer,
+ 	.functionality		= acpm_mfd_bus_func,
+ };
+ 
+@@ -93,6 +93,14 @@ static int acpm_mfd_bus_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
++static void acpm_mfd_bus_remove(struct platform_device *pdev)
++{
++	struct acpm_mfd_bus *acpm_mfd_bus = platform_get_drvdata(pdev);
++
++	if (acpm_mfd_bus)
++		i2c_del_adapter(&acpm_mfd_bus->adap);
++}
++
+ static const struct of_device_id acpm_mfd_bus_match[] = {
+ 	{ .compatible = "google,i2c-acpm" },
+ 	{}
+@@ -101,6 +109,7 @@ MODULE_DEVICE_TABLE(of, acpm_mfd_bus_match);
+ 
+ static struct platform_driver acpm_mfd_bus_driver = {
+ 	.probe		= acpm_mfd_bus_probe,
++	.remove		= acpm_mfd_bus_remove,
+ 	.driver		= {
+ 		.name	= "i2c-acpm",
+ 		.owner	= THIS_MODULE,
+diff --git a/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c b/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c
+index cf5714a5212e..063bf7dbad95 100644
+--- a/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c
++++ b/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.c
+@@ -25,6 +25,7 @@
+ #include <linux/of_device.h>
+ #include <linux/of_irq.h>
+ #include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/regmap.h>
+ #include "i2c-exynos5.h"
+@@ -231,7 +232,7 @@ static int change_i2c_pinctrl_state(struct exynos5_i2c *i2c, const char *state)
+ 	struct pinctrl *default_i2c_pinctrl;
+ 	int status = 0;
+ 
+-	default_i2c_pinctrl = devm_pinctrl_get(i2c->dev);
++	default_i2c_pinctrl = pinctrl_get(i2c->dev);
+ 	if (IS_ERR(default_i2c_pinctrl)) {
+ 		dev_err(i2c->dev, "Can't get i2c pinctrl!!!\n");
+ 		return -1;
+@@ -244,18 +245,20 @@ static int change_i2c_pinctrl_state(struct exynos5_i2c *i2c, const char *state)
+ 					      i2c_pinctrl_state);
+ 		if (status) {
+ 			dev_err(i2c->dev, "Can't set i2c pins to state %s!!!\n", state);
+-			return -1;
++			status = -1;
+ 		}
+ 	} else {
+ 		dev_err(i2c->dev, "Can't get %s pinstate!!!\n", state);
+-		return -1;
++		status = -1;
+ 	}
+-	return 0;
++	pinctrl_put(default_i2c_pinctrl);
++	return status;
+ }
+ 
+ static void recover_gpio_pins(struct exynos5_i2c *i2c)
+ {
+ 	int gpio_sda, gpio_scl;
++	struct gpio_desc *sda_desc, *scl_desc;
+ 	int sda_val, scl_val, clk_cnt;
+ 	unsigned long timeout;
+ 	struct device_node *np = i2c->adap.dev.of_node;
+@@ -273,8 +276,15 @@ static void recover_gpio_pins(struct exynos5_i2c *i2c)
+ 		return;
+ 	}
+ 
+-	sda_val = gpio_get_value(gpio_sda);
+-	scl_val = gpio_get_value(gpio_scl);
++	sda_desc = gpio_to_desc(gpio_sda);
++	scl_desc = gpio_to_desc(gpio_scl);
++	if (!sda_desc || !scl_desc) {
++		dev_err(i2c->dev, "Can't get GPIO descriptors!!!\n");
++		return;
++	}
++
++	sda_val = gpiod_get_raw_value_cansleep(sda_desc);
++	scl_val = gpiod_get_raw_value_cansleep(scl_desc);
+ 
+ 	dev_err(i2c->dev, "SDA line : %s, SCL line : %s\n",
+ 		sda_val ? "HIGH" : "LOW", scl_val ? "HIGH" : "LOW");
+@@ -286,7 +296,7 @@ static void recover_gpio_pins(struct exynos5_i2c *i2c)
+ 	if (scl_val == 0) {
+ 		timeout = jiffies + msecs_to_jiffies(500);
+ 		while (time_before(jiffies, timeout)) {
+-			if (gpio_get_value(gpio_scl) != 0) {
++			if (gpiod_get_raw_value_cansleep(scl_desc) != 0) {
+ 				timeout = 0;
+ 				break;
+ 			}
+@@ -296,7 +306,7 @@ static void recover_gpio_pins(struct exynos5_i2c *i2c)
+ 			dev_err(i2c->dev, "SCL line is still LOW!!!\n");
+ 	}
+ 
+-	sda_val = gpio_get_value(gpio_sda);
++	sda_val = gpiod_get_raw_value_cansleep(sda_desc);
+ 
+ 	if (sda_val == 0) {
+ 		if (!change_i2c_pinctrl_state(i2c, "recovery")) {
+@@ -305,11 +315,11 @@ static void recover_gpio_pins(struct exynos5_i2c *i2c)
+ 
+ 			for (clk_cnt = 0; clk_cnt < 100; clk_cnt++) {
+ 			/* Make clock for slave */
+-				gpio_set_value(gpio_scl, 0);
++				gpiod_set_raw_value_cansleep(scl_desc, 0);
+ 				udelay(5);
+-				gpio_set_value(gpio_scl, 1);
++				gpiod_set_raw_value_cansleep(scl_desc, 1);
+ 				udelay(5);
+-				if (gpio_get_value(gpio_sda) == 1) {
++				if (gpiod_get_raw_value_cansleep(sda_desc) == 1) {
+ 					dev_err(i2c->dev, "SDA line is recovered.\n");
+ 					break;
+ 				}
+@@ -507,10 +517,10 @@ static int exynos5_i2c_set_timing(struct exynos5_i2c *i2c, int mode)
+ 
+ 		if (i2c->tscl_l) {
+ 			utscl_l_hs = i2c->tscl_l;
+-			utemp = readl(i2c->regs + HSI2C_TIMING_FS2) &
++			utemp = readl(i2c->regs + HSI2C_TIMING_HS2) &
+ 				~0x0000FF00;
+ 			writel(utemp | (utscl_l_hs << 8), i2c->regs +
+-					HSI2C_TIMING_FS2);
++					HSI2C_TIMING_HS2);
+ 		}
+ 
+ 		utstart_hd_hs = (7 * ipclk / (1000 * 1000)) /
+@@ -719,17 +729,28 @@ static irqreturn_t exynos5_i2c_irq(int irqno, void *dev_id)
+ 	 */
+ 	if (reg_val & HSI2C_INT_CHK_TRANS_STATE) {
+ 		trans_status = readl(i2c->regs + HSI2C_TRANS_STATUS);
+-		dev_err(i2c->dev, "HSI2C Error Interrupt occurred(IS:0x%08x, TR:0x%08x) for %#x\n",
+-			(unsigned int)reg_val, (unsigned int)trans_status, (i2c->msg->addr & 0x7f));
+ 
+ 		if (reg_val & HSI2C_INT_NODEV) {
+-			dev_err(i2c->dev, "HSI2C NO ACK occurred for %#x\n",
++			/*
++			 * NO ACK is a normal I2C condition (for example, the
++			 * first transaction used to wake a hibernating device).
++			 * Clients see -ENXIO and handle it; keep it out of dmesg
++			 * error logs just like the mainline driver does.
++			 */
++			dev_dbg(i2c->dev,
++				"HSI2C NO ACK occurred(IS:0x%08x, TR:0x%08x) for %#x\n",
++				(unsigned int)reg_val, (unsigned int)trans_status,
+ 				(i2c->msg->addr & 0x7f));
+ 			if (i2c->nack_restart) {
+ 				if (reg_val & HSI2C_INT_TRANSFER_DONE)
+ 					exynos5_i2c_stop(i2c);
+ 				goto out;
+ 			}
++		} else {
++			dev_err(i2c->dev,
++				"HSI2C Error Interrupt occurred(IS:0x%08x, TR:0x%08x) for %#x\n",
++				(unsigned int)reg_val, (unsigned int)trans_status,
++				(i2c->msg->addr & 0x7f));
+ 		}
+ 
+ 		i2c->trans_done = -ENXIO;
+@@ -765,7 +786,7 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 	int ret = 0;
+ 	int operation_mode = i2c->operation_mode;
+ 
+-	i2c->msg = msgs;
++	WRITE_ONCE(i2c->msg, msgs);
+ 	i2c->msg_ptr = 0;
+ 	i2c->trans_done = 0;
+ 
+@@ -847,7 +868,10 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 			HSI2C_INT_TRANSFER_DONE;
+ 		writel(i2c_int_en, i2c->regs + HSI2C_INT_ENABLE);
+ 
+-		irq_set_affinity_hint(i2c->irq, cpumask_of(cpu));
++		if (i2c->last_cpu != (int)cpu) {
++			irq_set_affinity_hint(i2c->irq, cpumask_of(cpu));
++			i2c->last_cpu = cpu;
++		}
+ 		enable_irq(i2c->irq);
+ 	} else {
+ 		writel(HSI2C_INT_TRANSFER_DONE, i2c->regs + HSI2C_INT_ENABLE);
+@@ -882,6 +906,7 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 			dump_i2c_register(i2c);
+ 			exynos5_i2c_reset(i2c);
+ 			dev_warn(i2c->dev, "rx timeout\n");
++			WRITE_ONCE(i2c->msg, NULL);
+ 			return ret;
+ 		}
+ 	} else if (msgs->flags & I2C_M_RD &&
+@@ -913,7 +938,7 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 		disable_irq(i2c->irq);
+ 
+ 		if (i2c->trans_done < 0) {
+-			dev_err(i2c->dev, "ack was not received at read\n");
++			dev_dbg(i2c->dev, "ack was not received at read\n");
+ 			ret = i2c->trans_done;
+ 			exynos5_i2c_reset(i2c);
+ 		}
+@@ -923,6 +948,7 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 			exynos5_i2c_reset(i2c);
+ 			dev_warn(i2c->dev, "rx timeout\n");
+ 			ret = -EAGAIN;
++			WRITE_ONCE(i2c->msg, NULL);
+ 			return ret;
+ 		}
+ 	} else if (!(msgs->flags & I2C_M_RD) &&
+@@ -956,6 +982,7 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 			dump_i2c_register(i2c);
+ 			exynos5_i2c_reset(i2c);
+ 			dev_warn(i2c->dev, "tx timeout\n");
++			WRITE_ONCE(i2c->msg, NULL);
+ 			return ret;
+ 		}
+ 	} else if (!(msgs->flags & I2C_M_RD) &&
+@@ -969,14 +996,16 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 			dump_i2c_register(i2c);
+ 			exynos5_i2c_reset(i2c);
+ 			dev_warn(i2c->dev, "tx timeout\n");
++			WRITE_ONCE(i2c->msg, NULL);
+ 			return ret;
+ 		}
+ 
+ 		timeout = jiffies + timeout;
+ 		if (i2c->trans_done < 0) {
+-			dev_err(i2c->dev, "ack was not received at write\n");
++			dev_dbg(i2c->dev, "ack was not received at write\n");
+ 			ret = i2c->trans_done;
+ 			exynos5_i2c_reset(i2c);
++			WRITE_ONCE(i2c->msg, NULL);
+ 			return ret;
+ 		}
+ 
+@@ -1001,6 +1030,7 @@ static int exynos5_i2c_xfer_msg(struct exynos5_i2c *i2c,
+ 		ret = 0;
+ 	}
+ 
++	WRITE_ONCE(i2c->msg, NULL);
+ 	return ret;
+ }
+ 
+@@ -1119,7 +1149,7 @@ static u32 exynos5_i2c_func(struct i2c_adapter *adap)
+ }
+ 
+ static const struct i2c_algorithm exynos5_i2c_algorithm = {
+-	.master_xfer		= exynos5_i2c_xfer,
++	.xfer			= exynos5_i2c_xfer,
+ 	.functionality		= exynos5_i2c_func,
+ };
+ 
+@@ -1139,6 +1169,9 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
+ 	if (!i2c)
+ 		return -ENOMEM;
+ 
++	i2c->dev = &pdev->dev;
++	i2c->last_cpu = -1;
++
+ 	if (of_property_read_u32(np, "samsung,usi-offset", &i2c->usi_offset))
+ 		dev_warn(dev, "usi offset is not specified\n");
+ 
+@@ -1237,18 +1270,14 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
+ 	i2c->adap.retries = 2;
+ 	i2c->adap.class   = I2C_CLASS_HWMON;
+ 
+-	i2c->dev = &pdev->dev;
+ 	i2c->clk = devm_clk_get(&pdev->dev, "gate_hsi2c_clk");
+-	if (IS_ERR(i2c->clk)) {
+-		dev_err(&pdev->dev, "cannot get clock\n");
+-		return -ENOENT;
+-	}
++	if (IS_ERR(i2c->clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(i2c->clk), "cannot get clock\n");
+ 
+ 	i2c->rate_clk = devm_clk_get(&pdev->dev, "ipclk_hsi2c");
+-	if (IS_ERR(i2c->rate_clk)) {
+-		dev_err(&pdev->dev, "cannot get rate clock\n");
+-		return -ENOENT;
+-	}
++	if (IS_ERR(i2c->rate_clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(i2c->rate_clk),
++				     "cannot get rate clock\n");
+ 
+ 	ret = clk_prepare(i2c->clk);
+ 	if (ret) {
+@@ -1264,10 +1293,10 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
+ #endif
+ 
+ 	i2c->regs = devm_platform_ioremap_resource(pdev, 0);
+-	if (!i2c->regs) {
++	if (IS_ERR(i2c->regs)) {
+ 		dev_err(&pdev->dev, "cannot map HS-I2C IO\n");
+ 		ret = PTR_ERR(i2c->regs);
+-		goto err_clk1;
++		goto err_pm;
+ 	}
+ 
+ 	i2c->adap.dev.of_node = np;
+@@ -1278,13 +1307,15 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, i2c);
+ #ifdef CONFIG_PM
+-	pm_runtime_get_sync(&pdev->dev);
++	ret = pm_runtime_resume_and_get(&pdev->dev);
++	if (ret < 0)
++		goto err_pm;
+ #else
+ 	exynos_update_ip_idle_status(i2c->idle_ip_index, 0);
+ 	ret = clk_enable(i2c->clk);
+ 	if (ret) {
+ 		exynos_update_ip_idle_status(i2c->idle_ip_index, 1);
+-		return ret;
++		goto err_pm;
+ 	}
+ #endif
+ 	exynos_usi_init(i2c);
+@@ -1299,17 +1330,15 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
+ 		if (i2c->irq <= 0) {
+ 			dev_err(&pdev->dev, "cannot find HS-I2C IRQ\n");
+ 			ret = -EINVAL;
+-			goto err_clk1;
++			goto err_clk2;
+ 		}
+ 
+ 		ret = devm_request_irq(&pdev->dev, i2c->irq, exynos5_i2c_irq,
+-				       0, dev_name(&pdev->dev), i2c);
+-		disable_irq(i2c->irq);
+-
++				       IRQF_NO_AUTOEN, dev_name(&pdev->dev), i2c);
+ 		if (ret != 0) {
+ 			dev_err(&pdev->dev, "cannot request HS-I2C IRQ %d\n",
+ 				i2c->irq);
+-			goto err_clk1;
++			goto err_clk2;
+ 		}
+ 	}
+ 
+@@ -1338,10 +1367,14 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
+ 	pm_runtime_mark_last_busy(&pdev->dev);
+ 	pm_runtime_put_autosuspend(&pdev->dev);
+ #else
+-	clk_disable_unprepare(i2c->clk);
++	clk_disable(i2c->clk);
+ 	exynos_update_ip_idle_status(i2c->idle_ip_index, 1);
+ #endif
+- err_clk1:
++ err_pm:
++#ifdef CONFIG_PM
++	pm_runtime_disable(&pdev->dev);
++#endif
++	clk_unprepare(i2c->clk);
+ 	return ret;
+ }
+ 
+@@ -1350,7 +1383,12 @@ static void exynos5_i2c_remove(struct platform_device *pdev)
+ 	struct exynos5_i2c *i2c = platform_get_drvdata(pdev);
+ 
+ 	i2c_del_adapter(&i2c->adap);
++	if (i2c->operation_mode == HSI2C_INTERRUPT && i2c->irq > 0)
++		irq_set_affinity_hint(i2c->irq, NULL);
+ 
++#ifdef CONFIG_PM
++	pm_runtime_disable(&pdev->dev);
++#endif
+ 	clk_unprepare(i2c->clk);
+ }
+ 
+@@ -1375,7 +1413,7 @@ static int exynos5_i2c_runtime_resume(struct device *dev)
+ 
+ 	exynos_update_ip_idle_status(i2c->idle_ip_index, 0);
+ 	ret = clk_enable(i2c->clk);
+-	i2c->runtime_resumed = 1;
++	i2c->runtime_resumed = !ret;
+ 	if (ret) {
+ 		exynos_update_ip_idle_status(i2c->idle_ip_index, 1);
+ 		return ret;
+diff --git a/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.h b/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.h
+index 7f77533a7c64..0da21fc8ab43 100644
+--- a/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.h
++++ b/google-modules/soc/gs/drivers/i2c/busses/i2c-exynos5.h
+@@ -67,5 +67,6 @@ struct exynos5_i2c {
+ 	int			reset_before_trans;
+ 	unsigned int		runtime_resumed;
+ 	int			nack_restart;
++	int			last_cpu;
+ };
+ #endif /*__I2C_EXYNOS5_H */
+diff --git a/google-modules/soc/gs/drivers/iio/power/odpm.c b/google-modules/soc/gs/drivers/iio/power/odpm.c
+index fb569aaa6c4d..2a818ca05f99 100644
+--- a/google-modules/soc/gs/drivers/iio/power/odpm.c
++++ b/google-modules/soc/gs/drivers/iio/power/odpm.c
+@@ -370,7 +370,7 @@ int odpm_configure_start_measurement(struct odpm_info *info)
+ 	return ret;
+ }
+ 
+-static enum alarmtimer_restart odpm_alarm_handler(struct alarm *alarm, ktime_t time)
++static void odpm_alarm_handler(struct alarm *alarm, ktime_t time)
+ {
+ 	struct odpm_info *info =
+ 		container_of(alarm, struct odpm_info, alarmtimer_refresh);
+@@ -379,10 +379,9 @@ static enum alarmtimer_restart odpm_alarm_handler(struct alarm *alarm, ktime_t t
+ 
+ 	/* schedule the periodic reading from the chip */
+ 	queue_work(info->work_queue, &info->work_refresh);
+-	alarm_start_relative(&info->alarmtimer_refresh,
+-			     ms_to_ktime(info->chip.max_refresh_time_ms));
++	alarm_start_timer(&info->alarmtimer_refresh,
++			     ms_to_ktime(info->chip.max_refresh_time_ms), true);
+ 
+-	return ALARMTIMER_NORESTART;
+ }
+ 
+ static void odpm_periodic_refresh_work(struct work_struct *work)
+@@ -407,8 +406,8 @@ static void odpm_periodic_refresh_setup(struct odpm_info *info)
+ 	/* setup the latest moment for reading the regs before saturation */
+ 	/* register the timer */
+ 	alarm_init(&info->alarmtimer_refresh, ALARM_BOOTTIME, odpm_alarm_handler);
+-	alarm_start_relative(&info->alarmtimer_refresh,
+-			     ms_to_ktime(info->chip.max_refresh_time_ms));
++	alarm_start_timer(&info->alarmtimer_refresh,
++			     ms_to_ktime(info->chip.max_refresh_time_ms), true);
+ }
+ 
+ static bool odpm_match_int_sampling_rate(struct odpm_info *info,
+@@ -970,8 +969,8 @@ static int odpm_reset_timer(struct odpm_info *info)
+ 		return ret;
+ 	} else {
+ 		alarm_init(&info->alarmtimer_refresh, ALARM_BOOTTIME, odpm_alarm_handler);
+-		alarm_start_relative(&info->alarmtimer_refresh,
+-				     ms_to_ktime(info->chip.max_refresh_time_ms));
++		alarm_start_timer(&info->alarmtimer_refresh,
++				     ms_to_ktime(info->chip.max_refresh_time_ms), true);
+ 	}
+ 	return ret;
+ }
+@@ -1791,7 +1790,6 @@ static void odpm_remove(struct platform_device *pdev)
+ 	}
+ 	if (info->work_queue) {
+ 		cancel_work_sync(&info->work_refresh);
+-		flush_workqueue(info->work_queue);
+ 		destroy_workqueue(info->work_queue);
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c b/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c
+index b15df883139d..ec46131b677a 100644
+--- a/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c
++++ b/google-modules/soc/gs/drivers/input/fingerprint/gf_spi.c
+@@ -82,28 +82,36 @@ static struct gf_key_map maps[] = {
+ #endif
+ };
+ 
+-static void gf_enable_irq(struct gf_dev *gf_dev)
++static int gf_enable_irq(struct gf_dev *gf_dev)
+ {
+-	if (gf_dev->irq_enabled) {
+-		pr_warn("IRQ has been enabled.\n");
+-		return;
+-	}
++	int ret;
++
++	if (gf_dev->irq_enabled)
++		return 0;
++
++	ret = enable_irq_wake(gf_dev->irq);
++	if (ret)
++		return ret;
+ 
+ 	enable_irq(gf_dev->irq);
+-	enable_irq_wake(gf_dev->irq);
+ 	gf_dev->irq_enabled = 1;
++	return 0;
+ }
+ 
+-static void gf_disable_irq(struct gf_dev *gf_dev)
++static int gf_disable_irq(struct gf_dev *gf_dev)
+ {
+-	if (!gf_dev->irq_enabled) {
+-		pr_warn("IRQ has been disabled.\n");
+-		return;
+-	}
++	int ret;
++
++	if (!gf_dev->irq_enabled)
++		return 0;
++
++	ret = disable_irq_wake(gf_dev->irq);
++	if (ret)
++		return ret;
+ 
+ 	disable_irq(gf_dev->irq);
+-	disable_irq_wake(gf_dev->irq);
+ 	gf_dev->irq_enabled = 0;
++	return 0;
+ }
+ 
+ #ifdef AP_CONTROL_CLK
+@@ -339,14 +347,21 @@ static int irq_setup(struct gf_dev *gf_dev)
+ 		pr_err("failed to request IRQ:%d\n", gf_dev->irq);
+ 		return status;
+ 	}
++	status = enable_irq_wake(gf_dev->irq);
++	if (status) {
++		free_irq(gf_dev->irq, gf_dev);
++		return status;
++	}
+ 	gf_dev->irq_enabled = 1;
+ 
+-	return status;
++	return 0;
+ }
+ 
+ static void irq_cleanup(struct gf_dev *gf_dev)
+ {
+-	gf_disable_irq(gf_dev);
++	if (gf_disable_irq(gf_dev))
++		pr_err("Failed to disable wake for IRQ %d\n", gf_dev->irq);
++	gf_dev->irq_enabled = 0;
+ 	free_irq(gf_dev->irq, gf_dev);
+ }
+ 
+@@ -419,12 +434,12 @@ static long gf_ioctl_handler(struct file *filp, unsigned int cmd, unsigned long
+ 
+ 	case GF_IOC_DISABLE_IRQ:
+ 		pr_debug("%s GF_IOC_DISABEL_IRQ\n", __func__);
+-		gf_disable_irq(gf_dev);
++		retval = gf_disable_irq(gf_dev);
+ 		break;
+ 
+ 	case GF_IOC_ENABLE_IRQ:
+ 		pr_debug("%s GF_IOC_ENABLE_IRQ\n", __func__);
+-		gf_enable_irq(gf_dev);
++		retval = gf_enable_irq(gf_dev);
+ 		break;
+ 
+ 	case GF_IOC_RESET:
+@@ -718,11 +733,17 @@ static int gf_probe(struct platform_device *pdev)
+ 	return status;
+ 
+ error_hw:
++	wakeup_source_unregister(fp_wakeup_source);
+ #ifdef AP_CONTROL_CLK
+ gfspi_probe_clk_enable_failed:
+ 	gfspi_ioctl_clk_uninit(gf_dev);
+ gfspi_probe_clk_init_failed:
+ #endif
++	if (gf_dev->input) {
++		input_unregister_device(gf_dev->input);
++		gf_dev->input = NULL;
++	}
++	goto error_dev;
+ 
+ error_input:
+ 	if (gf_dev->input != NULL)
+@@ -744,7 +765,6 @@ static void gf_remove(struct platform_device *pdev)
+ 	wakeup_source_unregister(fp_wakeup_source);
+ 	if (gf_dev->input)
+ 		input_unregister_device(gf_dev->input);
+-	input_free_device(gf_dev->input);
+ 
+ 	/* prevent new opens */
+ 	mutex_lock(&gf_spi_lock);
+diff --git a/google-modules/soc/gs/drivers/input/fingerprint/platform.c b/google-modules/soc/gs/drivers/input/fingerprint/platform.c
+index 97ea5e0d5a1a..fb0c9ce846c6 100644
+--- a/google-modules/soc/gs/drivers/input/fingerprint/platform.c
++++ b/google-modules/soc/gs/drivers/input/fingerprint/platform.c
+@@ -33,12 +33,11 @@ int gf_parse_dts(struct gf_dev *gf_dev)
+ 		return gf_dev->reset_gpio;
+ 	}
+ 
+-	rc = devm_gpio_request(dev, gf_dev->reset_gpio, "goodix_reset");
++	rc = devm_gpio_request_one(dev, gf_dev->reset_gpio, GPIOF_OUT_INIT_HIGH, "goodix_reset");
+ 	if (rc) {
+ 		pr_err("failed to request reset gpio, rc = %d\n", rc);
+ 		return rc;
+ 	}
+-	gpio_direction_output(gf_dev->reset_gpio, 1);
+ 
+ 	gf_dev->irq_gpio = of_get_named_gpio(np, "fp-gpio-irq", 0);
+ 	if (gf_dev->irq_gpio < 0) {
+@@ -46,12 +45,11 @@ int gf_parse_dts(struct gf_dev *gf_dev)
+ 		return gf_dev->irq_gpio;
+ 	}
+ 
+-	rc = devm_gpio_request(dev, gf_dev->irq_gpio, "goodix_irq");
++	rc = devm_gpio_request_one(dev, gf_dev->irq_gpio, GPIOF_IN, "goodix_irq");
+ 	if (rc) {
+ 		pr_err("failed to request irq gpio, rc = %d\n", rc);
+ 		return rc;
+ 	}
+-	gpio_direction_input(gf_dev->irq_gpio);
+ 
+ 	return rc;
+ }
+diff --git a/google-modules/soc/gs/drivers/input/keyboard/s2mpg12-key.c b/google-modules/soc/gs/drivers/input/keyboard/s2mpg12-key.c
+index cdef7632f9b5..4d46bce3566a 100644
+--- a/google-modules/soc/gs/drivers/input/keyboard/s2mpg12-key.c
++++ b/google-modules/soc/gs/drivers/input/keyboard/s2mpg12-key.c
+@@ -545,4 +545,4 @@ module_exit(power_keys_exit);
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("Samsung Electronics");
+ MODULE_DESCRIPTION("Keyboard driver for s2mpg12");
+-MODULE_ALIAS("platform:s2mpg12 Power key");
++MODULE_ALIAS("platform:s2mpg12-power-keys");
+diff --git a/google-modules/soc/gs/drivers/input/keycombo.c b/google-modules/soc/gs/drivers/input/keycombo.c
+index 58612d9a5c42..0ac80b19256d 100644
+--- a/google-modules/soc/gs/drivers/input/keycombo.c
++++ b/google-modules/soc/gs/drivers/input/keycombo.c
+@@ -213,10 +213,12 @@ static int keycombo_probe(struct platform_device *pdev)
+ 		state->key_up_fn = pdata->key_up_fn;
+ 	INIT_WORK(&state->key_up_work, do_key_up);
+ 
+-	state->combo_held_wake_source = wakeup_source_create("key combo");
+-	state->combo_up_wake_source = wakeup_source_create("key combo up");
+-	wakeup_source_add(state->combo_held_wake_source);
+-	wakeup_source_add(state->combo_up_wake_source);
++	state->combo_held_wake_source = wakeup_source_register(&pdev->dev, "key combo");
++	state->combo_up_wake_source = wakeup_source_register(&pdev->dev, "key combo up");
++	if (!state->combo_held_wake_source || !state->combo_up_wake_source) {
++		ret = -ENOMEM;
++		goto err_sources;
++	}
+ 	state->delay = msecs_to_jiffies(pdata->key_down_delay);
+ 
+ 	state->input_handler.event = keycombo_event;
+@@ -225,21 +227,26 @@ static int keycombo_probe(struct platform_device *pdev)
+ 	state->input_handler.name = KEYCOMBO_NAME;
+ 	state->input_handler.id_table = keycombo_ids;
+ 	ret = input_register_handler(&state->input_handler);
+-	if (ret) {
+-		kfree(state);
+-		return ret;
+-	}
++	if (ret)
++		goto err_sources;
+ 	platform_set_drvdata(pdev, state);
+ 	return 0;
++
++err_sources:
++	wakeup_source_unregister(state->combo_up_wake_source);
++	wakeup_source_unregister(state->combo_held_wake_source);
++	destroy_workqueue(state->wq);
++	kfree(state);
++	return ret;
+ }
+ 
+ static void keycombo_remove(struct platform_device *pdev)
+ {
+ 	struct keycombo_state *state = platform_get_drvdata(pdev);
+ 	input_unregister_handler(&state->input_handler);
+-	wakeup_source_destroy(state->combo_held_wake_source);
+-	wakeup_source_destroy(state->combo_up_wake_source);
+ 	destroy_workqueue(state->wq);
++	wakeup_source_unregister(state->combo_held_wake_source);
++	wakeup_source_unregister(state->combo_up_wake_source);
+ 	kfree(state);
+ }
+ 
+diff --git a/google-modules/soc/gs/drivers/input/keydebug-core.c b/google-modules/soc/gs/drivers/input/keydebug-core.c
+index 0021d79690fe..676ee7c189c2 100644
+--- a/google-modules/soc/gs/drivers/input/keydebug-core.c
++++ b/google-modules/soc/gs/drivers/input/keydebug-core.c
+@@ -249,7 +249,7 @@ static int keydebug_probe(struct platform_device *pdev)
+ 	} else if (!pdata)
+ 		return -EINVAL;
+ 
+-	kdbg_wq = alloc_workqueue("kdbgd", WQ_MEM_RECLAIM | WQ_HIGHPRI, 0);
++	kdbg_wq = alloc_workqueue("kdbgd", WQ_PERCPU | WQ_MEM_RECLAIM | WQ_HIGHPRI, 0);
+ 
+ 	INIT_DELAYED_WORK(&pdata->delayed_work, do_keydebug);
+ 
+diff --git a/google-modules/soc/gs/drivers/input/misc/vl53l1/inc/vl53l1_ll_def.h b/google-modules/soc/gs/drivers/input/misc/vl53l1/inc/vl53l1_ll_def.h
+index f44f799afc84..8f86bb43673a 100644
+--- a/google-modules/soc/gs/drivers/input/misc/vl53l1/inc/vl53l1_ll_def.h
++++ b/google-modules/soc/gs/drivers/input/misc/vl53l1/inc/vl53l1_ll_def.h
+@@ -1096,7 +1096,7 @@ struct VL53L1_additional_data_t {
+ 	while (0)
+ 
+ #define VL53L1_COPYSTRING(str, ...) \
+-	(strncpy(str, ##__VA_ARGS__, VL53L1_MAX_STRING_LENGTH-1))
++	(strscpy_pad(str, ##__VA_ARGS__, VL53L1_MAX_STRING_LENGTH))
+ 
+ 
+ #endif /* _VL53L1_LL_DEF_H_ */
+diff --git a/google-modules/soc/gs/drivers/input/misc/vl53l1/src/vl53l1_api.c b/google-modules/soc/gs/drivers/input/misc/vl53l1/src/vl53l1_api.c
+index 673ba933de59..3422e2fc52c3 100644
+--- a/google-modules/soc/gs/drivers/input/misc/vl53l1/src/vl53l1_api.c
++++ b/google-modules/soc/gs/drivers/input/misc/vl53l1/src/vl53l1_api.c
+@@ -332,8 +332,8 @@ VL53L1_Error VL53L1_GetDeviceInfo(VL53L1_DEV Dev,
+ 
+ 	pLLData = VL53L1DevStructGetLLDriverHandle(Dev);
+ 
+-	strncpy(pVL53L1_DeviceInfo->ProductId, "",
+-			VL53L1_DEVINFO_STRLEN-1);
++	strscpy_pad(pVL53L1_DeviceInfo->ProductId, "",
++			VL53L1_DEVINFO_STRLEN);
+ 	pVL53L1_DeviceInfo->ProductType =
+ 			pLLData->nvm_copy_data.identification__module_type;
+ 
+@@ -343,16 +343,16 @@ VL53L1_Error VL53L1_GetDeviceInfo(VL53L1_DEV Dev,
+ 
+ #ifndef VL53L1_USE_EMPTY_STRING
+ 	if (pVL53L1_DeviceInfo->ProductRevisionMinor == 0)
+-		strncpy(pVL53L1_DeviceInfo->Name,
++		strscpy_pad(pVL53L1_DeviceInfo->Name,
+ 				VL53L1_STRING_DEVICE_INFO_NAME0,
+-				VL53L1_DEVINFO_STRLEN-1);
++				VL53L1_DEVINFO_STRLEN);
+ 	else
+-		strncpy(pVL53L1_DeviceInfo->Name,
++		strscpy_pad(pVL53L1_DeviceInfo->Name,
+ 				VL53L1_STRING_DEVICE_INFO_NAME1,
+-				VL53L1_DEVINFO_STRLEN-1);
+-	strncpy(pVL53L1_DeviceInfo->Type,
++				VL53L1_DEVINFO_STRLEN);
++	strscpy_pad(pVL53L1_DeviceInfo->Type,
+ 			VL53L1_STRING_DEVICE_INFO_TYPE,
+-			VL53L1_DEVINFO_STRLEN-1);
++			VL53L1_DEVINFO_STRLEN);
+ 
+ 	if (pVL53L1_DeviceInfo->ProductType == 0xAA) {
+ 		pVL53L1_DeviceInfo->Name[5] = '3';
+diff --git a/google-modules/soc/gs/drivers/input/misc/vl53l1/stmvl53l1_module.c b/google-modules/soc/gs/drivers/input/misc/vl53l1/stmvl53l1_module.c
+index 34648caf2d23..9c1bc7514893 100644
+--- a/google-modules/soc/gs/drivers/input/misc/vl53l1/stmvl53l1_module.c
++++ b/google-modules/soc/gs/drivers/input/misc/vl53l1/stmvl53l1_module.c
+@@ -300,15 +300,18 @@ static int store_last_error(struct stmvl53l1_data *data, int rc)
+ 	return -EIO;
+ }
+ 
+-static int allocate_dev_id(void)
++static int allocate_dev_id(struct stmvl53l1_data *data)
+ {
+ 	int i;
+ 
+ 	mutex_lock(&dev_table_mutex);
+ 
+-	for (i = 0; i < STMVL53L1_CFG_MAX_DEV; i++)
+-		if (!stmvl53l1_dev_table[i])
++	for (i = 0; i < STMVL53L1_CFG_MAX_DEV; i++) {
++		if (!stmvl53l1_dev_table[i]) {
++			stmvl53l1_dev_table[i] = data;
+ 			break;
++		}
++	}
+ 	i = i < STMVL53L1_CFG_MAX_DEV ? i : -1;
+ 
+ 	mutex_unlock(&dev_table_mutex);
+@@ -1525,7 +1528,7 @@ static const char *parse_integer(const char *buf, int *res)
+ 	while (*buf == ' ')
+ 		buf++;
+ 	rc = sscanf(buf, "%d ", res);
+-	if (!rc)
++	if (rc != 1)
+ 		return NULL;
+ 
+ 	return strchr(buf, ' ');
+@@ -1582,7 +1585,7 @@ static const char *parse_FixPoint16x16(const char *buf, FixPoint1616_t *res,
+ 
+ 	/* scan msb */
+ 	rc = sscanf(buf, "%d ", &msb);
+-	if (!rc)
++	if (rc != 1)
+ 		return NULL;
+ 	/* then lsb if present */
+ 	if (is_float)
+@@ -2197,7 +2200,7 @@ static struct attribute *stmvl53l1_attributes[] = {
+ };
+ 
+ static ssize_t calibration_data_read(struct file *filp,
+-	struct kobject *kobj, struct bin_attribute *attr,
++	struct kobject *kobj, const struct bin_attribute *attr,
+ 	char *buf, loff_t off, size_t count)
+ {
+ 	struct device *dev = container_of(kobj, struct device, kobj);
+@@ -2243,7 +2246,7 @@ static ssize_t calibration_data_read(struct file *filp,
+ }
+ 
+ static ssize_t calibration_data_write(struct file *filp,
+-	struct kobject *kobj, struct bin_attribute *attr,
++	struct kobject *kobj, const struct bin_attribute *attr,
+ 	char *buf, loff_t off, size_t count)
+ {
+ 	struct device *dev = container_of(kobj, struct device, kobj);
+@@ -2290,7 +2293,7 @@ static ssize_t calibration_data_write(struct file *filp,
+ static BIN_ATTR_RW(calibration_data, sizeof(struct VL53L1_CalibrationData_t));
+ 
+ static ssize_t zone_calibration_data_read(struct file *filp,
+-	struct kobject *kobj, struct bin_attribute *attr,
++	struct kobject *kobj, const struct bin_attribute *attr,
+ 	char *buf, loff_t off, size_t count)
+ {
+ 	struct device *dev = container_of(kobj, struct device, kobj);
+@@ -2336,7 +2339,7 @@ static ssize_t zone_calibration_data_read(struct file *filp,
+ }
+ 
+ static ssize_t zone_calibration_data_write(struct file *filp,
+-	struct kobject *kobj, struct bin_attribute *attr,
++	struct kobject *kobj, const struct bin_attribute *attr,
+ 	char *buf, loff_t off, size_t count)
+ {
+ 	struct device *dev = container_of(kobj, struct device, kobj);
+@@ -2387,7 +2390,7 @@ static ssize_t zone_calibration_data_write(struct file *filp,
+ 
+ static BIN_ATTR_RW(zone_calibration_data, sizeof(stmvl531_zone_calibration_data_t));
+ 
+-static struct bin_attribute *stmvl53l1_bin_attributes[] = {
++static const struct bin_attribute *const stmvl53l1_bin_attributes[] = {
+ 	&bin_attr_calibration_data,
+ 	&bin_attr_zone_calibration_data,
+ 	NULL
+@@ -4250,13 +4253,12 @@ int stmvl53l1_setup(struct stmvl53l1_data *data)
+ 	struct task_struct *irq_thread;
+ 
+ 	/* acquire an id */
+-	data->id = allocate_dev_id();
++	data->id = allocate_dev_id(data);
+ 	if (data->id < 0) {
+ 		dev_err(dev, "too many device already created\n");
+ 		return -1;
+ 	}
+ 	dev_dbg(dev, "Dev id %d is @%p\n", data->id, data);
+-	stmvl53l1_dev_table[data->id] = data;
+ 
+ 	/* init mutex */
+ 	/* mutex_init(&data->update_lock); */
+@@ -4418,10 +4420,12 @@ int stmvl53l1_setup(struct stmvl53l1_data *data)
+ 			return 0;
+ 		}
+ 		raw_spin_lock_irq(&desc->lock);
+-		irq_thread = desc->action->thread;
++		irq_thread = desc->action ? desc->action->thread : NULL;
+ 		raw_spin_unlock_irq(&desc->lock);
+-		rc = sched_setscheduler_nocheck(irq_thread, SCHED_NORMAL, &param);
+-		dev_info(dev, "VL53L1 setscheduler rc = %d", rc);
++		if (irq_thread) {
++			rc = sched_setscheduler_nocheck(irq_thread, SCHED_NORMAL, &param);
++			dev_info(dev, "VL53L1 setscheduler rc = %d", rc);
++		}
+ 	}
+ 
+ 	return 0;
+@@ -4431,6 +4435,7 @@ int stmvl53l1_setup(struct stmvl53l1_data *data)
+ exit_ipp_cleanup:
+ 	/* power down if probe failed */
+ 	stmvl53l1_module_func_tbl.power_down(data->client_object);
++	deallocate_dev_id(data->id);
+ 	return rc;
+ }
+ 
+@@ -4445,6 +4450,8 @@ void stmvl53l1_cleanup(struct stmvl53l1_data *data)
+ 	if (rc < 0)
+ 		dev_err(dev, "stop failed %d aborting anyway\n", rc);
+ 
++	cancel_delayed_work_sync(&data->dwork);
++
+ 	if (data->input_dev_ps) {
+ 		dev_dbg(dev, "to unregister input dev\n");
+ 		input_unregister_device(data->input_dev_ps);
+diff --git a/google-modules/soc/gs/drivers/mfd/s2mpg12-core.c b/google-modules/soc/gs/drivers/mfd/s2mpg12-core.c
+index 081628c00a38..2badd842811e 100644
+--- a/google-modules/soc/gs/drivers/mfd/s2mpg12-core.c
++++ b/google-modules/soc/gs/drivers/mfd/s2mpg12-core.c
+@@ -458,12 +458,40 @@ static int s2mpg12_i2c_probe(struct i2c_client *i2c)
+ 	}
+ 
+ 	s2mpg12->pmic = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_PMIC);
++	if (IS_ERR(s2mpg12->pmic)) {
++		ret = PTR_ERR(s2mpg12->pmic);
++		goto err_dummy;
++	}
+ 	s2mpg12->rtc = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_RTC);
++	if (IS_ERR(s2mpg12->rtc)) {
++		ret = PTR_ERR(s2mpg12->rtc);
++		goto err_dummy;
++	}
+ 	s2mpg12->meter = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_METER);
++	if (IS_ERR(s2mpg12->meter)) {
++		ret = PTR_ERR(s2mpg12->meter);
++		goto err_dummy;
++	}
+ 	s2mpg12->wlwp = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_WLWP);
++	if (IS_ERR(s2mpg12->wlwp)) {
++		ret = PTR_ERR(s2mpg12->wlwp);
++		goto err_dummy;
++	}
+ 	s2mpg12->gpio = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_GPIO);
++	if (IS_ERR(s2mpg12->gpio)) {
++		ret = PTR_ERR(s2mpg12->gpio);
++		goto err_dummy;
++	}
+ 	s2mpg12->mt_trim = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_MT_TRIM);
++	if (IS_ERR(s2mpg12->mt_trim)) {
++		ret = PTR_ERR(s2mpg12->mt_trim);
++		goto err_dummy;
++	}
+ 	s2mpg12->trim = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_TRIM);
++	if (IS_ERR(s2mpg12->trim)) {
++		ret = PTR_ERR(s2mpg12->trim);
++		goto err_dummy;
++	}
+ 	s2mpg12_pmic_rev = s2mpg12->pmic_rev;
+ 
+ 	i2c_set_clientdata(s2mpg12->pmic, s2mpg12);
+@@ -481,7 +509,7 @@ static int s2mpg12_i2c_probe(struct i2c_client *i2c)
+ 	if (IS_ERR(s2mpg12->regmap)) {
+ 		dev_err(s2mpg12->dev, "regmap_init failed!\n");
+ 		ret = PTR_ERR(s2mpg12->regmap);
+-		goto err_w_lock;
++		goto err_dummy;
+ 	}
+ 
+ 	ret = s2mpg12_irq_init(s2mpg12);
+@@ -500,7 +528,21 @@ static int s2mpg12_i2c_probe(struct i2c_client *i2c)
+ err_mfd:
+ 	mfd_remove_devices(s2mpg12->dev);
+ err_irq_init:
+-	i2c_unregister_device(s2mpg12->i2c);
++err_dummy:
++	if (!IS_ERR_OR_NULL(s2mpg12->trim))
++		i2c_unregister_device(s2mpg12->trim);
++	if (!IS_ERR_OR_NULL(s2mpg12->mt_trim))
++		i2c_unregister_device(s2mpg12->mt_trim);
++	if (!IS_ERR_OR_NULL(s2mpg12->gpio))
++		i2c_unregister_device(s2mpg12->gpio);
++	if (!IS_ERR_OR_NULL(s2mpg12->wlwp))
++		i2c_unregister_device(s2mpg12->wlwp);
++	if (!IS_ERR_OR_NULL(s2mpg12->meter))
++		i2c_unregister_device(s2mpg12->meter);
++	if (!IS_ERR_OR_NULL(s2mpg12->rtc))
++		i2c_unregister_device(s2mpg12->rtc);
++	if (!IS_ERR_OR_NULL(s2mpg12->pmic))
++		i2c_unregister_device(s2mpg12->pmic);
+ err_w_lock:
+ 	mutex_destroy(&s2mpg12->i2c_lock);
+ err:
+@@ -513,7 +555,14 @@ static void s2mpg12_i2c_remove(struct i2c_client *i2c)
+ 	struct s2mpg12_dev *s2mpg12 = i2c_get_clientdata(i2c);
+ 
+ 	mfd_remove_devices(s2mpg12->dev);
+-	i2c_unregister_device(s2mpg12->i2c);
++	i2c_unregister_device(s2mpg12->trim);
++	i2c_unregister_device(s2mpg12->mt_trim);
++	i2c_unregister_device(s2mpg12->gpio);
++	i2c_unregister_device(s2mpg12->wlwp);
++	i2c_unregister_device(s2mpg12->meter);
++	i2c_unregister_device(s2mpg12->rtc);
++	i2c_unregister_device(s2mpg12->pmic);
++	mutex_destroy(&s2mpg12->i2c_lock);
+ 	kfree(s2mpg12);
+ }
+ 
+diff --git a/google-modules/soc/gs/drivers/mfd/s2mpg13-core.c b/google-modules/soc/gs/drivers/mfd/s2mpg13-core.c
+index 2bb8b5e8ce6f..6fa5c9067fd7 100644
+--- a/google-modules/soc/gs/drivers/mfd/s2mpg13-core.c
++++ b/google-modules/soc/gs/drivers/mfd/s2mpg13-core.c
+@@ -324,11 +324,35 @@ static int s2mpg13_i2c_probe(struct i2c_client *i2c)
+ 	s2mpg13_get_rev_id(s2mpg13, reg_data & 0x7);
+ 
+ 	s2mpg13->pmic = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_PMIC);
++	if (IS_ERR(s2mpg13->pmic)) {
++		ret = PTR_ERR(s2mpg13->pmic);
++		goto err_dummy;
++	}
+ 	s2mpg13->meter = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_METER);
++	if (IS_ERR(s2mpg13->meter)) {
++		ret = PTR_ERR(s2mpg13->meter);
++		goto err_dummy;
++	}
+ 	s2mpg13->wlwp = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_WLWP);
++	if (IS_ERR(s2mpg13->wlwp)) {
++		ret = PTR_ERR(s2mpg13->wlwp);
++		goto err_dummy;
++	}
+ 	s2mpg13->gpio = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_GPIO);
++	if (IS_ERR(s2mpg13->gpio)) {
++		ret = PTR_ERR(s2mpg13->gpio);
++		goto err_dummy;
++	}
+ 	s2mpg13->mt_trim = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_MT_TRIM);
++	if (IS_ERR(s2mpg13->mt_trim)) {
++		ret = PTR_ERR(s2mpg13->mt_trim);
++		goto err_dummy;
++	}
+ 	s2mpg13->trim = i2c_new_dummy_device(i2c->adapter, I2C_ADDR_TRIM);
++	if (IS_ERR(s2mpg13->trim)) {
++		ret = PTR_ERR(s2mpg13->trim);
++		goto err_dummy;
++	}
+ 
+ 	i2c_set_clientdata(s2mpg13->pmic, s2mpg13);
+ 	i2c_set_clientdata(s2mpg13->meter, s2mpg13);
+@@ -344,13 +368,13 @@ static int s2mpg13_i2c_probe(struct i2c_client *i2c)
+ 	if (IS_ERR(s2mpg13->regmap)) {
+ 		dev_err(s2mpg13->dev, "regmap_init failed!\n");
+ 		ret = PTR_ERR(s2mpg13->regmap);
+-		goto err_w_lock;
++		goto err_dummy;
+ 	}
+ 
+ 	ret = s2mpg13_notifier_init(s2mpg13);
+ 	if (ret) {
+ 		dev_err(s2mpg13->dev, "s2mpg13_notifier_init fail\n");
+-		goto err_w_lock;
++		goto err_dummy;
+ 	}
+ 
+ 	ret = mfd_add_devices(s2mpg13->dev, -1, s2mpg13_devs,
+@@ -368,6 +392,19 @@ static int s2mpg13_i2c_probe(struct i2c_client *i2c)
+ 
+ err_mfd:
+ 	mfd_remove_devices(s2mpg13->dev);
++err_dummy:
++	if (!IS_ERR_OR_NULL(s2mpg13->trim))
++		i2c_unregister_device(s2mpg13->trim);
++	if (!IS_ERR_OR_NULL(s2mpg13->mt_trim))
++		i2c_unregister_device(s2mpg13->mt_trim);
++	if (!IS_ERR_OR_NULL(s2mpg13->gpio))
++		i2c_unregister_device(s2mpg13->gpio);
++	if (!IS_ERR_OR_NULL(s2mpg13->wlwp))
++		i2c_unregister_device(s2mpg13->wlwp);
++	if (!IS_ERR_OR_NULL(s2mpg13->meter))
++		i2c_unregister_device(s2mpg13->meter);
++	if (!IS_ERR_OR_NULL(s2mpg13->pmic))
++		i2c_unregister_device(s2mpg13->pmic);
+ err_w_lock:
+ 	mutex_destroy(&s2mpg13->i2c_lock);
+ err:
+@@ -382,7 +419,13 @@ static void s2mpg13_i2c_remove(struct i2c_client *i2c)
+ 	if (s2mpg13->pdata->wakeup)
+ 		device_init_wakeup(s2mpg13->dev, false);
+ 	mfd_remove_devices(s2mpg13->dev);
+-	i2c_unregister_device(s2mpg13->i2c);
++	i2c_unregister_device(s2mpg13->trim);
++	i2c_unregister_device(s2mpg13->mt_trim);
++	i2c_unregister_device(s2mpg13->gpio);
++	i2c_unregister_device(s2mpg13->wlwp);
++	i2c_unregister_device(s2mpg13->meter);
++	i2c_unregister_device(s2mpg13->pmic);
++	mutex_destroy(&s2mpg13->i2c_lock);
+ 	kfree(s2mpg13);
+ }
+ 
+diff --git a/google-modules/soc/gs/drivers/mfd/s2mpg1x-gpio-gs201.c b/google-modules/soc/gs/drivers/mfd/s2mpg1x-gpio-gs201.c
+index 3e194a4dab8c..5c78c8198431 100644
+--- a/google-modules/soc/gs/drivers/mfd/s2mpg1x-gpio-gs201.c
++++ b/google-modules/soc/gs/drivers/mfd/s2mpg1x-gpio-gs201.c
+@@ -108,7 +108,11 @@ static int s2mpg1x_read_gpio_ctrl_bit(struct s2mpg1x_gpio *gc,
+ 				      unsigned int offset,
+ 				      unsigned int bit_mask)
+ {
+-	return s2mpg1x_read_gpio_ctrl_reg(gc, offset) & bit_mask;
++	int ret = s2mpg1x_read_gpio_ctrl_reg(gc, offset);
++
++	if (ret < 0)
++		return ret;
++	return !!(ret & bit_mask);
+ }
+ 
+ static int s2mpg1x_update_gpio_ctrl_reg(struct s2mpg1x_gpio *gc,
+@@ -137,31 +141,43 @@ static int s2mpg1x_gpio_get_direction(struct gpio_chip *chip,
+ 				      unsigned int offset)
+ {
+ 	struct s2mpg1x_gpio *data = gpiochip_get_data(chip);
++	int ret = s2mpg1x_read_gpio_ctrl_bit(data, offset, GPIO_OEN_MASK);
+ 
+-	return (s2mpg1x_read_gpio_ctrl_bit(data, offset, GPIO_OEN_MASK)
+-		? GPIO_LINE_DIRECTION_OUT
+-		: GPIO_LINE_DIRECTION_IN);
++	if (ret < 0)
++		return ret;
++	return ret ? GPIO_LINE_DIRECTION_OUT : GPIO_LINE_DIRECTION_IN;
+ }
+ 
+ static int s2mpg1x_gpio_get(struct gpio_chip *chip, unsigned int offset)
+ {
+ 	struct s2mpg1x_gpio *data = gpiochip_get_data(chip);
++	int dir = s2mpg1x_gpio_get_direction(chip, offset);
++	int ret;
+ 
+-	if (s2mpg1x_gpio_get_direction(chip, offset) == GPIO_LINE_DIRECTION_IN)
+-		return (s2mpg1x_read_gpio_status_reg(data) >> offset) & 0x1;
+-	else
+-		return s2mpg1x_read_gpio_ctrl_bit(data, offset,
+-						GPIO_OUT_MASK);
++	if (dir < 0)
++		return dir;
++	if (dir == GPIO_LINE_DIRECTION_IN) {
++		ret = s2mpg1x_read_gpio_status_reg(data);
++		if (ret < 0)
++			return ret;
++		return !!((ret >> offset) & 0x1);
++	}
++	return s2mpg1x_read_gpio_ctrl_bit(data, offset, GPIO_OUT_MASK);
+ }
+ 
+-static void s2mpg1x_gpio_set(struct gpio_chip *chip, unsigned int offset,
++static int s2mpg1x_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 			     int value)
+ {
+ 	struct s2mpg1x_gpio *data = gpiochip_get_data(chip);
+ 
+-	if (s2mpg1x_gpio_get_direction(chip, offset) == GPIO_LINE_DIRECTION_OUT)
+-		s2mpg1x_write_gpio_ctrl_bit(data, offset, GPIO_OUT_MASK,
+-					    (value & 0x1) << GPIO_OUT_SHIFT);
++	int dir = s2mpg1x_gpio_get_direction(chip, offset);
++
++	if (dir < 0)
++		return dir;
++	if (dir != GPIO_LINE_DIRECTION_OUT)
++		return -EINVAL;
++	return s2mpg1x_write_gpio_ctrl_bit(data, offset, GPIO_OUT_MASK,
++					   (value & 0x1) << GPIO_OUT_SHIFT);
+ }
+ 
+ static int s2mpg1x_gpio_direction_input(struct gpio_chip *chip,
+@@ -246,7 +262,7 @@ static int s2mpg1x_pinconf_get(struct pinctrl_dev *pctldev, unsigned int pin,
+ 	case PIN_CONFIG_INPUT_ENABLE:
+ 		// do nothing
+ 		break;
+-	case PIN_CONFIG_OUTPUT:
++	case PIN_CONFIG_LEVEL:
+ 		ret = s2mpg1x_read_reg(gc->id, gc->i2c,
+ 				       GPIO_CTRL_BASE[gc->id] + pin,
+ 				       &data);
+@@ -339,7 +355,7 @@ static int s2mpg1x_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
+ 			if (!argument)
+ 				return -EINVAL;
+ 			break;
+-		case PIN_CONFIG_OUTPUT:
++		case PIN_CONFIG_LEVEL:
+ 			data = argument ? GPIO_OUT_MASK : 0;
+ 			ret = s2mpg1x_update_reg(gc->id, gc->i2c,
+ 						 GPIO_CTRL_BASE[gc->id] + pin,
+@@ -480,7 +496,7 @@ static int s2mpg1x_gpio_probe(struct platform_device *pdev)
+ 		dev_err(&pdev->dev, "Failed to find %s DT node\n", pdev->name);
+ 		return -EINVAL;
+ 	}
+-	s2mpg1x_gpio->gc.fwnode = of_node_to_fwnode(dp);
++	s2mpg1x_gpio->gc.fwnode = of_fwnode_handle(dp);
+ 	if (of_property_read_u32(dp, "ngpios", &ngpios)) {
+ 		dev_err(&pdev->dev, "Failed to get ngpios from %s DT node\n",
+ 			pdev->name);
+@@ -520,36 +536,50 @@ static int s2mpg1x_gpio_probe(struct platform_device *pdev)
+ 	if (!pdev->dev.of_node) {
+ 		dev_err(&pdev->dev, "Failed to find %s DT node\n",
+ 			pinctrl_of_name);
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto err_put_dp;
+ 	}
+ 
+ 	ret = devm_pinctrl_register_and_init(&pdev->dev, &s2mpg1x_gpio->pctrl,
+ 					     s2mpg1x_gpio, &pctl);
+ 	if (ret < 0) {
+ 		dev_err(&pdev->dev, "Failed to register pin_ctrl: %d\n", ret);
+-		return ret;
++		goto err_put_pctl_np;
+ 	}
+ 
+ 	ret = pinctrl_enable(pctl);
+ 	if (ret < 0) {
+ 		dev_err(&pdev->dev, "Failed to enable pin_ctrl: %d\n", ret);
+-		return ret;
++		goto err_put_pctl_np;
+ 	}
+ 
+ 	ret = devm_gpiochip_add_data(&pdev->dev, &s2mpg1x_gpio->gc,
+ 				     s2mpg1x_gpio);
+ 	if (ret < 0) {
+ 		dev_err(&pdev->dev, "Failed to register gpio_chip: %d\n", ret);
+-		return ret;
++		goto err_put_pctl_np;
+ 	}
+ 
+ 	platform_set_drvdata(pdev, s2mpg1x_gpio);
+ 
+ 	return 0;
++
++err_put_pctl_np:
++	of_node_put(pdev->dev.of_node);
++	pdev->dev.of_node = NULL;
++err_put_dp:
++	of_node_put(dp);
++	return ret;
+ }
+ 
+ static void s2mpg1x_gpio_remove(struct platform_device *pdev)
+ {
++	struct s2mpg1x_gpio *s2mpg1x_gpio = platform_get_drvdata(pdev);
++
++	of_node_put(pdev->dev.of_node);
++	pdev->dev.of_node = NULL;
++	if (s2mpg1x_gpio)
++		of_node_put(to_of_node(s2mpg1x_gpio->gc.fwnode));
+ }
+ 
+ static const struct platform_device_id s2mpg1x_gpio_id[] = {
+diff --git a/google-modules/soc/gs/drivers/mfd/slg51000-core.c b/google-modules/soc/gs/drivers/mfd/slg51000-core.c
+index cf9ebecd0d89..7fcd35780893 100644
+--- a/google-modules/soc/gs/drivers/mfd/slg51000-core.c
++++ b/google-modules/soc/gs/drivers/mfd/slg51000-core.c
+@@ -13,6 +13,7 @@
+ #include <linux/module.h>
+ #include <linux/mfd/core.h>
+ #include <linux/mfd/slg51000.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/of_gpio.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/regmap.h>
+@@ -305,17 +306,17 @@ static int slg51000_power_on(struct slg51000_dev *chip)
+ 		goto out;
+ 
+ 	if (gpio_is_valid(chip->chip_bb_pin)) {
+-		gpio_set_value_cansleep(chip->chip_bb_pin, 1);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_bb_pin), 1);
+ 		usleep_range(2000, 2020);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_buck_pin)) {
+-		gpio_set_value_cansleep(chip->chip_buck_pin, 1);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_buck_pin), 1);
+ 		usleep_range(2000, 2020);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_cs_pin)) {
+-		gpio_set_value_cansleep(chip->chip_cs_pin, 1);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_cs_pin), 1);
+ 
+ 		/*
+ 		* According to datasheet, turn-on time from CS HIGH to Ready
+@@ -331,7 +332,7 @@ static int slg51000_power_on(struct slg51000_dev *chip)
+ 	slg51000_config_tuning(chip);
+ 
+ 	if (gpio_is_valid(chip->chip_pu_pin)) {
+-		gpio_set_value_cansleep(chip->chip_pu_pin, 1);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_pu_pin), 1);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+@@ -384,24 +385,24 @@ static int slg51000_power_off(struct slg51000_dev *chip)
+ 
+ 	/* power off */
+ 	if (gpio_is_valid(chip->chip_pu_pin)) {
+-		gpio_set_value_cansleep(chip->chip_pu_pin, 0);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_pu_pin), 0);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_cs_pin)) {
+-		gpio_set_value_cansleep(chip->chip_cs_pin, 0);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_cs_pin), 0);
+ 		/* Put SLG51000 back to Reset state */
+ 		usleep_range(SLEEP_10000_USEC,
+ 				SLEEP_10000_USEC + SLEEP_RANGE_USEC);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_buck_pin)) {
+-		gpio_set_value_cansleep(chip->chip_buck_pin, 0);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_buck_pin), 0);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_bb_pin)) {
+-		gpio_set_value_cansleep(chip->chip_bb_pin, 0);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_bb_pin), 0);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+@@ -423,7 +424,7 @@ static void slg51000_timeout_work(struct work_struct *work)
+ 
+ static void slg51000_timer_trigger(struct timer_list *t)
+ {
+-	struct slg51000_dev *slg51000 = from_timer(slg51000, t, timer);
++	struct slg51000_dev *slg51000 = timer_container_of(slg51000, t, timer);
+ 	schedule_work(&slg51000->timeout_work);
+ }
+ 
+@@ -718,12 +719,16 @@ static int slg51000_i2c_probe(struct i2c_client *client)
+ 	if (ret)
+ 		dev_err(&client->dev, "Failed to create attribute group: %d\n", ret);
+ 
+-	return devm_mfd_add_devices(slg51000->dev, -1, slg51000_devs,
++	ret = devm_mfd_add_devices(slg51000->dev, -1, slg51000_devs,
+ 			ARRAY_SIZE(slg51000_devs), NULL, 0, NULL);
++	if (!ret)
++		return 0;
++	sysfs_remove_group(&slg51000->dev->kobj, &attr_group);
+ 
+ out:
++	timer_shutdown_sync(&slg51000->timer);
++	cancel_work_sync(&slg51000->timeout_work);
+ 	mutex_destroy(&slg51000->pwr_lock);
+-	del_timer_sync(&slg51000->timer);
+ 	return ret;
+ }
+ 
+@@ -736,8 +741,9 @@ static void slg51000_i2c_remove(struct i2c_client *client)
+ 	sysfs_remove_group(&slg51000->dev->kobj, &attr_group);
+ 
+ 	mfd_remove_devices(slg51000->dev);
++	timer_shutdown_sync(&slg51000->timer);
++	cancel_work_sync(&slg51000->timeout_work);
+ 	mutex_destroy(&slg51000->pwr_lock);
+-	del_timer_sync(&slg51000->timer);
+ 
+ 	if (gpio_is_valid(slg51000->chip_pu_pin)) {
+ 		desc = gpio_to_desc(slg51000->chip_pu_pin);
+diff --git a/google-modules/soc/gs/drivers/mfd/slg51002-core.c b/google-modules/soc/gs/drivers/mfd/slg51002-core.c
+index b0ad29041794..66aec6f22e30 100644
+--- a/google-modules/soc/gs/drivers/mfd/slg51002-core.c
++++ b/google-modules/soc/gs/drivers/mfd/slg51002-core.c
+@@ -12,6 +12,7 @@
+ #include <linux/module.h>
+ #include <linux/mfd/core.h>
+ #include <linux/mfd/slg51002.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/of_gpio.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/regmap.h>
+@@ -355,12 +356,12 @@ static int slg51002_power_on(struct slg51002_dev *chip)
+ 		goto out;
+ 
+ 	if (gpio_is_valid(chip->chip_bb_pin)) {
+-		gpio_set_value_cansleep(chip->chip_bb_pin, 1);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_bb_pin), 1);
+ 		usleep_range(2000, 2020);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_buck_pin)) {
+-		gpio_set_value_cansleep(chip->chip_buck_pin, 1);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_buck_pin), 1);
+ 		usleep_range(2000, 2020);
+ 	}
+ 
+@@ -370,7 +371,7 @@ static int slg51002_power_on(struct slg51002_dev *chip)
+ 	slg51002_config_tuning(chip);
+ 
+ 	if (gpio_is_valid(chip->chip_pu_pin)) {
+-		gpio_set_value_cansleep(chip->chip_pu_pin, 1);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_pu_pin), 1);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+@@ -423,17 +424,17 @@ static int slg51002_power_off(struct slg51002_dev *chip)
+ 
+ 	/* power off */
+ 	if (gpio_is_valid(chip->chip_pu_pin)) {
+-		gpio_set_value_cansleep(chip->chip_pu_pin, 0);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_pu_pin), 0);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_buck_pin)) {
+-		gpio_set_value_cansleep(chip->chip_buck_pin, 0);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_buck_pin), 0);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+ 	if (gpio_is_valid(chip->chip_bb_pin)) {
+-		gpio_set_value_cansleep(chip->chip_bb_pin, 0);
++		gpiod_set_raw_value_cansleep(gpio_to_desc(chip->chip_bb_pin), 0);
+ 		usleep_range(1000, 1020);
+ 	}
+ 
+@@ -455,7 +456,7 @@ static void slg51002_timeout_work(struct work_struct *work)
+ 
+ static void slg51002_timer_trigger(struct timer_list *t)
+ {
+-	struct slg51002_dev *slg51002 = from_timer(slg51002, t, timer);
++	struct slg51002_dev *slg51002 = timer_container_of(slg51002, t, timer);
+ 	schedule_work(&slg51002->timeout_work);
+ }
+ 
+@@ -752,12 +753,15 @@ static int slg51002_i2c_probe(struct i2c_client *client)
+ 
+ 	slg51002->gpio_op_on_sw_test_mode = !(slg51002->chip_id == REVISION_AB);
+ 
+-	return devm_mfd_add_devices(slg51002->dev, -1, slg51002_devs,
++	ret = devm_mfd_add_devices(slg51002->dev, -1, slg51002_devs,
+ 			ARRAY_SIZE(slg51002_devs), NULL, 0, NULL);
++	if (!ret)
++		return 0;
+ 
+ out:
++	timer_shutdown_sync(&slg51002->timer);
++	cancel_work_sync(&slg51002->timeout_work);
+ 	mutex_destroy(&slg51002->pwr_lock);
+-	del_timer_sync(&slg51002->timer);
+ 	return ret;
+ }
+ 
+@@ -768,8 +772,9 @@ static void slg51002_i2c_remove(struct i2c_client *client)
+ 	int ret = 0;
+ 
+ 	mfd_remove_devices(slg51002->dev);
++	timer_shutdown_sync(&slg51002->timer);
++	cancel_work_sync(&slg51002->timeout_work);
+ 	mutex_destroy(&slg51002->pwr_lock);
+-	del_timer_sync(&slg51002->timer);
+ 
+ 	if (gpio_is_valid(slg51002->chip_pu_pin)) {
+ 		desc = gpio_to_desc(slg51002->chip_pu_pin);
+diff --git a/google-modules/soc/gs/drivers/misc/access_ramoops.c b/google-modules/soc/gs/drivers/misc/access_ramoops.c
+index 67f9d6a680ee..2df8c6ffd0a1 100644
+--- a/google-modules/soc/gs/drivers/misc/access_ramoops.c
++++ b/google-modules/soc/gs/drivers/misc/access_ramoops.c
+@@ -118,11 +118,11 @@ static int access_ramoops_open(struct inode *inode, struct file *filp)
+ 			goto out;
+ 		}
+ 		info->addr = ioremap(info->phys, info->size);
+-		if (IS_ERR(info->addr)) {
++		if (!info->addr) {
+ 			dev_err(info->miscdev.this_device,
+ 				"unable to map region (%zx@%pa)\n",
+ 				info->size, &info->phys);
+-			info->addr = NULL;
++			release_mem_region(info->phys, info->size);
+ 			res = -ENOMEM;
+ 			goto out;
+ 		}
+diff --git a/google-modules/soc/gs/drivers/misc/bbdpl/bbd.c b/google-modules/soc/gs/drivers/misc/bbdpl/bbd.c
+index ac6634be8546..38fba2a99bf5 100644
+--- a/google-modules/soc/gs/drivers/misc/bbdpl/bbd.c
++++ b/google-modules/soc/gs/drivers/misc/bbdpl/bbd.c
+@@ -15,6 +15,7 @@
+ #include <linux/wait.h>
+ #include <linux/delay.h>
+ #include <linux/fs.h>
++#include <linux/mm.h>
+ #include <linux/suspend.h>
+ #include <linux/notifier.h>
+ #include <linux/of.h>
+@@ -180,7 +181,7 @@ void bbd_disable_stat(struct bbd_device *bbd)
+ 		pr_debug("1HZ stat already disabled. skipping.\n");
+ 		return;
+ 	}
+-	del_timer_sync(&stat1hz->timer);
++	timer_delete_sync(&stat1hz->timer);
+ 	cancel_work_sync(&stat1hz->work);
+ 	stat1hz->enabled = false;
+ }
+@@ -312,13 +313,17 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
+ 	if (minor >= BBD_DEVICE_INDEX)
+ 		return -ENODEV;
+ 
+-	if (bbd_cdev->busy && minor != BBD_MINOR_CONTROL)
++	mutex_lock(&bbd_cdev->lock);
++	if (bbd_cdev->busy && minor != BBD_MINOR_CONTROL) {
++		mutex_unlock(&bbd_cdev->lock);
+ 		return -EBUSY;
++	}
+ 
+ 	bbd_cdev->busy = true;
+ 
+ 	/* Reset circ buffer */
+ 	circ->head = circ->tail = 0;
++	mutex_unlock(&bbd_cdev->lock);
+ 
+ 	filp->private_data = bbd_cdev->bbd;
+ 
+@@ -341,7 +346,9 @@ static int bbd_common_release(struct inode *inode, struct file *filp)
+ 	pr_info("%s", bbd_dev_name[minor]);
+ #endif
+ 
++	mutex_lock(&bbd->priv[minor].lock);
+ 	bbd->priv[minor].busy = false;
++	mutex_unlock(&bbd->priv[minor].lock);
+ 
+ 	return 0;
+ }
+@@ -359,12 +366,17 @@ static ssize_t bbd_common_read(
+ 	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
+ 	struct circ_buf *circ = &bbd->priv[minor].read_buf;
+ 	size_t rd_size = 0;
++	unsigned char *log_buf = NULL;
++	bool log_enabled = READ_ONCE(bbd->db);
+ 
+ 	if (minor >= BBD_DEVICE_INDEX) {
+ 		WARN_ON(minor >= BBD_DEVICE_INDEX);
+ 		goto out;
+ 	}
+ 
++	if (unlikely(log_enabled) && size)
++		log_buf = kvmalloc(min_t(size_t, size, BBD_BUFF_SIZE), GFP_KERNEL);
++
+ 	mutex_lock(&bbd->priv[minor].lock);
+ 
+ 	/*
+@@ -381,9 +393,12 @@ static ssize_t bbd_common_read(
+ 				(void *) circ->buf + circ->tail, copied)) {
+ 			mutex_unlock(&bbd->priv[minor].lock);
+ 			rd_size = -EFAULT;
+-			goto out;
++			goto out_free;
+ 		}
+ 
++		if (unlikely(log_buf))
++			memcpy(log_buf + rd_size, circ->buf + circ->tail, copied);
++
+ 		size -= copied;
+ 		rd_size += copied;
+ 		circ->tail = (circ->tail + copied) & (BBD_BUFF_SIZE - 1);
+@@ -392,11 +407,14 @@ static ssize_t bbd_common_read(
+ 
+ 	mutex_unlock(&bbd->priv[minor].lock);
+ 
+-	bbd_log_hex(bbd->db, bbd_dev_name[minor], buf, rd_size);
++	if (unlikely(log_buf))
++		bbd_log_hex(true, bbd_dev_name[minor], log_buf, rd_size);
+ 
+ #ifdef DEBUG_1HZ_STAT
+ 	bbd_update_stat(bbd, STAT_RX_LHD, rd_size);
+ #endif
++out_free:
++	kvfree(log_buf);
+ out:
+ 	return rd_size;
+ }
+@@ -410,19 +428,25 @@ static ssize_t bbd_common_write(
+ {
+ 	struct bbd_device *bbd = filp->private_data;
+ 	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
++	ssize_t ret = size;
+ 
+-	if (size >= BBD_BUFF_SIZE)
++	if (minor >= BBD_DEVICE_INDEX || size >= BBD_BUFF_SIZE)
+ 		return -EFAULT;
+ 
++	mutex_lock(&bbd->priv[minor].lock);
+ 	if (copy_from_user(bbd->priv[minor].write_buf, buf, size)) {
+ 		pr_err("failed to copy from user.\n");
+-		return -EFAULT;
++		ret = -EFAULT;
++		goto out;
+ 	}
++	bbd->priv[minor].write_buf[size] = '\0';
+ 
+ #ifdef DEBUG_1HZ_STAT
+ 	bbd_update_stat(bbd, STAT_TX_LHD, size);
+ #endif
+-	return size;
++out:
++	mutex_unlock(&bbd->priv[minor].lock);
++	return ret;
+ }
+ 
+ /**
+@@ -462,26 +486,42 @@ ssize_t bbd_control_write(
+ {
+ 	struct bbd_device *bbd = filp->private_data;
+ 	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
++	ssize_t ret;
+ 
+-	/* get command string first */
+-	ssize_t len = bbd_common_write(filp, buf, size, ppos);
++	if (minor >= BBD_DEVICE_INDEX || size >= BBD_BUFF_SIZE)
++		return -EFAULT;
+ 
+-	if (len <= 0)
+-		return len;
++	/* Serialize write_buf access across copy_from_user and bbd_control. */
++	mutex_lock(&bbd->priv[minor].lock);
++	if (copy_from_user(bbd->priv[minor].write_buf, buf, size)) {
++		pr_err("failed to copy from user.\n");
++		ret = -EFAULT;
++		goto out;
++	}
++	bbd->priv[minor].write_buf[size] = '\0';
+ 
+-	/* Process received command string */
+-	return bbd_control(bbd, bbd->priv[minor].write_buf, len);
++#ifdef DEBUG_1HZ_STAT
++	bbd_update_stat(bbd, STAT_TX_LHD, size);
++#endif
++	ret = bbd_control(bbd, bbd->priv[minor].write_buf, size);
++out:
++	mutex_unlock(&bbd->priv[minor].lock);
++	return ret;
+ }
+ 
+ ssize_t bbd_patch_read(
+ 	struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+ {
+ 	ssize_t rd_size = size;
+-	size_t  offset = filp->f_pos;
++	size_t offset;
+ 	struct bbd_device *bbd = filp->private_data;
+ 	const unsigned char *curr_bbd_patch;
+ 	size_t bbd_patch_sz;
+ 
++	if (*ppos < 0)
++		return -EINVAL;
++	offset = *ppos;
++
+ 	if (bbd->legacy_patch) {
+ 		curr_bbd_patch = legacy_bbd_patch;
+ 		bbd_patch_sz = sizeof(legacy_bbd_patch);
+@@ -490,16 +530,16 @@ ssize_t bbd_patch_read(
+ 		bbd_patch_sz = sizeof(bbd_patch);
+ 	}
+ 
+-	if (offset >= bbd_patch_sz) {       /* signal EOF */
++	if (*ppos >= bbd_patch_sz) {       /* signal EOF */
+ 		*ppos = 0;
+ 		return 0;
+ 	}
+-	if (offset+size > bbd_patch_sz)
++	if (size > bbd_patch_sz - offset)
+ 		rd_size = bbd_patch_sz - offset;
+ 	if (copy_to_user(buf, curr_bbd_patch + offset, rd_size))
+ 		rd_size = -EFAULT;
+ 	else
+-		*ppos = filp->f_pos + rd_size;
++		*ppos = offset + rd_size;
+ 
+ 	return rd_size;
+ }
+@@ -636,7 +676,7 @@ static int bbd_resume(struct bbd_device *bbd)
+ {
+ #if IS_ENABLED(CONFIG_SENSORS_SSP)
+ 	/* Call SSP resume */
+-	if (pssp_driver->driver.pm && pssp_driver->driver.pm->suspend)
++	if (pssp_driver->driver.pm && pssp_driver->driver.pm->resume)
+ 		pssp_driver->driver.pm->resume(&dummy_spi.dev);
+ #endif
+ #ifdef DEBUG_1HZ_STAT
+@@ -745,8 +785,9 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 	/* Create class which is required for device_create() */
+ 	bbd->class = class_create("bbd");
+ 	if (IS_ERR(bbd->class)) {
+-		pr_err("failed to create class bbd\n");
+-		goto exit;
++		ret = PTR_ERR(bbd->class);
++		pr_err("failed to create class bbd, ret=%d\n", ret);
++		goto free_region;
+ 	}
+ 
+ 	/* Create BBD char devices */
+@@ -782,17 +823,16 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 		if (ret) {
+ 			pr_err("failed to cdev_add() \"%s\", ret=%d",
+ 					 bbd_dev_name[minor], ret);
+-			unregister_chrdev_region(bbd_cdev->devno, 1);
+ 			goto free_class;
+ 		}
+ 
+ 		/* Let it show in FS */
+ 		bbd_cdev->dev = device_create(bbd->class, NULL,
+ 				bbd_cdev->devno, bbd, "%s", bbd_dev_name[minor]);
+-		if (IS_ERR_OR_NULL(dev)) {
++		if (IS_ERR(bbd_cdev->dev)) {
++			ret = PTR_ERR(bbd_cdev->dev);
+ 			pr_err("failed to device_create() \"%s\", ret = %d",
+ 					bbd_dev_name[minor], ret);
+-			unregister_chrdev_region(bbd_cdev->devno, 1);
+ 			cdev_del(&bbd_cdev->cdev);
+ 			goto free_class;
+ 		}
+@@ -839,9 +879,10 @@ struct bbd_device *bbd_init(struct device *dev, bool legacy_patch)
+ 
+ 		device_destroy(bbd->class, devno);
+ 		cdev_del(cdev);
+-		unregister_chrdev_region(devno, 1);
+ 	}
+ 	class_destroy(bbd->class);
++free_region:
++	unregister_chrdev_region(bbd->dev_num, BBD_DEVICE_INDEX);
+ exit:
+ 	kvfree(bbd);
+ 	return NULL;
+diff --git a/google-modules/soc/gs/drivers/misc/gsc-spi.c b/google-modules/soc/gs/drivers/misc/gsc-spi.c
+index 1468d913e87e..a117c8512558 100644
+--- a/google-modules/soc/gs/drivers/misc/gsc-spi.c
++++ b/google-modules/soc/gs/drivers/misc/gsc-spi.c
+@@ -39,6 +39,7 @@ struct gsc_data {
+ 	wait_queue_head_t	waitq;
+ 	int			ctdl_rst;
+ 	atomic_t		users;
++	struct mutex		io_lock;
+ 	void			*tx_buf;
+ 	void			*rx_buf;
+ };
+@@ -133,6 +134,7 @@ static int gsc_tpm_datagram(struct gsc_data *gsc,
+ 	int gsc_fell_over = 0;
+ 
+ 	/* Lock the SPI bus until we're completely done */
++	mutex_lock(&gsc->io_lock);
+ 	spi_bus_lock(spi->controller);
+ 
+ 	/* Check whether GSC is awake (b/142475097) */
+@@ -214,6 +216,7 @@ static int gsc_tpm_datagram(struct gsc_data *gsc,
+ 
+ exit:
+ 	spi_bus_unlock(spi->controller);
++	mutex_unlock(&gsc->io_lock);
+ 
+ 	return ret;
+ }
+@@ -275,17 +278,23 @@ gsc_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
+ 	size_t len;
+ 	struct gsc_data *gsc = filp->private_data;
+ 
++	mutex_lock(&gsc->io_lock);
+ 	while (count) {
+ 		len = count > MAX_DATA_SIZE ? MAX_DATA_SIZE : count;
+ 		ret = spi_read(gsc->spi, gsc->rx_buf, len);
+-		if (ret)
++		if (ret) {
++			mutex_unlock(&gsc->io_lock);
+ 			return ret;
++		}
+ 		ret = copy_to_user(buf + c, gsc->rx_buf, len);
+-		if (ret)
++		if (ret) {
++			mutex_unlock(&gsc->io_lock);
+ 			return -EFAULT;
++		}
+ 		c += len;
+ 		count -= len;
+ 	}
++	mutex_unlock(&gsc->io_lock);
+ 
+ 	return c;
+ }
+@@ -299,17 +308,23 @@ gsc_write(struct file *filp, const char __user *buf,
+ 	size_t len;
+ 	struct gsc_data *gsc = filp->private_data;
+ 
++	mutex_lock(&gsc->io_lock);
+ 	while (count) {
+ 		len = count > MAX_DATA_SIZE ? MAX_DATA_SIZE : count;
+ 		ret = copy_from_user(gsc->tx_buf, buf + c, len);
+-		if (ret)
++		if (ret) {
++			mutex_unlock(&gsc->io_lock);
+ 			return -EFAULT;
++		}
+ 		ret = spi_write(gsc->spi, gsc->tx_buf, len);
+-		if (ret)
++		if (ret) {
++			mutex_unlock(&gsc->io_lock);
+ 			return ret;
++		}
+ 		c += len;
+ 		count -= len;
+ 	}
++	mutex_unlock(&gsc->io_lock);
+ 
+ 	return c;
+ }
+@@ -376,7 +391,8 @@ static irqreturn_t gsc_irq_handler(int irq, void *handle)
+ }
+ 
+ static int gsc_request_named_gpio(struct gsc_data *gsc,
+-				  const char *label, int *gpio)
++				  const char *label, int *gpio,
++				  unsigned long flags)
+ {
+ 	struct device *dev = &gsc->spi->dev;
+ 	struct device_node *np = dev->of_node;
+@@ -388,7 +404,7 @@ static int gsc_request_named_gpio(struct gsc_data *gsc,
+ 	}
+ 	*gpio = rc;
+ 
+-	rc = devm_gpio_request(dev, *gpio, label);
++	rc = devm_gpio_request_one(dev, *gpio, flags, label);
+ 	if (rc) {
+ 		dev_err(dev, "failed to request gpio %d\n", *gpio);
+ 		return rc;
+@@ -427,6 +443,7 @@ static int gsc_probe(struct spi_device *spi)
+ 		goto free_gsc;
+ 	}
+ 	init_waitqueue_head(&gsc->waitq);
++	mutex_init(&gsc->io_lock);
+ 	atomic_set(&gsc->users, 0);
+ 	gsc->spi = spi;
+ 	devt = MKDEV(MAJOR(gsc_devt), minor);
+@@ -435,7 +452,7 @@ static int gsc_probe(struct spi_device *spi)
+ 
+ 	/* setup ctdl_ap_irq  */
+ 	ret = gsc_request_named_gpio(gsc, "gsc,ctdl_ap_irq",
+-				     &gsc->ctdl_ap_irq);
++				     &gsc->ctdl_ap_irq, GPIOF_IN);
+ 	if (ret) {
+ 		dev_err(&spi->dev,
+ 			"gsc_request_named_gpio gsc,ctdl_ap_irq failed.\n");
+@@ -445,7 +462,7 @@ static int gsc_probe(struct spi_device *spi)
+ 	ret = devm_request_irq(&gsc->spi->dev,
+ 			       gpio_to_irq(gsc->ctdl_ap_irq),
+ 			       gsc_irq_handler,
+-			       IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++			       IRQF_TRIGGER_RISING,
+ 			       dev_name(&spi->dev),
+ 			       gsc);
+ 	if (ret) {
+@@ -458,15 +475,13 @@ static int gsc_probe(struct spi_device *spi)
+ 
+ 	/* setup ctdl_rst */
+ 	ret = gsc_request_named_gpio(gsc, "gsc,ctdl_rst",
+-				     &gsc->ctdl_rst);
++				     &gsc->ctdl_rst, GPIOF_OUT_INIT_LOW);
+ 	if (ret) {
+ 		dev_err(&spi->dev,
+ 			"gsc_request_named_gpio gsc,ctdl_rst failed.\n");
+ 		goto free_gsc;
+ 	}
+ 
+-	gpio_direction_output(gsc->ctdl_rst, 0);
+-
+ 	/* create the device */
+ 	dev = device_create(gsc_class, &spi->dev, devt, NULL,
+ 			    "gsc%u", minor);
+@@ -477,7 +492,7 @@ static int gsc_probe(struct spi_device *spi)
+ 
+ 	cdev_init(&gsc->cdev, &gsc_fops);
+ 	gsc->cdev.owner = THIS_MODULE;
+-	ret = cdev_add(&gsc->cdev, gsc_devt, 1);
++	ret = cdev_add(&gsc->cdev, gsc->devt, 1);
+ 	if (ret)
+ 		goto destroy_device;
+ 
+@@ -524,14 +539,14 @@ static int __init gsc_init(void)
+ 
+ 	gsc_class = class_create("gsc");
+ 	if (IS_ERR(gsc_class)) {
+-		unregister_chrdev_region(gsc_devt, 1);
++		unregister_chrdev_region(gsc_devt, GSC_MAX_DEVICES);
+ 		return PTR_ERR(gsc_class);
+ 	}
+ 
+ 	ret = spi_register_driver(&gsc_spi_driver);
+ 	if (ret < 0) {
+ 		class_destroy(gsc_class);
+-		unregister_chrdev_region(gsc_devt, 1);
++		unregister_chrdev_region(gsc_devt, GSC_MAX_DEVICES);
+ 	}
+ 
+ 	return ret;
+@@ -541,7 +556,7 @@ static void __exit gsc_exit(void)
+ {
+ 	spi_unregister_driver(&gsc_spi_driver);
+ 	class_destroy(gsc_class);
+-	unregister_chrdev_region(gsc_devt, 1);
++	unregister_chrdev_region(gsc_devt, GSC_MAX_DEVICES);
+ }
+ 
+ module_init(gsc_init);
+diff --git a/google-modules/soc/gs/drivers/misc/sscoredump/sscoredump.c b/google-modules/soc/gs/drivers/misc/sscoredump/sscoredump.c
+index a66fc3fb1143..975f0d3500cc 100644
+--- a/google-modules/soc/gs/drivers/misc/sscoredump/sscoredump.c
++++ b/google-modules/soc/gs/drivers/misc/sscoredump/sscoredump.c
+@@ -275,7 +275,7 @@ static void fill_elf##elf_type##_shdr(void *elf_addr, u32 shdr_offset,	\
+ 	shdr->sh_offset = sh_offset;					\
+ 	shdr->sh_size = CRASHINFO_REASON_SIZE;				\
+ 	shdr->sh_name = 11;						\
+-	strncpy((char *)(elf_addr + shdr->sh_offset),			\
++	strscpy_pad((char *)(elf_addr + shdr->sh_offset),			\
+ 		crash_info ? crash_info : "N/A", shdr->sh_size);	\
+ 	sh_offset += shdr->sh_size;					\
+ 	shdr++;								\
+@@ -374,7 +374,8 @@ static int fill_elf(struct sscd_segment *elf, struct sscd_segment *segs,
+ 
+ static void free_report(struct sscd_device *sdev)
+ {
+-	if (sdev->report_flags & SSCD_ELFHDR_MASK && sdev->nsegs > 1)
++	if ((sdev->report_flags & SSCD_ELFHDR_MASK) && sdev->segs &&
++	    sdev->nsegs > 1)
+ 		kfree(sdev->segs[1].addr);
+ 
+ 	kfree(sdev->segs);
+@@ -491,7 +492,7 @@ static int sscd_report(struct platform_device *pdev, struct sscd_segment *segs,
+ 	}
+ 
+ 	/* preserve crash info */
+-	strncpy(sdev->crash_hdr.crashinfo, crash_info,
++	strscpy_pad(sdev->crash_hdr.crashinfo, crash_info ? crash_info : "N/A",
+ 		sizeof(sdev->crash_hdr.crashinfo));
+ 
+ 	/* check if active reader exists */
+@@ -751,6 +752,11 @@ static int sscoredump_probe(struct platform_device *pdev)
+ 	struct sscd_device *sdev;
+ 	struct sscd_platform_data *pdata = dev_get_platdata(&pdev->dev);
+ 
++	if (!pdata) {
++		dev_err(&pdev->dev, "Platform data not supplied\n");
++		return -ENODEV;
++	}
++
+ 	sdev = kzalloc(sizeof(*sdev), GFP_KERNEL);
+ 	if (!sdev)
+ 		return -ENOMEM;
+@@ -767,7 +773,7 @@ static int sscoredump_probe(struct platform_device *pdev)
+ 	sdev->crash_hdr.header_size = sizeof(struct crashinfo_img_hdr);
+ 
+ 	/* initialize a new device of our class */
+-	minor = ida_simple_get(&sscd_ida, 0, SSCD_MAX_DEVS, GFP_KERNEL);
++	minor = ida_alloc_max(&sscd_ida, SSCD_MAX_DEVS - 1, GFP_KERNEL);
+ 	if (minor < 0) {
+ 		pr_err("unable to reserve dev_minor\n");
+ 		goto fail1;
+@@ -806,7 +812,7 @@ static int sscoredump_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ fail2:
+-	ida_simple_remove(&sscd_ida, minor);
++	ida_free(&sscd_ida, minor);
+ fail1:
+ 	kfree(sdev);
+ 
+@@ -818,9 +824,12 @@ static void sscoredump_remove(struct platform_device *pdev)
+ 	struct sscd_device *sdev = platform_get_drvdata(pdev);
+ 	int minor;
+ 
++	if (!sdev)
++		return;
++
+ 	dev_info(&sdev->dev, "remove");
+ 
+-	if (!sdev && atomic_read(&sdev->report_active))
++	if (atomic_read(&sdev->report_active))
+ 		return;
+ 
+ 	minor = MINOR(sdev->chrdev.dev);
+@@ -830,7 +839,7 @@ static void sscoredump_remove(struct platform_device *pdev)
+ 	mutex_unlock(&sscd_mutex);
+ 
+ 	cdev_device_del(&sdev->chrdev, &sdev->dev);
+-	ida_simple_remove(&sscd_ida, minor);
++	ida_free(&sscd_ida, minor);
+ 
+ 	put_device(&sdev->dev);
+ }
+diff --git a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c
+index 06888c383137..2bdecb5f75b3 100644
+--- a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c
++++ b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-exynos.c
+@@ -448,8 +448,8 @@ exynos_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
+ 				    struct exynos_irq_chip *irq_chip)
+ {
+ 	if (!drvdata->retention_ctrl || !drvdata->retention_ctrl->priv) {
+-		dev_warn(drvdata->dev,
+-			 "No retention data configured bank with external wakeup interrupt. Wake-up mask will not be set.\n");
++		dev_warn_once(drvdata->dev,
++			      "No retention data configured bank with external wakeup interrupt. Wake-up mask will not be set.\n");
+ 		return;
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.c b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.c
+index b05d0ee54459..efdd36307ce0 100644
+--- a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.c
++++ b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.c
+@@ -366,22 +366,26 @@ static int samsung_pinmux_get_groups(struct pinctrl_dev *pctldev,
+  * given a pin number that is local to a pin controller, find out the pin bank
+  * and the register base of the pin bank.
+  */
+-static void pin_to_reg_bank(struct samsung_pinctrl_drv_data *drvdata,
++static int pin_to_reg_bank(struct samsung_pinctrl_drv_data *drvdata,
+ 			unsigned pin, void __iomem **reg, u32 *offset,
+ 			struct samsung_pin_bank **bank)
+ {
+ 	struct samsung_pin_bank *b;
++	unsigned int i;
+ 
+ 	b = drvdata->pin_banks;
+ 
+-	while ((pin >= b->pin_base) &&
+-			((b->pin_base + b->nr_pins - 1) < pin))
+-		b++;
++	for (i = 0; i < drvdata->nr_banks; i++, b++) {
++		if (pin >= b->pin_base && pin < b->pin_base + b->nr_pins) {
++			*reg = b->pctl_base + b->pctl_offset;
++			*offset = pin - b->pin_base;
++			if (bank)
++				*bank = b;
++			return 0;
++		}
++	}
+ 
+-	*reg = b->pctl_base + b->pctl_offset;
+-	*offset = pin - b->pin_base;
+-	if (bank)
+-		*bank = b;
++	return -EINVAL;
+ }
+ 
+ /* enable or disable a pinmux function */
+@@ -401,8 +405,9 @@ static void samsung_pinmux_setup(struct pinctrl_dev *pctldev, unsigned selector,
+ 	func = &drvdata->pmx_functions[selector];
+ 	grp = &drvdata->pin_groups[group];
+ 
+-	pin_to_reg_bank(drvdata, grp->pins[0] - drvdata->pin_base,
+-			&reg, &pin_offset, &bank);
++	if (pin_to_reg_bank(drvdata, grp->pins[0] - drvdata->pin_base,
++			    &reg, &pin_offset, &bank))
++		return;
+ 	type = bank->type;
+ 	mask = (1 << type->fld_width[PINCFG_TYPE_FUNC]) - 1;
+ 	shift = pin_offset * type->fld_width[PINCFG_TYPE_FUNC];
+@@ -453,8 +458,9 @@ static int samsung_pinconf_rw(struct pinctrl_dev *pctldev, unsigned int pin,
+ 	unsigned long flags;
+ 
+ 	drvdata = pinctrl_dev_get_drvdata(pctldev);
+-	pin_to_reg_bank(drvdata, pin - drvdata->pin_base, &reg_base,
+-					&pin_offset, &bank);
++	if (pin_to_reg_bank(drvdata, pin - drvdata->pin_base, &reg_base,
++			    &pin_offset, &bank))
++		return -EINVAL;
+ 	type = bank->type;
+ 
+ 	if (cfg_type >= PINCFG_TYPE_NUM || !type->fld_width[cfg_type])
+@@ -467,6 +473,11 @@ static int samsung_pinconf_rw(struct pinctrl_dev *pctldev, unsigned int pin,
+ 
+ 	mask = (1 << width) - 1;
+ 	shift = pin_offset * width;
++	if (shift >= 32) {
++		/* Some banks have two config registers. */
++		shift -= 32;
++		reg_base += 4;
++	}
+ 	data = readl(reg_base + cfg_reg);
+ 
+ 	if (set) {
+@@ -515,12 +526,17 @@ static int samsung_pinconf_group_set(struct pinctrl_dev *pctldev,
+ 	struct samsung_pinctrl_drv_data *drvdata;
+ 	const unsigned int *pins;
+ 	unsigned int cnt;
++	int ret;
+ 
+ 	drvdata = pinctrl_dev_get_drvdata(pctldev);
+ 	pins = drvdata->pin_groups[group].pins;
+ 
+-	for (cnt = 0; cnt < drvdata->pin_groups[group].num_pins; cnt++)
+-		samsung_pinconf_set(pctldev, pins[cnt], configs, num_configs);
++	for (cnt = 0; cnt < drvdata->pin_groups[group].num_pins; cnt++) {
++		ret = samsung_pinconf_set(pctldev, pins[cnt], configs,
++					  num_configs);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -534,15 +550,14 @@ static int samsung_pinconf_group_get(struct pinctrl_dev *pctldev,
+ 
+ 	drvdata = pinctrl_dev_get_drvdata(pctldev);
+ 	pins = drvdata->pin_groups[group].pins;
+-	samsung_pinconf_get(pctldev, pins[0], config);
+-	return 0;
++	return samsung_pinconf_get(pctldev, pins[0], config);
+ }
+ 
+ #ifdef CONFIG_DEBUG_FS
+ /* GPIO register names */
+ static char *gpio_regs[] = {"CON", "DAT", "PUD", "DRV", "CON_PDN", "PUD_PDN"};
+ 
+-static void pin_to_reg_bank(struct samsung_pinctrl_drv_data *drvdata,
++static int pin_to_reg_bank(struct samsung_pinctrl_drv_data *drvdata,
+ 			unsigned int pin, void __iomem **reg, u32 *offset,
+ 			struct samsung_pin_bank **bank);
+ 
+@@ -590,8 +605,9 @@ static void samsung_pinconf_dbg_show(struct pinctrl_dev *pctldev,
+ 	if (!drvdata->resume)
+ 		return;
+ 
+-	pin_to_reg_bank(drvdata, pin - drvdata->pin_base, &reg_base,
+-					&pin_offset, &bank);
++	if (pin_to_reg_bank(drvdata, pin - drvdata->pin_base, &reg_base,
++			    &pin_offset, &bank))
++		return;
+ 
+ 	raw_spin_lock_irqsave(&bank->slock, flags);
+ 
+@@ -656,7 +672,7 @@ static void samsung_gpio_set_value(struct gpio_chip *gc,
+ }
+ 
+ /* gpiolib gpio_set callback function */
+-static void samsung_gpio_set(struct gpio_chip *gc, unsigned offset, int value)
++static int samsung_gpio_set(struct gpio_chip *gc, unsigned offset, int value)
+ {
+ 	struct samsung_pin_bank *bank = gpiochip_get_data(gc);
+ 	unsigned long flags;
+@@ -664,6 +680,7 @@ static void samsung_gpio_set(struct gpio_chip *gc, unsigned offset, int value)
+ 	raw_spin_lock_irqsave(&bank->slock, flags);
+ 	samsung_gpio_set_value(gc, offset, value);
+ 	raw_spin_unlock_irqrestore(&bank->slock, flags);
++	return 0;
+ }
+ 
+ /* gpiolib gpio_get callback function */
+@@ -715,6 +732,7 @@ static int samsung_gpio_set_direction(struct gpio_chip *gc,
+ 	if (!input)
+ 		data |= PIN_CON_FUNC_OUTPUT << shift;
+ 	writel(data, reg);
++	__assign_bit(offset, &bank->output_pins, !input);
+ 
+ 	return 0;
+ }
+@@ -748,6 +766,17 @@ static int samsung_gpio_direction_output(struct gpio_chip *gc, unsigned offset,
+ 	return ret;
+ }
+ 
++/* gpiolib gpio_get_direction callback function. */
++static int samsung_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
++{
++	struct samsung_pin_bank *bank = gpiochip_get_data(gc);
++
++	if (test_bit(offset, &bank->output_pins))
++		return GPIO_LINE_DIRECTION_OUT;
++
++	return GPIO_LINE_DIRECTION_IN;
++}
++
+ /*
+  * gpiolib gpio_to_irq callback function. Creates a mapping between a GPIO pin
+  * and a virtual IRQ, if not already present.
+@@ -993,7 +1022,8 @@ static int samsung_pinctrl_register(struct platform_device *pdev,
+ 	for (bank = 0; bank < drvdata->nr_banks; bank++) {
+ 		pin_bank = &drvdata->pin_banks[bank];
+ 		for (pin = 0; pin < pin_bank->nr_pins; pin++) {
+-			sprintf(pin_names, "%s-%d", pin_bank->name, pin);
++			snprintf(pin_names, PIN_NAME_LENGTH, "%s-%d",
++				 pin_bank->name, pin);
+ 			pdesc = pindesc + pin_bank->pin_base + pin;
+ 			pdesc->name = pin_names;
+ 			pin_names += PIN_NAME_LENGTH;
+@@ -1046,6 +1076,7 @@ static const struct gpio_chip samsung_gpiolib_chip = {
+ 	.get = samsung_gpio_get,
+ 	.direction_input = samsung_gpio_direction_input,
+ 	.direction_output = samsung_gpio_direction_output,
++	.get_direction = samsung_gpio_get_direction,
+ 	.to_irq = samsung_gpio_to_irq,
+ 	.owner = THIS_MODULE,
+ };
+@@ -1253,7 +1284,7 @@ static int samsung_pinctrl_probe(struct platform_device *pdev)
+ 
+ 	ret = platform_get_irq_optional(pdev, 0);
+ 	if (ret < 0 && ret != -ENXIO)
+-		return ret;
++		goto err_put_banks;
+ 	if (ret > 0)
+ 		drvdata->irq = ret;
+ 
+@@ -1414,7 +1445,7 @@ static void samsung_pinctrl_resume_dev(struct samsung_pinctrl_drv_data *drvdata)
+  *
+  * Save data for all banks across all devices.
+  */
+-static int samsung_pinctrl_suspend(void)
++static int samsung_pinctrl_suspend(void *data)
+ {
+ 	struct samsung_pinctrl_drv_data *drvdata;
+ 
+@@ -1430,7 +1461,7 @@ static int samsung_pinctrl_suspend(void)
+  *
+  * Restore data for all banks across all devices.
+  */
+-static void samsung_pinctrl_resume(void)
++static void samsung_pinctrl_resume(void *data)
+ {
+ 	struct samsung_pinctrl_drv_data *drvdata;
+ 
+@@ -1445,12 +1476,15 @@ u32 exynos_eint_to_pin_num(int eint)
+ 	struct samsung_pin_bank *pbank;
+ 	int i, offset = 0;
+ 
++	if (list_empty(&drvdata_list))
++		return 0;
++
+ 	drvdata = list_first_entry(&drvdata_list,
+ 			struct samsung_pinctrl_drv_data, node);
+ 
+ 	for (i = 0; i < drvdata->nr_banks; i++) {
+ 		pbank = &drvdata->pin_banks[i];
+-		if (!strncmp(pbank->name, "gpa0", strlen(pbank->name)))
++		if (!strcmp(pbank->name, "gpa0"))
+ 			break;
+ 
+ 		offset += pbank->nr_pins;
+@@ -1465,11 +1499,15 @@ EXPORT_SYMBOL(exynos_eint_to_pin_num);
+ #define samsung_pinctrl_resume		NULL
+ #endif
+ 
+-static struct syscore_ops samsung_pinctrl_syscore_ops = {
++static const struct syscore_ops samsung_pinctrl_syscore_ops = {
+ 	.suspend	= samsung_pinctrl_suspend,
+ 	.resume		= samsung_pinctrl_resume,
+ };
+ 
++static struct syscore samsung_pinctrl_syscore = {
++	.ops = &samsung_pinctrl_syscore_ops,
++};
++
+ static const struct of_device_id samsung_pinctrl_dt_match[] = {
+ #ifdef CONFIG_PINCTRL_EXYNOS_ARM
+ 	{ .compatible = "samsung,exynos3250-pinctrl",
+@@ -1529,20 +1567,26 @@ static struct platform_driver samsung_pinctrl_driver = {
+ 
+ static int __init samsung_pinctrl_drv_register(void)
+ {
++	int ret;
++
+ 	/*
+ 	 * Register syscore ops for save/restore of registers across suspend.
+ 	 * It's important to ensure that this driver is running at an earlier
+ 	 * initcall level than any arch-specific init calls that install syscore
+ 	 * ops that turn off pad retention (like exynos_pm_resume).
+ 	 */
+-	register_syscore_ops(&samsung_pinctrl_syscore_ops);
++	register_syscore(&samsung_pinctrl_syscore);
+ 
+-	return platform_driver_register(&samsung_pinctrl_driver);
++	ret = platform_driver_register(&samsung_pinctrl_driver);
++	if (ret)
++		unregister_syscore(&samsung_pinctrl_syscore);
++	return ret;
+ }
+ postcore_initcall(samsung_pinctrl_drv_register);
+ 
+ static void __exit samsung_pinctrl_drv_unregister(void)
+ {
++	unregister_syscore(&samsung_pinctrl_syscore);
+ 	platform_driver_unregister(&samsung_pinctrl_driver);
+ }
+ module_exit(samsung_pinctrl_drv_unregister);
+diff --git a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.h b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.h
+index 91069c43e595..1fcd08b8898c 100644
+--- a/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.h
++++ b/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-samsung.h
+@@ -191,6 +191,7 @@ struct samsung_pin_bank {
+ 	struct pinctrl_gpio_range grange;
+ 	struct exynos_irq_chip *irq_chip;
+ 	raw_spinlock_t slock;
++	unsigned long output_pins;
+ 
+ 	u32 pm_save[PINCFG_TYPE_NUM + 1]; /* +1 to handle double CON registers*/
+ };
+diff --git a/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51000.c b/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51000.c
+index 90ee78855acc..4df4aab5f197 100644
+--- a/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51000.c
++++ b/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51000.c
+@@ -148,10 +148,10 @@ static int slg51000_gpio_get(struct gpio_chip *chip, unsigned int offset)
+ 		return ret;
+ 	}
+ 
+-	return val;
++	return !!val;
+ }
+ 
+-static void slg51000_gpio_set(struct gpio_chip *chip, unsigned int offset,
++static int slg51000_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 			     int value)
+ {
+ 	int ret;
+@@ -178,7 +178,8 @@ static void slg51000_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 	default:
+ 		pr_err("Error: %s Unsupported GPIO offset %d\n",
+ 			__func__, offset);
+-		return;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	ret = regmap_write(data->regmap, addr, val);
+@@ -187,8 +188,10 @@ static void slg51000_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 			__func__, offset);
+ 	}
+ 
++out:
+ 	if (data->chip->exit_sw_test_mode)
+ 		data->chip->exit_sw_test_mode(data->regmap);
++	return ret;
+ }
+ 
+ static int slg51000_gpio_seq_get(struct gpio_chip *chip, unsigned int offset)
+@@ -204,10 +207,10 @@ static int slg51000_gpio_seq_get(struct gpio_chip *chip, unsigned int offset)
+ 		return ret;
+ 	}
+ 
+-	return val & slg51000_ctrl_bit_tbl[offset];
++	return !!(val & slg51000_ctrl_bit_tbl[offset]);
+ }
+ 
+-static void slg51000_gpio_seq_set(struct gpio_chip *chip, unsigned int offset,
++static int slg51000_gpio_seq_set(struct gpio_chip *chip, unsigned int offset,
+ 			     int value)
+ {
+ 	int ret;
+@@ -221,7 +224,7 @@ static void slg51000_gpio_seq_set(struct gpio_chip *chip, unsigned int offset,
+ 			__func__, offset);
+ 	}
+ 
+-	return;
++	return ret;
+ }
+ 
+ static int slg51000_generic_seq_get(struct gpio_chip *chip, unsigned int offset)
+@@ -237,10 +240,10 @@ static int slg51000_generic_seq_get(struct gpio_chip *chip, unsigned int offset)
+ 		return ret;
+ 	}
+ 
+-	return val & BIT(offset);
++	return !!(val & BIT(offset));
+ }
+ 
+-static void slg51000_generic_seq_set(struct gpio_chip *chip,
++static int slg51000_generic_seq_set(struct gpio_chip *chip,
+ 				unsigned int offset, int value)
+ {
+ 	int ret;
+@@ -254,7 +257,7 @@ static void slg51000_generic_seq_set(struct gpio_chip *chip,
+ 			__func__, offset);
+ 	}
+ 
+-	return;
++	return ret;
+ }
+ 
+ static int slg51000_gpio_direction_input(struct gpio_chip *chip,
+@@ -444,12 +447,18 @@ static int slg51000_pinconf_set(struct pinctrl_dev *pctldev,
+ 	return 0;
+ }
+ 
++static void slg51000_of_node_put(void *data)
++{
++	of_node_put(data);
++}
++
+ static int slg51000_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+ 	struct slg51000_pinctrl *slg51000_pctl;
+ 	struct pinctrl_dev *pctl;
+ 	struct device_node *dp;
++	struct device_node *pinctrl_np;
+ 	u32 ngpios;
+ 
+ 	slg51000_pctl = devm_kzalloc(&pdev->dev,
+@@ -501,18 +510,18 @@ static int slg51000_pinctrl_probe(struct platform_device *pdev)
+ 	slg51000_pctl->gc.request = gpiochip_generic_request;
+ 	slg51000_pctl->gc.free = gpiochip_generic_free;
+ 
+-	/* balance of_node_put() in of_find_node_by_name() */
+-	of_node_get(pdev->dev.parent->of_node);
+-	dp = of_find_node_by_name(pdev->dev.parent->of_node, pdev->name);
++	dp = of_get_child_by_name(pdev->dev.parent->of_node, pdev->name);
+ 	if (!dp) {
+ 		dev_err(&pdev->dev, "Failed to find %s DT node\n", pdev->name);
+ 		return -EINVAL;
+ 	}
+-	slg51000_pctl->gc.fwnode = of_node_to_fwnode(dp);
++	ret = devm_add_action_or_reset(&pdev->dev, slg51000_of_node_put, dp);
++	if (ret)
++		return ret;
++	slg51000_pctl->gc.fwnode = of_fwnode_handle(dp);
+ 	if (of_property_read_u32(dp, "ngpios", &ngpios)) {
+ 		dev_err(&pdev->dev, "Failed to get ngpios from %s DT node\n",
+ 			pdev->name);
+-		of_node_put(dp);
+ 		return -EINVAL;
+ 	}
+ 	slg51000_pctl->gc.ngpio = ngpios;
+@@ -556,6 +565,14 @@ static int slg51000_pinctrl_probe(struct platform_device *pdev)
+ 	slg51000_pctl->pctrl.owner = THIS_MODULE;
+ 	slg51000_pctl->pctrl.name = dev_name(&pdev->dev);
+ 
++	/* Bind pinctrl DT node so gpio-ranges can resolve this controller */
++	pinctrl_np = of_get_child_by_name(pdev->dev.parent->of_node,
++					  "slg51000_pinctrl");
++	if (pinctrl_np) {
++		platform_device_set_fwnode(pdev, of_fwnode_handle(pinctrl_np));
++		of_node_put(pinctrl_np);
++	}
++
+ 	ret = devm_pinctrl_register_and_init(&pdev->dev,
+ 		&slg51000_pctl->pctrl, slg51000_pctl, &pctl);
+ 	if (ret < 0) {
+diff --git a/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51002.c b/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51002.c
+index a28306fd53be..dc217379ada0 100644
+--- a/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51002.c
++++ b/google-modules/soc/gs/drivers/pinctrl/pinctrl-slg51002.c
+@@ -146,10 +146,10 @@ static int slg51002_gpio_get(struct gpio_chip *chip, unsigned int offset)
+ 		return ret;
+ 	}
+ 
+-	return val;
++	return !!val;
+ }
+ 
+-static void slg51002_gpio_set(struct gpio_chip *chip, unsigned int offset,
++static int slg51002_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 			     int value)
+ {
+ 	int ret;
+@@ -175,7 +175,8 @@ static void slg51002_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 		break;
+ 	default:
+ 		dev_err(data->chip->dev, "Unsupported GPIO offset %d\n", offset);
+-		return;
++		ret = -EINVAL;
++		goto out;
+ 	}
+ 
+ 	ret = regmap_write(data->regmap, addr, val);
+@@ -183,8 +184,10 @@ static void slg51002_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 		dev_err(data->chip->dev, "Failed on GPIO offset %d\n", offset);
+ 	}
+ 
++out:
+ 	if (data->chip->exit_sw_test_mode)
+ 		data->chip->exit_sw_test_mode(data->regmap);
++	return ret;
+ }
+ 
+ static int slg51002_gpio_seq_get(struct gpio_chip *chip, unsigned int offset)
+@@ -199,10 +202,10 @@ static int slg51002_gpio_seq_get(struct gpio_chip *chip, unsigned int offset)
+ 		return ret;
+ 	}
+ 
+-	return val & slg51002_ctrl_bit_tbl[offset];
++	return !!(val & slg51002_ctrl_bit_tbl[offset]);
+ }
+ 
+-static void slg51002_gpio_seq_set(struct gpio_chip *chip, unsigned int offset,
++static int slg51002_gpio_seq_set(struct gpio_chip *chip, unsigned int offset,
+ 			     int value)
+ {
+ 	int ret;
+@@ -215,7 +218,7 @@ static void slg51002_gpio_seq_set(struct gpio_chip *chip, unsigned int offset,
+ 		dev_err(data->chip->dev, "Failed on GPIO offset %d\n", offset);
+ 	}
+ 
+-	return;
++	return ret;
+ }
+ 
+ static int slg51002_generic_seq_get(struct gpio_chip *chip, unsigned int offset)
+@@ -230,10 +233,10 @@ static int slg51002_generic_seq_get(struct gpio_chip *chip, unsigned int offset)
+ 		return ret;
+ 	}
+ 
+-	return val & BIT(offset);
++	return !!(val & BIT(offset));
+ }
+ 
+-static void slg51002_generic_seq_set(struct gpio_chip *chip,
++static int slg51002_generic_seq_set(struct gpio_chip *chip,
+ 				unsigned int offset, int value)
+ {
+ 	int ret;
+@@ -246,7 +249,7 @@ static void slg51002_generic_seq_set(struct gpio_chip *chip,
+ 		dev_err(data->chip->dev, "Failed on GPIO offset %d\n", offset);
+ 	}
+ 
+-	return;
++	return ret;
+ }
+ 
+ static int slg51002_gpio_direction_input(struct gpio_chip *chip,
+@@ -433,12 +436,18 @@ static int slg51002_pinconf_set(struct pinctrl_dev *pctldev,
+ 	return 0;
+ }
+ 
++static void slg51002_of_node_put(void *data)
++{
++	of_node_put(data);
++}
++
+ static int slg51002_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+ 	struct slg51002_pinctrl *slg51002_pctl;
+ 	struct pinctrl_dev *pctl;
+ 	struct device_node *dp;
++	struct device_node *pinctrl_np;
+ 	u32 ngpios;
+ 
+ 	slg51002_pctl = devm_kzalloc(&pdev->dev,
+@@ -490,18 +499,18 @@ static int slg51002_pinctrl_probe(struct platform_device *pdev)
+ 	slg51002_pctl->gc.request = gpiochip_generic_request;
+ 	slg51002_pctl->gc.free = gpiochip_generic_free;
+ 
+-	/* balance of_node_put() in of_find_node_by_name() */
+-	of_node_get(pdev->dev.parent->of_node);
+-	dp = of_find_node_by_name(pdev->dev.parent->of_node, pdev->name);
++	dp = of_get_child_by_name(pdev->dev.parent->of_node, pdev->name);
+ 	if (!dp) {
+ 		dev_err(&pdev->dev, "Failed to find %s DT node\n", pdev->name);
+ 		return -EINVAL;
+ 	}
+-	slg51002_pctl->gc.fwnode = of_node_to_fwnode(dp);
++	ret = devm_add_action_or_reset(&pdev->dev, slg51002_of_node_put, dp);
++	if (ret)
++		return ret;
++	slg51002_pctl->gc.fwnode = of_fwnode_handle(dp);
+ 	if (of_property_read_u32(dp, "ngpios", &ngpios)) {
+ 		dev_err(&pdev->dev, "Failed to get ngpios from %s DT node\n",
+ 			pdev->name);
+-		of_node_put(dp);
+ 		return -EINVAL;
+ 	}
+ 	slg51002_pctl->gc.ngpio = ngpios;
+@@ -545,6 +554,14 @@ static int slg51002_pinctrl_probe(struct platform_device *pdev)
+ 	slg51002_pctl->pctrl.owner = THIS_MODULE;
+ 	slg51002_pctl->pctrl.name = dev_name(&pdev->dev);
+ 
++	/* Bind pinctrl DT node so gpio-ranges can resolve this controller */
++	pinctrl_np = of_get_child_by_name(pdev->dev.parent->of_node,
++					  "slg51002_pinctrl");
++	if (pinctrl_np) {
++		platform_device_set_fwnode(pdev, of_fwnode_handle(pinctrl_np));
++		of_node_put(pinctrl_np);
++	}
++
+ 	ret = devm_pinctrl_register_and_init(&pdev->dev,
+ 		&slg51002_pctl->pctrl, slg51002_pctl, &pctl);
+ 	if (ret < 0) {
+diff --git a/google-modules/soc/gs/drivers/power/reset/debug-reboot.c b/google-modules/soc/gs/drivers/power/reset/debug-reboot.c
+index 5e67ec25b727..3072cefdc00e 100644
+--- a/google-modules/soc/gs/drivers/power/reset/debug-reboot.c
++++ b/google-modules/soc/gs/drivers/power/reset/debug-reboot.c
+@@ -165,7 +165,7 @@ static void __exit debug_reboot_exit(void)
+ {
+ 	unregister_reboot_notifier(&debug_reboot_nb);
+ 
+-	del_timer_sync(&reboot_timer);
++	timer_delete_sync(&reboot_timer);
+ }
+ 
+ module_init(debug_reboot_init);
+diff --git a/google-modules/soc/gs/drivers/regulator/s2mpg12-regulator.c b/google-modules/soc/gs/drivers/regulator/s2mpg12-regulator.c
+index 486a6127d033..c2ae2f88431b 100644
+--- a/google-modules/soc/gs/drivers/regulator/s2mpg12-regulator.c
++++ b/google-modules/soc/gs/drivers/regulator/s2mpg12-regulator.c
+@@ -57,6 +57,9 @@ static int s2m_set_mode(struct regulator_dev *rdev, unsigned int mode)
+ 	int enable_mask = rdev->desc->enable_mask;
+ 	int enable_shift = 0;
+ 
++	if (!enable_mask)
++		return -EINVAL;
++
+ 	while (1) {
+ 		if (enable_mask & 0x1)
+ 			break;
+@@ -64,8 +67,10 @@ static int s2m_set_mode(struct regulator_dev *rdev, unsigned int mode)
+ 		enable_shift++;
+ 		enable_mask = enable_mask >> 1;
+ 
+-		if (enable_shift > 7)
++		if (enable_shift > 7) {
+ 			dev_err(s2mpg12->dev, "[%d]: error caculating enable_shift!\n", id);
++			return -EINVAL;
++		}
+ 	};
+ 
+ 	val = (mode << enable_shift) & rdev->desc->enable_mask;
+@@ -318,7 +323,7 @@ static int s2mpg12_pmic_dt_parse_pdata(struct s2mpg12_dev *iodev,
+ 	struct device_node *regulators_np __free(device_node) = NULL;
+ 	struct s2mpg12_regulator_data *rdata;
+ 	unsigned int i;
+-	int ret, len;
++	int ret, len, num_regulators = 0;
+ 	u32 val;
+ 	const u32 *p;
+ 
+@@ -365,7 +370,9 @@ static int s2mpg12_pmic_dt_parse_pdata(struct s2mpg12_dev *iodev,
+ 		 */
+ 		rdata->reg_node = of_node_get(reg_np);
+ 		rdata++;
++		num_regulators++;
+ 	}
++	pdata->num_regulators = num_regulators;
+ 
+ 	if (gpiod_count(iodev->dev, NULL) < 1) {
+ 		dev_err(iodev->dev, "could not find pmic gpios\n");
+@@ -706,6 +713,10 @@ int create_s2mpg12_pmic_sysfs(struct s2mpg12_pmic *s2mpg12)
+ 	s2mpg12->read_addr = 0;
+ 
+ 	s2mpg12_pmic = pmic_device_create(s2mpg12, "s2mpg12-pmic");
++	if (IS_ERR_OR_NULL(s2mpg12_pmic)) {
++		dev_err(s2mpg12->dev, "s2mpg12_sysfs: failed to create pmic device\n");
++		return s2mpg12_pmic ? PTR_ERR(s2mpg12_pmic) : -ENODEV;
++	}
+ 
+ 	err = device_create_file(s2mpg12_pmic, &dev_attr_s2mpg12_pmic_write);
+ 	if (err) {
+@@ -953,13 +964,25 @@ static int s2mpg12_pmic_probe(struct platform_device *pdev)
+ 				     sizeof(struct regulator_dev *) *
+ 					     S2MPG12_REGULATOR_MAX,
+ 				     GFP_KERNEL);
++	if (!s2mpg12->rdev) {
++		ret = -ENOMEM;
++		goto out_release_of_nodes;
++	}
+ 	s2mpg12->opmode =
+ 		devm_kzalloc(&pdev->dev,
+ 			     sizeof(unsigned int) * S2MPG12_REGULATOR_MAX,
+ 			     GFP_KERNEL);
++	if (!s2mpg12->opmode) {
++		ret = -ENOMEM;
++		goto out_release_of_nodes;
++	}
+ 	s2mpg12->buck_ocp_irq = devm_kzalloc(&pdev->dev,
+ 					     sizeof(int) * S2MPG12_BUCK_MAX,
+ 					     GFP_KERNEL);
++	if (!s2mpg12->buck_ocp_irq) {
++		ret = -ENOMEM;
++		goto out_release_of_nodes;
++	}
+ 
+ 	s2mpg12->iodev = iodev;
+ 	s2mpg12->i2c = iodev->pmic;
+diff --git a/google-modules/soc/gs/drivers/regulator/s2mpg13-regulator.c b/google-modules/soc/gs/drivers/regulator/s2mpg13-regulator.c
+index 41897c366769..a7b2d2f42a39 100644
+--- a/google-modules/soc/gs/drivers/regulator/s2mpg13-regulator.c
++++ b/google-modules/soc/gs/drivers/regulator/s2mpg13-regulator.c
+@@ -57,6 +57,9 @@ static int s2m_set_mode(struct regulator_dev *rdev, unsigned int mode)
+ 	int enable_mask = rdev->desc->enable_mask;
+ 	int enable_shift = 0;
+ 
++	if (!enable_mask)
++		return -EINVAL;
++
+ 	while (1) {
+ 		if (enable_mask & 0x1)
+ 			break;
+@@ -64,8 +67,10 @@ static int s2m_set_mode(struct regulator_dev *rdev, unsigned int mode)
+ 		enable_shift++;
+ 		enable_mask = enable_mask >> 1;
+ 
+-		if (enable_shift > 7)
++		if (enable_shift > 7) {
+ 			dev_err(s2mpg13->dev, "[%d]: error caculating enable_shift!\n", id);
++			return -EINVAL;
++		}
+ 	};
+ 
+ 	val = (mode << enable_shift) & rdev->desc->enable_mask;
+@@ -308,7 +313,7 @@ static int s2mpg13_pmic_dt_parse_pdata(struct s2mpg13_dev *iodev,
+ 	struct device_node *regulators_np __free(device_node) = NULL;
+ 	struct s2mpg13_regulator_data *rdata;
+ 	unsigned int i;
+-	int ret, len;
++	int ret, len, num_regulators = 0;
+ 	u32 val;
+ 	const u32 *p;
+ 
+@@ -355,7 +360,9 @@ static int s2mpg13_pmic_dt_parse_pdata(struct s2mpg13_dev *iodev,
+ 		 */
+ 		rdata->reg_node = of_node_get(reg_np);
+ 		rdata++;
++		num_regulators++;
+ 	}
++	pdata->num_regulators = num_regulators;
+ 
+ 	/* parse BUCK OCP Detection information */
+ 	of_property_read_u32(pmic_np, "buck_ocp_ctrl1", &pdata->buck_ocp_ctrl1);
+@@ -598,6 +605,10 @@ int create_s2mpg13_pmic_sysfs(struct s2mpg13_pmic *s2mpg13)
+ 	s2mpg13->read_addr = 0;
+ 
+ 	s2mpg13_pmic = pmic_device_create(s2mpg13, "s2mpg13-pmic");
++	if (IS_ERR_OR_NULL(s2mpg13_pmic)) {
++		dev_err(s2mpg13->dev, "s2mpg13_sysfs: failed to create pmic device\n");
++		return s2mpg13_pmic ? PTR_ERR(s2mpg13_pmic) : -ENODEV;
++	}
+ 
+ 	err = device_create_file(s2mpg13_pmic, &dev_attr_s2mpg13_pmic_write);
+ 	if (err) {
+diff --git a/google-modules/soc/gs/drivers/regulator/slg51000-regulator.c b/google-modules/soc/gs/drivers/regulator/slg51000-regulator.c
+index 3858dec438ef..70914d4f12d7 100644
+--- a/google-modules/soc/gs/drivers/regulator/slg51000-regulator.c
++++ b/google-modules/soc/gs/drivers/regulator/slg51000-regulator.c
+@@ -301,8 +301,9 @@ static void slg51000_work_func(struct work_struct *work)
+ 	for (i = 0; i < SLG51000_MAX_REGULATORS; i++) {
+ 		if (!(evt[i][R2] & SLG51000_IRQ_ILIM_FLAG_MASK) &&
+ 		    (evt[i][R0] & SLG51000_EVT_ILIM_FLAG_MASK)) {
+-			regulator_notifier_call_chain(chip->rdev[i],
+-					    REGULATOR_EVENT_OVER_CURRENT, NULL);
++			if (chip->rdev[i])
++				regulator_notifier_call_chain(chip->rdev[i],
++							      REGULATOR_EVENT_OVER_CURRENT, NULL);
+ 
+ 			if (evt[i][R1] & SLG51000_STA_ILIM_FLAG_MASK)
+ 				dev_warn(chip->dev,
+@@ -314,7 +315,8 @@ static void slg51000_work_func(struct work_struct *work)
+ 	    (evt[SLG51000_SCTL_EVT][R0] & SLG51000_EVT_HIGH_TEMP_WARN_MASK)) {
+ 		for (i = 0; i < SLG51000_MAX_REGULATORS; i++) {
+ 			if (!(evt[i][R1] & SLG51000_STA_ILIM_FLAG_MASK) &&
+-			    (evt[i][R1] & SLG51000_STA_VOUT_OK_FLAG_MASK)) {
++			    (evt[i][R1] & SLG51000_STA_VOUT_OK_FLAG_MASK) &&
++			    chip->rdev[i]) {
+ 				regulator_notifier_call_chain(chip->rdev[i],
+ 					       REGULATOR_EVENT_OVER_TEMP, NULL);
+ 			}
+@@ -353,22 +355,22 @@ static int slg51000_regulator_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	if (chip->chip_irq) {
+-		ret = devm_request_threaded_irq(
+-			chip->dev, chip->chip_irq, NULL, slg51000_irq_handler,
+-			(IRQF_TRIGGER_HIGH | IRQF_ONESHOT), "slg51000-irq",
+-			chip);
+-		if (ret != 0) {
+-			dev_err(chip->dev, "Failed to request IRQ: %d\n",
+-				chip->chip_irq);
+-			return ret;
+-		}
+-	} else
+-		dev_dbg(chip->dev, "No IRQ configured\n");
++	if (!chip->chip_irq)
++		return 0;
+ 
+ 	chip->slg51000_wq = create_workqueue("slg51000wq");
++	if (!chip->slg51000_wq)
++		return -ENOMEM;
+ 	INIT_WORK(&chip->slg51000_work, slg51000_work_func);
+ 
++	ret = request_threaded_irq(chip->chip_irq, NULL, slg51000_irq_handler,
++				   IRQF_TRIGGER_HIGH | IRQF_ONESHOT, "slg51000-irq", chip);
++	if (ret) {
++		destroy_workqueue(chip->slg51000_wq);
++		chip->slg51000_wq = NULL;
++		dev_err(chip->dev, "Failed to request IRQ %d: %d\n", chip->chip_irq, ret);
++	}
++
+ 	return ret;
+ }
+ 
+@@ -376,8 +378,12 @@ static void slg51000_regulator_remove(struct platform_device *pdev)
+ {
+ 	struct slg51000_dev *chip = dev_get_drvdata(pdev->dev.parent);
+ 
+-	flush_workqueue(chip->slg51000_wq);
++	if (!chip->slg51000_wq)
++		return;
++
++	free_irq(chip->chip_irq, chip);
+ 	destroy_workqueue(chip->slg51000_wq);
++	chip->slg51000_wq = NULL;
+ }
+ 
+ static const struct platform_device_id slg51000_regulator_id[] = {
+diff --git a/google-modules/soc/gs/drivers/regulator/slg51002-regulator.c b/google-modules/soc/gs/drivers/regulator/slg51002-regulator.c
+index 37c022d08319..971b7ea21d60 100644
+--- a/google-modules/soc/gs/drivers/regulator/slg51002-regulator.c
++++ b/google-modules/soc/gs/drivers/regulator/slg51002-regulator.c
+@@ -55,6 +55,9 @@ static int slg51002_get_status(struct regulator_dev *rdev)
+ 	if (!ret)
+ 		return REGULATOR_STATUS_OFF;
+ 
++	if (id < 0 || id >= ARRAY_SIZE(es_reg))
++		return -EINVAL;
++
+ 	ret = regmap_read(chip->regmap, es_reg[id].sreg, &status);
+ 	if (ret < 0) {
+ 		dev_err(chip->dev, "Failed to read status register(%d)\n", ret);
+@@ -355,24 +358,22 @@ static int slg51002_regulator_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	if (chip->chip_irq) {
+-		ret = devm_request_threaded_irq(
+-			chip->dev, chip->chip_irq, NULL, slg51002_irq_handler,
+-			(IRQF_TRIGGER_HIGH | IRQF_ONESHOT), "slg51002-irq",
+-			chip);
+-		if (ret != 0) {
+-			dev_err(chip->dev, "Failed to request IRQ: %d\n",
+-				chip->chip_irq);
+-			return ret;
+-		}
+-	} else
+-		dev_dbg(chip->dev, "No IRQ configured\n");
++	if (!chip->chip_irq)
++		return 0;
+ 
+ 	chip->slg51002_wq = create_workqueue("slg51002wq");
+ 	if (!chip->slg51002_wq)
+ 		return -ENOMEM;
+ 	INIT_WORK(&chip->slg51002_work, slg51002_work_func);
+ 
++	ret = request_threaded_irq(chip->chip_irq, NULL, slg51002_irq_handler,
++				   IRQF_TRIGGER_HIGH | IRQF_ONESHOT, "slg51002-irq", chip);
++	if (ret) {
++		destroy_workqueue(chip->slg51002_wq);
++		chip->slg51002_wq = NULL;
++		dev_err(chip->dev, "Failed to request IRQ %d: %d\n", chip->chip_irq, ret);
++	}
++
+ 	return ret;
+ }
+ 
+@@ -380,8 +381,12 @@ static void slg51002_regulator_remove(struct platform_device *pdev)
+ {
+ 	struct slg51002_dev *chip = dev_get_drvdata(pdev->dev.parent);
+ 
+-	flush_workqueue(chip->slg51002_wq);
++	if (!chip->slg51002_wq)
++		return;
++
++	free_irq(chip->chip_irq, chip);
+ 	destroy_workqueue(chip->slg51002_wq);
++	chip->slg51002_wq = NULL;
+ }
+ 
+ static const struct platform_device_id slg51002_regulator_id[] = {
+diff --git a/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c b/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c
+index 4c3c0a2938b3..21261859aa0d 100644
+--- a/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c
++++ b/google-modules/soc/gs/drivers/rtc/rtc-s2mpg12.c
+@@ -22,10 +22,12 @@
+ 
+ static void s2m_data_to_tm(u8 *data, struct rtc_time *tm)
+ {
++	u8 wday = data[RTC_WEEKDAY] & 0x7f;
++
+ 	tm->tm_sec = data[RTC_SEC] & 0x7f;
+ 	tm->tm_min = data[RTC_MIN] & 0x7f;
+ 	tm->tm_hour = data[RTC_HOUR] & 0x1f;
+-	tm->tm_wday = __fls(data[RTC_WEEKDAY] & 0x7f);
++	tm->tm_wday = wday ? __fls(wday) : 0;
+ 	tm->tm_mday = data[RTC_DATE] & 0x1f;
+ 	tm->tm_mon = (data[RTC_MONTH] & 0x0f) - 1;
+ 	tm->tm_year = (data[RTC_YEAR] & 0x7f) + 100;
+@@ -106,7 +108,7 @@ static int s2m_rtc_update(struct s2m_rtc_info *info, enum S2M_RTC_OP op)
+ 		dev_err(info->dev, "fail to write update reg(%d,%u)\n",
+ 			ret, data);
+ 	else
+-		usleep_range(1000, 1000);
++		usleep_range(1000, 1100);
+ 
+ 	return ret;
+ }
+@@ -647,6 +649,11 @@ static int s2m_rtc_probe(struct platform_device *pdev)
+ 	int irq_base;
+ 	int ret = 0;
+ 
++	if (!pdata) {
++		dev_err(&pdev->dev, "Platform data not supplied\n");
++		return -ENODEV;
++	}
++
+ 	info = devm_kzalloc(&pdev->dev, sizeof(struct s2m_rtc_info),
+ 			    GFP_KERNEL);
+ 
+@@ -756,7 +763,7 @@ static void s2m_rtc_shutdown(struct platform_device *pdev)
+ 	struct s2mpg12_platform_data *pdata =
+ 		dev_get_platdata(info->iodev->dev);
+ 
+-	if (info->wtsr_en || info->smpl_en || info->coldrst_en)
++	if (pdata && (info->wtsr_en || info->smpl_en || info->coldrst_en))
+ 		s2m_rtc_disable_wtsr_smpl(info, pdata);
+ 
+ 	if (system_state == SYSTEM_RESTART) {
+diff --git a/google-modules/soc/gs/drivers/spi/spi-s3c64xx.c b/google-modules/soc/gs/drivers/spi/spi-s3c64xx.c
+index b7b823c6857b..7e2860f15d13 100644
+--- a/google-modules/soc/gs/drivers/spi/spi-s3c64xx.c
++++ b/google-modules/soc/gs/drivers/spi/spi-s3c64xx.c
+@@ -118,7 +118,7 @@ static LIST_HEAD(drvdata_list);
+ 
+ #define S3C64XX_SPI_FBCLK_MSK			(3 << 0)
+ 
+-#define FIFO_LVL_MASK(i) ((i)->port_conf->fifo_lvl_mask[i->port_id])
++#define FIFO_LVL_MASK(i) ((i)->fifo_lvl_mask)
+ #define S3C64XX_SPI_ST_TX_DONE(v, i) (((v) & \
+ 				(1 << (i)->port_conf->tx_st_done)) ? 1 : 0)
+ #define TX_FIFO_LVL(v, i) (((v) >> 6) & FIFO_LVL_MASK(i))
+@@ -627,6 +627,23 @@ static void enable_datapath(struct s3c64xx_spi_driver_data *sdd,
+ 	writel(chcfg, regs + S3C64XX_SPI_CH_CFG);
+ }
+ 
++static inline void enable_cs_gpio(struct s3c64xx_spi_driver_data *sdd,
++				  struct spi_device *spi)
++{
++	struct s3c64xx_spi_csinfo *cs = spi->controller_data;
++
++	if (sdd->tgl_spi && sdd->tgl_spi != spi) {
++		if (spi_get_csgpiod(sdd->tgl_spi, 0))
++			gpiod_set_value_cansleep(spi_get_csgpiod(sdd->tgl_spi, 0), 0);
++	}
++
++	if (spi_get_csgpiod(spi, 0)) {
++		gpiod_set_value_cansleep(spi_get_csgpiod(spi, 0), 1);
++		if (cs->cs_delay)
++			udelay(cs->cs_delay);
++	}
++}
++
+ static inline void enable_cs(struct s3c64xx_spi_driver_data *sdd,
+ 			     struct spi_device *spi)
+ {
+@@ -636,8 +653,6 @@ static inline void enable_cs(struct s3c64xx_spi_driver_data *sdd,
+ 		if (sdd->tgl_spi != spi) { /* if last mssg on diff device */
+ 			/* Deselect the last toggled device */
+ 			cs = sdd->tgl_spi->controller_data;
+-			if (spi_get_csgpiod(spi, 0))
+-				gpiod_set_value(spi_get_csgpiod(spi, 0), 0);
+ 			/* Quiesce the signals */
+ 			writel(spi->mode & SPI_CS_HIGH ?
+ 				0 : S3C64XX_SPI_SLAVE_SIG_INACT,
+@@ -647,11 +662,6 @@ static inline void enable_cs(struct s3c64xx_spi_driver_data *sdd,
+ 	}
+ 
+ 	cs = spi->controller_data;
+-	if (spi_get_csgpiod(spi, 0)) {
+-		gpiod_set_value(spi_get_csgpiod(spi, 0), 1);
+-		if (cs->cs_delay)
+-			udelay(cs->cs_delay);
+-	}
+ 
+ 	if (cs->cs_mode == AUTO_CS_MODE) {
+ 		/* Set auto chip selection */
+@@ -675,6 +685,8 @@ static int wait_for_xfer(struct s3c64xx_spi_driver_data *sdd,
+ 	int ms;
+ 
+ 	/* millisecs to xfer 'len' bytes @ 'cur_speed' */
++	if (!sdd->cur_speed)
++		return -EINVAL;
+ 	ms = xfer->len * 8 * 1000 / sdd->cur_speed;
+ 	ms = (ms * 10) + 30; /* some tolerance */
+ 	ms = max(ms, 100); /* minimum timeout */
+@@ -688,6 +700,7 @@ static int wait_for_xfer(struct s3c64xx_spi_driver_data *sdd,
+ 		val = msecs_to_loops(ms);
+ 		do {
+ 			status = readl(regs + S3C64XX_SPI_STATUS);
++			cpu_relax();
+ 		} while (RX_FIFO_LVL(status, sdd) < xfer->len && --val);
+ 	}
+ 
+@@ -753,7 +766,7 @@ static inline void disable_cs(struct s3c64xx_spi_driver_data *sdd,
+ 		sdd->tgl_spi = NULL;
+ 
+ 	if (spi_get_csgpiod(spi, 0))
+-		gpiod_set_value(spi_get_csgpiod(spi, 0), 0);
++		gpiod_set_value_cansleep(spi_get_csgpiod(spi, 0), 0);
+ 
+ 	if (cs->cs_mode != AUTO_CS_MODE) {
+ 		/* Quiesce the signals */
+@@ -964,6 +977,8 @@ static int s3c64xx_spi_transfer_one_message(struct spi_controller *host,
+ 
+ 	if (!host->running) {
+ 		dev_err(&spi->dev, "Controller is in suspend state.\n");
++		msg->status = -EACCES;
++		spi_finalize_current_message(host);
+ 		return -EACCES;
+ 	}
+ 
+@@ -989,12 +1004,12 @@ static int s3c64xx_spi_transfer_one_message(struct spi_controller *host,
+ 		reinit_completion(&sdd->xfer_completion);
+ 
+ 		/* Only BPW and Speed may change across transfers */
+-		bpw = xfer->bits_per_word;
++		bpw = xfer->bits_per_word ? xfer->bits_per_word : spi->bits_per_word;
+ 		speed = xfer->speed_hz ? xfer->speed_hz : spi->max_speed_hz;
+ 
+-		if (xfer->len % (bpw / 8)) {
+-			dev_err(&spi->dev, "Xfer length(%u) not a multiple of word size(%u)\n",
+-				xfer->len, bpw / 8);
++		if (bpw < 8 || (xfer->len % (bpw / 8))) {
++			dev_err(&spi->dev, "Invalid bpw(%u) or xfer length(%u)\n",
++				bpw, xfer->len);
+ 			status = -EIO;
+ 			goto out;
+ 		}
+@@ -1048,6 +1063,8 @@ static int s3c64xx_spi_transfer_one_message(struct spi_controller *host,
+ 				use_dma = 1;
+ 		}
+ 
++		enable_cs_gpio(sdd, spi);
++
+ 		spin_lock_irqsave(&sdd->lock, flags);
+ 
+ 		/* Pending only which is to be done */
+@@ -1088,6 +1105,9 @@ static int s3c64xx_spi_transfer_one_message(struct spi_controller *host,
+ 				}
+ 			}
+ 
++			if (sci->dma_mode == DMA_MODE)
++				s3c64xx_spi_unmap_one_msg(sdd, msg, xfer);
++
+ 			s3c64xx_spi_dump_reg(sdd);
+ 			flush_fifo(sdd);
+ 
+@@ -1266,7 +1286,7 @@ static int s3c64xx_spi_setup(struct spi_device *spi)
+ 		dev_err(&spi->dev, "setup: %dbits/wrd not supported!\n",
+ 			spi->bits_per_word);
+ 		err = -EINVAL;
+-		goto setup_exit;
++		goto setup_exit_no_pm;
+ 	}
+ 
+ #ifdef CONFIG_PM
+@@ -1326,7 +1346,7 @@ static int s3c64xx_spi_setup(struct spi_device *spi)
+ 		 * b/181043058 for more details.
+ 		 */
+ 		if (spi_get_csgpiod(spi, 0))
+-			gpiod_set_raw_value(spi_get_csgpiod(spi, 0), 0);
++			gpiod_set_raw_value_cansleep(spi_get_csgpiod(spi, 0), 0);
+ 	}
+ 
+ #ifdef CONFIG_PM
+@@ -1345,6 +1365,10 @@ static int s3c64xx_spi_setup(struct spi_device *spi)
+ 	return 0;
+ 
+ setup_exit:
++#ifdef CONFIG_PM
++	pm_runtime_put_autosuspend(&sdd->pdev->dev);
++#endif
++setup_exit_no_pm:
+ 	/* setup() returns with device de-selected */
+ 	if (cs->cs_init_state) {
+ 		disable_cs(sdd, spi);
+@@ -1355,7 +1379,7 @@ static int s3c64xx_spi_setup(struct spi_device *spi)
+ 		 * b/181043058 for more details.
+ 		 */
+ 		if (spi_get_csgpiod(spi, 0))
+-			gpiod_set_raw_value(spi_get_csgpiod(spi, 0), 0);
++			gpiod_set_raw_value_cansleep(spi_get_csgpiod(spi, 0), 0);
+ 	}
+ 
+ 	spi_set_ctldata(spi, NULL);
+@@ -1555,7 +1579,6 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 	struct s3c64xx_spi_info *sci = dev_get_platdata(&pdev->dev);
+ 	struct spi_controller *host;
+ 	int ret, irq;
+-	char clk_name[16];
+ 	int fifosize;
+ 
+ 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
+@@ -1641,12 +1664,18 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 		pdev->id = ret;
+ 		sdd->port_id = ret;
+ 	} else {
++		if (pdev->id < 0) {
++			dev_err(&pdev->dev, "invalid port id %d\n", pdev->id);
++			ret = -EINVAL;
++			goto err0;
++		}
+ 		sdd->port_id = pdev->id;
+ 	}
+ 
+ 	if (sdd->port_id >= MAX_SPI_PORTS) {
+ 		dev_err(&pdev->dev, "the port %d exceeded MAX_SPI_PORTS(%d)\n",
+ 			sdd->port_id, MAX_SPI_PORTS);
++		ret = -EINVAL;
+ 		goto err0;
+ 	}
+ 
+@@ -1658,7 +1687,8 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 			if (!res) {
+ 				dev_err(&pdev->dev,
+ 					"Unable to get SPI tx dma resource\n");
+-				return -ENXIO;
++				ret = -ENXIO;
++				goto err0;
+ 			}
+ 			sdd->tx_dma.dmach = res->start;
+ 
+@@ -1666,7 +1696,8 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 			if (!res) {
+ 				dev_err(&pdev->dev,
+ 					"Unable to get SPI rx dma resource\n");
+-				return -ENXIO;
++				ret = -ENXIO;
++				goto err0;
+ 			}
+ 			sdd->rx_dma.dmach = res->start;
+ 		}
+@@ -1711,7 +1742,7 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 	sdd->src_clk = devm_clk_get(&pdev->dev, "ipclk_spi");
+ 	if (IS_ERR(sdd->src_clk)) {
+ 		dev_err(&pdev->dev,
+-			"Unable to acquire clock '%s'\n", clk_name);
++			"Unable to acquire clock 'ipclk_spi'\n");
+ 		ret = PTR_ERR(sdd->src_clk);
+ 		goto err2;
+ 	}
+@@ -1753,7 +1784,7 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	if (clk_prepare_enable(sdd->src_clk)) {
+-		dev_err(&pdev->dev, "Couldn't enable clock '%s'\n", clk_name);
++		dev_err(&pdev->dev, "Couldn't enable clock 'ipclk_spi'\n");
+ 		ret = -EBUSY;
+ 		goto err2;
+ 	}
+@@ -1773,13 +1804,11 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 		dev_err(&pdev->dev, "PORT %d fifosize is not specified\n",
+ 			sdd->port_id);
+ 		ret = -EINVAL;
+-		goto err3;
++		goto err_pm_put;
+ 	} else {
+-		sdd->port_conf->fifo_lvl_mask[sdd->port_id] =
+-			(fifosize << 1) - 1;
++		sdd->fifo_lvl_mask = (fifosize << 1) - 1;
+ 		dev_info(&pdev->dev, "PORT %d fifo_lvl_mask = 0x%x\n",
+-			 sdd->port_id,
+-				sdd->port_conf->fifo_lvl_mask[sdd->port_id]);
++			 sdd->port_id, sdd->fifo_lvl_mask);
+ 	}
+ 
+ 	exynos_usi_init(sdd);
+@@ -1795,7 +1824,7 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 	if (ret != 0) {
+ 		dev_err(&pdev->dev, "Failed to request IRQ %d: %d\n",
+ 			irq, ret);
+-		goto err3;
++		goto err_pm_put;
+ 	}
+ 
+ 	if (sci->secure_mode != SECURE_MODE)
+@@ -1810,9 +1839,10 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 	pm_runtime_put_sync(&pdev->dev);
+ #endif
+ 
+-	if (spi_register_controller(host)) {
+-		dev_err(&pdev->dev, "cannot register SPI host\n");
+-		ret = -EBUSY;
++	ret = spi_register_controller(host);
++	if (ret) {
++		if (ret != -EPROBE_DEFER)
++			dev_err(&pdev->dev, "cannot register SPI host (%d)\n", ret);
+ 		goto err3;
+ 	}
+ 
+@@ -1841,6 +1871,10 @@ static int s3c64xx_spi_probe(struct platform_device *pdev)
+ 
+ 	return 0;
+ 
++err_pm_put:
++#ifdef CONFIG_PM
++	pm_runtime_put_sync(&pdev->dev);
++#endif
+ err3:
+ #ifdef CONFIG_PM
+ 	pm_runtime_disable(&pdev->dev);
+@@ -1862,6 +1896,10 @@ static void s3c64xx_spi_remove(struct platform_device *pdev)
+ {
+ 	struct spi_controller *host = spi_controller_get(platform_get_drvdata(pdev));
+ 	struct s3c64xx_spi_driver_data *sdd = spi_controller_get_devdata(host);
++	struct s3c64xx_spi_info *sci = sdd->cntrlr_info;
++
++	device_remove_file(&pdev->dev, &dev_attr_spi_dbg);
++	list_del(&sci->node);
+ 
+ #ifdef CONFIG_PM
+ 	pm_runtime_disable(&pdev->dev);
+@@ -1871,9 +1909,15 @@ static void s3c64xx_spi_remove(struct platform_device *pdev)
+ 
+ 	writel(0, sdd->regs + S3C64XX_SPI_INT_EN);
+ 
++#ifdef CONFIG_PM
++	if (!pm_runtime_status_suspended(&pdev->dev)) {
++		clk_disable_unprepare(sdd->src_clk);
++		clk_disable_unprepare(sdd->clk);
++	}
++#else
+ 	clk_disable_unprepare(sdd->src_clk);
+-
+ 	clk_disable_unprepare(sdd->clk);
++#endif
+ 
+ #ifdef CONFIG_CPU_IDLE
+ 	exynos_update_ip_idle_status(sdd->idle_ip_index, 1);
+diff --git a/google-modules/soc/gs/drivers/tty/serial/exynos_tty.c b/google-modules/soc/gs/drivers/tty/serial/exynos_tty.c
+index e3f256e7f6aa..fc6bd617a42a 100644
+--- a/google-modules/soc/gs/drivers/tty/serial/exynos_tty.c
++++ b/google-modules/soc/gs/drivers/tty/serial/exynos_tty.c
+@@ -223,6 +223,9 @@ static void wr_reg(struct uart_port *port, int reg, int val)
+ 	case UPIO_MEM32:
+ 		writel_relaxed(val, portaddr(port, reg));
+ 		break;
++	default:
++		WARN_ON_ONCE(1);
++		break;
+ 	}
+ }
+ 
+@@ -502,6 +505,8 @@ uart_dbg_store(struct device *dev, struct device_attribute *attr,
+ 	struct exynos_uart_port *ourport;
+ 
+ 	ret = kstrtoint(buf, 0, &input_cmd);
++	if (ret)
++		return ret;
+ 
+ 	list_for_each_entry(ourport, &drvdata_list, node) {
+ 		if (&ourport->pdev->dev != dev)
+@@ -874,7 +879,7 @@ static void exynos_serial_throttle(struct uart_port *port)
+ 
+ 	uart_port_lock_irqsave(port, &flags);
+ 
+-	__set_bit(S3C64XX_UINTM_RXD, portaddrl(port, S3C64XX_UINTM));
++	exynos_set_bit(port, S3C64XX_UINTM_RXD, S3C64XX_UINTM);
+ 	wr_regl(port, S3C64XX_UINTP, S3C64XX_UINTM_RXD_MSK);
+ 
+ 	uart_port_unlock_irqrestore(port, flags);
+@@ -887,7 +892,7 @@ static void exynos_serial_unthrottle(struct uart_port *port)
+ 
+ 	uart_port_lock_irqsave(port, &flags);
+ 
+-	__clear_bit(S3C64XX_UINTM_RXD, portaddrl(port, S3C64XX_UINTM));
++	exynos_clear_bit(port, S3C64XX_UINTM_RXD, S3C64XX_UINTM);
+ 
+ 	uart_port_unlock_irqrestore(port, flags);
+ }
+@@ -941,7 +946,7 @@ static void exynos_serial_stop_rx(struct uart_port *port)
+ 		ourport->rx_enabled = 0;
+ 	}
+ 	if (dma && dma->rx_chan) {
+-		dmaengine_pause(dma->tx_chan);
++		dmaengine_pause(dma->rx_chan);
+ 		dma_status = dmaengine_tx_status(dma->rx_chan, dma->rx_cookie,
+ 						 &state);
+ 		if (dma_status == DMA_IN_PROGRESS || dma_status == DMA_PAUSED) {
+@@ -1645,9 +1650,9 @@ static int exynos_serial_startup(struct uart_port *port)
+ 	}
+ 
+ 	if (ourport->use_default_irq == 1)
+-		ret = devm_request_irq(port->dev, port->irq,
+-				       s3c64xx_serial_handle_irq, IRQF_SHARED,
+-				       exynos_serial_portname(port), ourport);
++		ret = request_irq(port->irq, s3c64xx_serial_handle_irq,
++				  IRQF_SHARED, exynos_serial_portname(port),
++				  ourport);
+ 	else
+ 		ret = request_threaded_irq(port->irq, NULL,
+ 					   s3c64xx_serial_handle_irq,
+@@ -1657,6 +1662,8 @@ static int exynos_serial_startup(struct uart_port *port)
+ 
+ 	if (ret) {
+ 		dev_err(port->dev, "cannot get irq %d\n", port->irq);
++		if (ourport->dma)
++			exynos_serial_release_dma(ourport);
+ 		return ret;
+ 	}
+ 
+@@ -2408,6 +2415,8 @@ static int exynos_serial_init_port(struct exynos_uart_port *ourport,
+ 	ret = clk_prepare_enable(ourport->clk);
+ 	if (ret) {
+ 		pr_err("uart: clock failed to prepare+enable: %d\n", ret);
++		if (ourport->separated_clk)
++			clk_disable_unprepare(ourport->separated_clk);
+ 		return ret;
+ 	}
+ 
+@@ -2585,6 +2594,12 @@ static int exynos_serial_probe(struct platform_device *pdev)
+ 			port_index = ret;
+ 		}
+ 	}
++	if (port_index < 0 || port_index >= CONFIG_SERIAL_EXYNOS_UARTS) {
++		dev_err(&pdev->dev,
++			"invalid port index %d (max %d)\n",
++			port_index, CONFIG_SERIAL_EXYNOS_UARTS);
++		return -EINVAL;
++	}
+ 	ourport = &exynos_serial_ports[port_index];
+ 
+ 	if (of_property_read_u32(dev->of_node, "samsung,usi-offset",
+@@ -2709,6 +2724,11 @@ static int exynos_serial_probe(struct platform_device *pdev)
+ 
+ 	if (!of_property_read_u32(pdev->dev.of_node, "samsung,fifo-size",
+ 				  &fifo_size)) {
++		if (fifo_size <= 0 || fifo_size > 256) {
++			dev_err(&pdev->dev, "invalid FIFO size %d (UART%d)\n",
++				fifo_size, port_index);
++			return -EINVAL;
++		}
+ 		ourport->port.fifosize = fifo_size;
+ 		ourport->info->fifosize = fifo_size;
+ 	} else {
+@@ -2821,20 +2841,31 @@ static int exynos_serial_probe(struct platform_device *pdev)
+ static void exynos_serial_remove(struct platform_device *dev)
+ {
+ 	struct uart_port *port = exynos_dev_to_port(&dev->dev);
++	struct exynos_uart_port *ourport;
+ 
+-	struct exynos_uart_port *ourport = to_ourport(port);
++	if (!port)
++		return;
+ 
+-	if (ourport->uart_logging && !IS_ERR_OR_NULL(ourport->log)) {
+-		logbuffer_unregister(ourport->log);
++	ourport = to_ourport(port);
++
++	device_remove_file(&dev->dev, &dev_attr_uart_dbg);
++
++	if (ourport->uart_panic_log) {
++		atomic_notifier_chain_unregister(&panic_notifier_list,
++						 &exynos_uart_panic_block);
++		if (panic_port == ourport)
++			panic_port = NULL;
+ 	}
+ 
+-	if (port) {
+-		if (ourport->uart_logging == 1)
+-			kfree(ourport->uart_local_buf.buffer);
+-		uart_remove_one_port(&exynos_uart_drv, port);
++	list_del(&ourport->node);
++
++	if (ourport->uart_logging && !IS_ERR_OR_NULL(ourport->log)) {
++		logbuffer_unregister(ourport->log);
+ 	}
+ 
+-	uart_unregister_driver(&exynos_uart_drv);
++	if (ourport->uart_logging == 1)
++		kfree(ourport->uart_local_buf.buffer);
++	uart_remove_one_port(&exynos_uart_drv, port);
+ }
+ 
+ /* UART power management code */
+@@ -2931,8 +2962,8 @@ static int exynos_serial_resume(struct device *dev)
+ 		if ((ourport->dbg_uart_ch) && (!console_suspend_enabled)) {
+ 			exynos_serial_resetport(port,
+ 					exynos_port_to_cfg(port));
+-			__clear_bit(S3C64XX_UINTM_RXD,
+-					portaddrl(port, S3C64XX_UINTM));
++			exynos_clear_bit(port, S3C64XX_UINTM_RXD,
++					 S3C64XX_UINTM);
+ 		}
+ 
+ 		if (ourport->rts_control || ourport->rts_alive_control)
+@@ -3242,7 +3273,7 @@ MODULE_DEVICE_TABLE(of, exynos_uart_dt_match);
+ 
+ static struct platform_driver exynos_serial_driver = {
+ 	.probe		= exynos_serial_probe,
+-	.remove_new	= exynos_serial_remove,
++	.remove	= exynos_serial_remove,
+ 	.id_table	= exynos_serial_driver_ids,
+ 	.driver		= {
+ 		.name	= "exynos-uart",
+diff --git a/google-modules/soc/gs/drivers/watchdog/s3c2410_wdt.c b/google-modules/soc/gs/drivers/watchdog/s3c2410_wdt.c
+index d88204f7468c..894f900b031c 100644
+--- a/google-modules/soc/gs/drivers/watchdog/s3c2410_wdt.c
++++ b/google-modules/soc/gs/drivers/watchdog/s3c2410_wdt.c
+@@ -403,9 +403,13 @@ MODULE_DEVICE_TABLE(platform, s3c2410_wdt_ids);
+ static inline unsigned int s3c2410wdt_max_timeout(struct clk *clock)
+ {
+ 	unsigned long freq = clk_get_rate(clock);
++	unsigned long denom = freq / (S3C2410_WTCON_PRESCALE_MAX + 1)
++				   / S3C2410_WTCON_MAXDIV;
+ 
+-	return S3C2410_WTCNT_MAXCNT / (freq / (S3C2410_WTCON_PRESCALE_MAX + 1)
+-				       / S3C2410_WTCON_MAXDIV);
++	if (!denom)
++		return 0;
++
++	return S3C2410_WTCNT_MAXCNT / denom;
+ }
+ 
+ static inline struct s3c2410_wdt *freq_to_wdt(struct notifier_block *nb)
+@@ -701,8 +705,11 @@ void s3c2410wdt_print_schedstat(const char *loglvl)
+ 		print_wd_owner(s3c_wdt[BIG_CLUSTER], loglvl);
+ 
+ 	if (!wdt || !wdt->schedstat) {
+-		dev_err(wdt->dev, "schedstat is invalid: %s not found",
+-				wdt ? "little-wdt.schedstat" : "little-wdt");
++		if (wdt && wdt->dev)
++			dev_err(wdt->dev,
++				"schedstat is invalid: little-wdt.schedstat not found");
++		else
++			pr_err("schedstat is invalid: little-wdt not found\n");
+ 		return;
+ 	}
+ 
+@@ -841,7 +848,7 @@ static int s3c2410wdt_set_heartbeat(struct watchdog_device *wdd,
+ 	unsigned int divisor = 1;
+ 	unsigned long wtcon, wtmincnt;
+ 
+-	if (timeout < 1)
++	if (timeout < 1 || !freq)
+ 		return -EINVAL;
+ 
+ 	freq = DIV_ROUND_UP(freq, 128);
+@@ -1242,8 +1249,10 @@ static int s3c2410wdt_panic_handler(struct notifier_block *nb,
+ 		return -ENODEV;
+ 
+ 	timeout = wdt->wdt_device.timeout;
+-	for (i = 0; i < MAX_WATCHDOG_CLUSTER_CNT; i++)
+-		s3c_wdt[i]->in_panic = 1;
++	for (i = 0; i < MAX_WATCHDOG_CLUSTER_CNT; i++) {
++		if (s3c_wdt[i])
++			s3c_wdt[i]->in_panic = 1;
++	}
+ 
+ 	/* We assumed that num_online_cpus() > 1 status is abnormal */
+ 	if (num_online_cpus() > 1)
+@@ -1445,7 +1454,7 @@ static int s3c2410wdt_dev_resume(struct device *dev)
+ static SIMPLE_DEV_PM_OPS(s3c_wdt_pm_ops, s3c2410wdt_dev_suspend, s3c2410wdt_dev_resume);
+ 
+ #ifdef CONFIG_PM
+-static int s3c2410wdt_syscore_suspend(void)
++static int s3c2410wdt_syscore_suspend(void *data)
+ {
+ 	struct s3c2410_wdt *wdt = s3c_wdt[LITTLE_CLUSTER];
+ 
+@@ -1461,7 +1470,7 @@ static int s3c2410wdt_syscore_suspend(void)
+ 	return 0;
+ }
+ 
+-static void s3c2410wdt_syscore_resume(void)
++static void s3c2410wdt_syscore_resume(void *data)
+ {
+ 	int ret;
+ 	unsigned int val;
+@@ -1515,11 +1524,15 @@ static void s3c2410wdt_syscore_resume(void)
+ #define s3c2410_wdt_syscore_resume		NULL
+ #endif
+ 
+-static struct syscore_ops s3c2410wdt_syscore_ops = {
++static const struct syscore_ops s3c2410wdt_syscore_ops = {
+ 	.suspend	= s3c2410wdt_syscore_suspend,
+ 	.resume		= s3c2410wdt_syscore_resume,
+ };
+ 
++static struct syscore s3c2410wdt_syscore = {
++	.ops = &s3c2410wdt_syscore_ops,
++};
++
+ static int s3c2410wdt_pm_notifier(struct notifier_block *notifier,
+ 				  unsigned long pm_event, void *v)
+ {
+@@ -1619,7 +1632,7 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
+ 		ret = regmap_read(wdt->pmureg, wdt->drv_data->mask_reset_reg, &mask_reset_reg_val);
+ 		if (ret) {
+ 			dev_err(wdt->dev, "Couldn't get MASK_WDT_RESET register\n");
+-			return PTR_ERR(wdt->pmureg);
++			return ret;
+ 		}
+ 
+ 		dev_info(wdt->dev, "MASK_WDT_RESET reg val: %x\n", mask_reset_reg_val);
+@@ -1629,7 +1642,7 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
+ 		ret = regmap_read(wdt->pmureg, wdt->drv_data->disable_reg, &disable_reg_val);
+ 		if (ret) {
+ 			dev_err(wdt->dev, "Couldn't get DISABLE_WDT register\n");
+-			return PTR_ERR(wdt->pmureg);
++			return ret;
+ 		}
+ 
+ 		dev_info(wdt->dev, "DISABLE_WDT reg val: %x\n", disable_reg_val);
+@@ -1639,7 +1652,7 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
+ 		ret = regmap_read(wdt->pmureg, wdt->drv_data->noncpu_int_en, &noncpu_int_reg_val);
+ 		if (ret) {
+ 			dev_err(wdt->dev, "Couldn't get NONCPU_INT_EN register\n");
+-			return PTR_ERR(wdt->pmureg);
++			return ret;
+ 		}
+ 
+ 		dev_info(wdt->dev, "NONCPU_INT_EN reg val: %x\n", noncpu_int_reg_val);
+@@ -1740,7 +1753,7 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
+ 		ret = wdt->drv_data->auto_disable_func(wdt, false);
+ 		if (ret < 0) {
+ 			dev_info(wdt->dev, "automatic_disable fail");
+-			return 0;
++			goto err_unregister;
+ 		}
+ 	}
+ 
+@@ -1763,6 +1776,7 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
+ 		wdt->schedstat = alloc_percpu(struct schedstat);
+ 		if (!wdt->schedstat) {
+ 			dev_err(dev, "cannot alloc percpu schedstat\n");
++			ret = -ENOMEM;
+ 			goto err_unregister;
+ 		}
+ 		WARN_ON(register_trace_android_vh_scheduler_tick(vh_scheduler_tick, wdt));
+@@ -1789,7 +1803,7 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
+ 
+ 	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+ 	if (cluster_index == LITTLE_CLUSTER) {
+-		register_syscore_ops(&s3c2410wdt_syscore_ops);
++		register_syscore(&s3c2410wdt_syscore);
+ 
+ 		/* register panic handler for watchdog reset */
+ 		wdt_block.nb_panic_block.notifier_call = s3c2410wdt_panic_handler;
+@@ -1823,7 +1837,8 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+  err_unregister:
+-	watchdog_unregister_device(&wdt->wdt_device);
++	if (wdt->cluster == LITTLE_CLUSTER)
++		watchdog_unregister_device(&wdt->wdt_device);
+ 
+  err_cpufreq:
+ 	s3c2410wdt_cpufreq_deregister(wdt);
+@@ -1840,22 +1855,33 @@ static void s3c2410wdt_remove(struct platform_device *dev)
+ {
+ 	struct s3c2410_wdt *wdt = platform_get_drvdata(dev);
+ 
+-	if (wdt->drv_data->pmu_reset_func &&
+-	    wdt->drv_data->pmu_reset_func(wdt, true) < 0)
+-		return;
++	if (wdt->cluster == LITTLE_CLUSTER) {
++		unregister_pm_notifier(&s3c2410wdt_pm_nb);
++		atomic_notifier_chain_unregister(&panic_notifier_list,
++						 &wdt_block.nb_panic_block);
++		wdt_block.wdt = NULL;
++		unregister_syscore(&s3c2410wdt_syscore);
++		unregister_trace_android_vh_scheduler_tick(vh_scheduler_tick, wdt);
++	}
+ 
+-	watchdog_unregister_device(&wdt->wdt_device);
++	if (wdt->drv_data->pmu_reset_func)
++		wdt->drv_data->pmu_reset_func(wdt, true);
++
++	if (wdt->cluster == LITTLE_CLUSTER)
++		watchdog_unregister_device(&wdt->wdt_device);
+ 
+ 	s3c2410wdt_cpufreq_deregister(wdt);
+ 
+-	clk_disable_unprepare(wdt->rate_clock);
++	clk_disable_unprepare(wdt->gate_clock);
+ 	wdt->rate_clock = NULL;
+ 	wdt->gate_clock = NULL;
+ 
+-	unregister_pm_notifier(&s3c2410wdt_pm_nb);
+-
+-	if (wdt->schedstat)
++	if (wdt->schedstat) {
+ 		free_percpu(wdt->schedstat);
++		wdt->schedstat = NULL;
++	}
++
++	s3c_wdt[wdt->cluster] = NULL;
+ }
+ 
+ static void s3c2410wdt_shutdown(struct platform_device *dev)

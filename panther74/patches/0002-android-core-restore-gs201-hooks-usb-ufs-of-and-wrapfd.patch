@@ -1,0 +1,438 @@
+From b4d96a09a408fb8e5ae6c35f65c76a65796007be Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:37 +0700
+Subject: [PATCH] android: restore GS201 core hooks, USB/UFS/OF support, and
+ 7.4 wrapfd
+
+Restore GS201 vendor hooks, debug-monitor traps, clock trace events,
+USB AoC bypass and TCPM partner capabilities, UFS reserved command check,
+OF platform naming for ACPM/TMU, genksyms tracepoint declarations,
+Linux 7.4 mman and Rust wrapfd compatibility, and higher mailbox TX queue.
+---
+ arch/arm64/kernel/debug-monitors.c    |  5 +++++
+ drivers/android/vendor_hooks.c        |  4 ++++
+ drivers/android/wrapfd/rust_wrapfd.rs | 10 +++++----
+ drivers/android/wrapfd/wrap.rs        |  2 +-
+ drivers/cpufreq/freq_table.c          |  1 +
+ drivers/mailbox/mailbox.c             |  2 +-
+ drivers/of/platform.c                 | 22 +++++++++++++++++++-
+ drivers/ufs/core/ufshcd-priv.h        |  1 +
+ drivers/usb/core/driver.c             | 11 ++++++++++
+ drivers/usb/host/xhci-ring.c          |  1 +
+ drivers/usb/typec/tcpm/tcpm.c         | 18 ++++++++++++++++
+ include/linux/mailbox_controller.h    |  2 +-
+ include/linux/mman.h                  |  4 ++--
+ include/linux/usb/tcpm.h              |  1 +
+ include/trace/events/power.h          | 22 ++++++++++++++++++++
+ include/trace/hooks/traps.h           |  4 ++++
+ include/trace/hooks/usb.h             | 30 +++++++++++++++++++++++++++
+ kernel/trace/power-traces.c           |  1 +
+ net/ipv4/inet_connection_sock.c       |  1 +
+ 19 files changed, 132 insertions(+), 10 deletions(-)
+ create mode 100644 include/trace/hooks/usb.h
+
+diff --git a/arch/arm64/kernel/debug-monitors.c b/arch/arm64/kernel/debug-monitors.c
+index e271fbac5f82..94b299746c7a 100644
+--- a/arch/arm64/kernel/debug-monitors.c
++++ b/arch/arm64/kernel/debug-monitors.c
+@@ -17,6 +17,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/sched/task_stack.h>
+ 
++#include <trace/hooks/traps.h>
+ #include <asm/cpufeature.h>
+ #include <asm/cputype.h>
+ #include <asm/daifflags.h>
+@@ -263,6 +264,10 @@ void do_el1_brk64(unsigned long esr, struct pt_regs *regs)
+ 	if (call_el1_break_hook(regs, esr) == DBG_HOOK_HANDLED)
+ 		return;
+ 
++	/* GS201 firmware enters the lockup dump path with BRK 0x801. */
++	if (IS_ENABLED(CONFIG_HARDLOCKUP_DEBUG) && esr_brk_comment(esr) == 0x801)
++		trace_android_rvh_gs201_hardlockup(regs);
++
+ 	die("Oops - BRK", regs, esr);
+ }
+ NOKPROBE_SYMBOL(do_el1_brk64);
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index 922fc8549cae..5233b93a7dec 100644
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -58,6 +58,7 @@
+ #include <trace/hooks/topology.h>
+ #include <trace/hooks/traps.h>
+ #include <trace/hooks/ufshcd.h>
++#include <trace/hooks/usb.h>
+ #include <trace/hooks/vmscan.h>
+ #include <trace/hooks/wqlockup.h>
+ /* keep-sorted end */
+@@ -95,6 +96,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_gh_vcpu_release);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_gh_vcpu_run_return);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_gh_vm_release);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_gic_v3_set_affinity);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_gs201_hardlockup);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_handle_bad_stack);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_hw_protection_shutdown);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_io_schedule_prepare);
+@@ -124,6 +126,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_show_max_freq);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_submit_bio_post);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_submit_bio_pre);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_ufs_reprogram_all_keys);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_usb_dev_suspend);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_allow_domain_state);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_alter_futex_plist_add);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_alter_mutex_list_add);
+@@ -277,6 +280,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_ufs_update_sysfs);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_ufs_wait_for_uic_cmd);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_update_uid_stats);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_uplink_send_msg);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_usb_dev_resume);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_use_amu_fie);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_watchdog_timer_softlockup);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_watermark_fast_ok);
+diff --git a/drivers/android/wrapfd/rust_wrapfd.rs b/drivers/android/wrapfd/rust_wrapfd.rs
+index 567e28365f64..2aa62ae6a523 100644
+--- a/drivers/android/wrapfd/rust_wrapfd.rs
++++ b/drivers/android/wrapfd/rust_wrapfd.rs
+@@ -44,11 +44,13 @@ fn init(_module: &'static ThisModule) -> impl PinInit<Self, Error> {
+             name: kernel::c_str!("wrapfd"),
+         };
+ 
++        // SAFETY: The pinned module owns the registration until module teardown,
++        // when dropping the field deregisters the device.
++        let registration = unsafe {
++            kernel::miscdevice::MiscDeviceRegistration::register(options, Ok(WrapFdDevice))
++        };
+         try_pin_init!(Self {
+-            miscdev <- kernel::miscdevice::MiscDeviceRegistration::register(
+-                options,
+-                Ok(WrapFdDevice),
+-            ),
++            miscdev <- registration,
+         })
+     }
+ }
+diff --git a/drivers/android/wrapfd/wrap.rs b/drivers/android/wrapfd/wrap.rs
+index 57f75a344b23..d630f1cf00cb 100644
+--- a/drivers/android/wrapfd/wrap.rs
++++ b/drivers/android/wrapfd/wrap.rs
+@@ -1113,7 +1113,7 @@ fn with_wrap_helper(file: *mut bindings::file, f: impl FnOnce(&Wrap) -> Result)
+         // SAFETY: We've acquired an extra reference in `wrapfd_get_mappable` that we now no
+         // longer need. We retain our own reference to `content.dmabuf` through ARef<>.
+         unsafe {
+-            <DmaBuf as AlwaysRefCounted>::dec_ref(NonNull::from_ref(&content.dmabuf));
++            <DmaBuf as AlwaysRefCounted>::dec_ref(NonNull::from(&*content.dmabuf));
+         }
+         guard.num_mappable_refs -= 1;
+         guard.generate_event(uapi::WRAPFD_EVENT_UNMAP);
+diff --git a/drivers/cpufreq/freq_table.c b/drivers/cpufreq/freq_table.c
+index d8b4a9661224..c5f79e1c7669 100644
+--- a/drivers/cpufreq/freq_table.c
++++ b/drivers/cpufreq/freq_table.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/cpufreq.h>
+ #include <linux/module.h>
++#include <linux/tracepoint.h>
+ #include <trace/hooks/cpufreq.h>
+ 
+ /*********************************************************************
+diff --git a/drivers/mailbox/mailbox.c b/drivers/mailbox/mailbox.c
+index efacd24a085d..43244654109c 100644
+--- a/drivers/mailbox/mailbox.c
++++ b/drivers/mailbox/mailbox.c
+@@ -280,7 +280,7 @@ int mbox_send_message(struct mbox_chan *chan, void *mssg)
+ 
+ 	t = add_to_rbuf(chan, mssg);
+ 	if (t < 0) {
+-		dev_err(chan->mbox->dev, "Try increasing MBOX_TX_QUEUE_LEN\n");
++		dev_err_ratelimited(chan->mbox->dev, "Try increasing MBOX_TX_QUEUE_LEN\n");
+ 		return t;
+ 	}
+ 
+diff --git a/drivers/of/platform.c b/drivers/of/platform.c
+index 8b1e76407782..435fba6c0763 100644
+--- a/drivers/of/platform.c
++++ b/drivers/of/platform.c
+@@ -358,6 +358,19 @@ static int of_platform_bus_create(struct device_node *bus,
+ 		platform_data = auxdata->platform_data;
+ 	}
+ 
++	/*
++	 * Preserve legacy GS201 sysfs device paths required by Android vendor
++	 * SELinux genfscon rules (sysfs_odpm / sysfs_thermal) while keeping
++	 * the device tree free of dtc unit_address_vs_reg and unique_unit_address
++	 * warnings.
++	 */
++	if (!bus_id && of_device_is_compatible(bus, "google,i2c-acpm")) {
++		if (of_node_name_eq(bus, "acpm_mfd_bus-0"))
++			bus_id = "acpm_mfd_bus@18100000";
++		else if (of_node_name_eq(bus, "acpm_mfd_bus-1"))
++			bus_id = "acpm_mfd_bus@18110000";
++	}
++
+ 	if (of_device_is_compatible(bus, "arm,primecell")) {
+ 		/*
+ 		 * Don't return an error here to keep compatibility with older
+@@ -372,8 +385,15 @@ static int of_platform_bus_create(struct device_node *bus,
+ 		return 0;
+ 
+ 	for_each_child_of_node_scoped(bus, child) {
++		struct device *child_parent = &dev->dev;
++
++		if (of_device_is_compatible(child, "samsung,gs201-tmu-v2") &&
++		    of_device_is_compatible(bus, "simple-bus") &&
++		    !strncmp(bus->name, "tmu-", 4))
++			child_parent = parent;
++
+ 		pr_debug("   create child: %pOF\n", child);
+-		rc = of_platform_bus_create(child, matches, lookup, &dev->dev, strict);
++		rc = of_platform_bus_create(child, matches, lookup, child_parent, strict);
+ 		if (rc)
+ 			break;
+ 	}
+diff --git a/drivers/ufs/core/ufshcd-priv.h b/drivers/ufs/core/ufshcd-priv.h
+index c7b848f70a29..20c27ed339f2 100644
+--- a/drivers/ufs/core/ufshcd-priv.h
++++ b/drivers/ufs/core/ufshcd-priv.h
+@@ -6,6 +6,7 @@
+ #include <linux/pm_runtime.h>
+ #include <ufs/ufshcd.h>
+ 
++bool ufshcd_is_scsi_cmd(struct scsi_cmnd *cmd);
+ void ufshcd_enable_intr(struct ufs_hba *hba, u32 intrs);
+ 
+ static inline bool ufshcd_is_user_access_allowed(struct ufs_hba *hba)
+diff --git a/drivers/usb/core/driver.c b/drivers/usb/core/driver.c
+index d3a61ebc6afb..bea4664bc159 100644
+--- a/drivers/usb/core/driver.c
++++ b/drivers/usb/core/driver.c
+@@ -29,6 +29,7 @@
+ #include <linux/slab.h>
+ #include <linux/export.h>
+ #include <linux/usb.h>
++#include <trace/hooks/usb.h>
+ #include <linux/usb/quirks.h>
+ #include <linux/usb/hcd.h>
+ 
+@@ -1421,11 +1422,16 @@ static int usb_suspend_both(struct usb_device *udev, pm_message_t msg)
+ 	int			i = 0, n = 0;
+ 	struct usb_interface	*intf;
+ 	bool			offload_active = false;
++	bool			bypass = false;
+ 
+ 	if (udev->state == USB_STATE_NOTATTACHED ||
+ 			udev->state == USB_STATE_SUSPENDED)
+ 		goto done;
+ 
++	trace_android_rvh_usb_dev_suspend(udev, msg, &bypass);
++	if (bypass)
++		goto done;
++
+ 	usb_offload_set_pm_locked(udev, true);
+ 	if (msg.event == PM_EVENT_SUSPEND && usb_offload_check(udev)) {
+ 		dev_dbg(&udev->dev, "device offloaded, skip suspend.\n");
+@@ -1545,12 +1551,17 @@ static int usb_resume_both(struct usb_device *udev, pm_message_t msg)
+ 	int			i;
+ 	struct usb_interface	*intf;
+ 	bool			offload_active = false;
++	bool			bypass = false;
+ 
+ 	if (udev->state == USB_STATE_NOTATTACHED) {
+ 		status = -ENODEV;
+ 		goto done;
+ 	}
+ 	udev->can_submit = 1;
++	trace_android_vh_usb_dev_resume(udev, msg, &bypass);
++	if (bypass && !udev->reset_resume)
++		goto done;
++
+ 	if (msg.event == PM_EVENT_RESUME)
+ 		offload_active = usb_offload_check(udev);
+ 
+diff --git a/drivers/usb/host/xhci-ring.c b/drivers/usb/host/xhci-ring.c
+index 7ccd89a4b995..6f667f97067d 100644
+--- a/drivers/usb/host/xhci-ring.c
++++ b/drivers/usb/host/xhci-ring.c
+@@ -377,6 +377,7 @@ unsigned int xhci_num_trbs_free(struct xhci_ring *ring)
+ 
+ 	return free;
+ }
++EXPORT_SYMBOL_GPL(xhci_num_trbs_free);
+ 
+ /*
+  * Check to see if there's room to enqueue num_trbs on the ring and make sure
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index bf7fd632d815..98b8aebd5661 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -8093,6 +8093,24 @@ void tcpm_tcpc_reset(struct tcpm_port *port)
+ }
+ EXPORT_SYMBOL_GPL(tcpm_tcpc_reset);
+ 
++int tcpm_get_partner_source_caps(struct tcpm_port *port, u32 *pdo, unsigned int max)
++{
++	unsigned int cnt = 0;
++
++	if (!port || !pdo)
++		return -EINVAL;
++
++	mutex_lock(&port->lock);
++	if (port->attached) {
++		cnt = min(port->nr_source_caps, max);
++		memcpy(pdo, port->source_caps, cnt * sizeof(*pdo));
++	}
++	mutex_unlock(&port->lock);
++
++	return cnt;
++}
++EXPORT_SYMBOL_GPL(tcpm_get_partner_source_caps);
++
+ static void tcpm_port_unregister_pd(struct tcpm_port *port)
+ {
+ 	int i;
+diff --git a/include/linux/mailbox_controller.h b/include/linux/mailbox_controller.h
+index 26a238a6f941..7ae8667e9fb6 100644
+--- a/include/linux/mailbox_controller.h
++++ b/include/linux/mailbox_controller.h
+@@ -112,7 +112,7 @@ struct mbox_controller {
+  * REVISIT: If too many platforms see the "Try increasing MBOX_TX_QUEUE_LEN"
+  * print, it needs to be taken from config option or somesuch.
+  */
+-#define MBOX_TX_QUEUE_LEN	20
++#define MBOX_TX_QUEUE_LEN	128
+ 
+ /**
+  * struct mbox_chan - s/w representation of a communication chan
+diff --git a/include/linux/mman.h b/include/linux/mman.h
+index 389521594c69..c46cd98b6b60 100644
+--- a/include/linux/mman.h
++++ b/include/linux/mman.h
+@@ -131,8 +131,8 @@ static inline bool arch_validate_flags(unsigned long flags)
+  */
+ #define _calc_vm_trans(x, bit1, bit2) \
+   ((!(bit1) || !(bit2)) ? 0 : \
+-  ((bit1) <= (bit2) ? ((x) & (bit1)) * ((bit2) / (bit1)) \
+-   : ((x) & (bit1)) / ((bit1) / (bit2))))
++  ((bit1) <= (bit2) ? ((x) & (bit1)) * ((bit2) / ((bit1) ?: 1)) \
++   : ((x) & (bit1)) / (((bit1) / ((bit2) ?: 1)) ?: 1)))
+ 
+ /*
+  * Combine the mmap "prot" argument into "vm_flags" used internally.
+diff --git a/include/linux/usb/tcpm.h b/include/linux/usb/tcpm.h
+index 93079450bba0..26c218ccce24 100644
+--- a/include/linux/usb/tcpm.h
++++ b/include/linux/usb/tcpm.h
+@@ -188,6 +188,7 @@ void tcpm_pd_transmit_complete(struct tcpm_port *port,
+ 			       enum tcpm_transmit_status status);
+ void tcpm_pd_hard_reset(struct tcpm_port *port);
+ void tcpm_tcpc_reset(struct tcpm_port *port);
++int tcpm_get_partner_source_caps(struct tcpm_port *port, u32 *pdo, unsigned int max);
+ void tcpm_port_clean(struct tcpm_port *port);
+ bool tcpm_port_is_toggling(struct tcpm_port *port);
+ void tcpm_port_error_recovery(struct tcpm_port *port);
+diff --git a/include/trace/events/power.h b/include/trace/events/power.h
+index 4d17eb307b6a..7c643e488287 100644
+--- a/include/trace/events/power.h
++++ b/include/trace/events/power.h
+@@ -320,6 +320,28 @@ DEFINE_EVENT(wakeup_source, wakeup_source_deactivate,
+ 	TP_ARGS(name, state)
+ );
+ 
++TRACE_EVENT(clock_set_rate,
++
++	TP_PROTO(const char *name, unsigned int state, unsigned int cpu_id),
++
++	TP_ARGS(name, state, cpu_id),
++
++	TP_STRUCT__entry(
++		__string(       name,           name            )
++		__field(        u64,            state           )
++		__field(        u64,            cpu_id          )
++	),
++
++	TP_fast_assign(
++		__assign_str(name);
++		__entry->state = state;
++		__entry->cpu_id = cpu_id;
++	),
++
++	TP_printk("%s state=%lu cpu_id=%lu", __get_str(name),
++		(unsigned long)__entry->state, (unsigned long)__entry->cpu_id)
++);
++
+ #ifdef CONFIG_ARCH_OMAP2PLUS
+ /*
+  * The power domain events are used for power domains transitions
+diff --git a/include/trace/hooks/traps.h b/include/trace/hooks/traps.h
+index 1ff7df3561c9..27b43a38c48f 100644
+--- a/include/trace/hooks/traps.h
++++ b/include/trace/hooks/traps.h
+@@ -34,6 +34,10 @@ DECLARE_RESTRICTED_HOOK(android_rvh_arm64_serror_panic,
+ 	TP_PROTO(struct pt_regs *regs, unsigned long esr),
+ 	TP_ARGS(regs, esr), 1);
+ 
++DECLARE_RESTRICTED_HOOK(android_rvh_gs201_hardlockup,
++	TP_PROTO(struct pt_regs *regs),
++	TP_ARGS(regs), 1);
++
+ #endif /* _TRACE_HOOK_TRAPS_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/include/trace/hooks/usb.h b/include/trace/hooks/usb.h
+new file mode 100644
+index 000000000000..f0e856ccc6a3
+--- /dev/null
++++ b/include/trace/hooks/usb.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM usb
++
++#undef TRACE_INCLUDE_PATH
++#define TRACE_INCLUDE_PATH trace/hooks
++
++#if !defined(_TRACE_HOOK_USB_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_HOOK_USB_H
++
++#include <linux/pm.h>
++#include <trace/hooks/vendor_hooks.h>
++
++struct usb_device;
++
++/*
++ * Following tracepoints are not exported in tracefs and provide a
++ * mechanism for vendor modules to hook and extend functionality
++ */
++DECLARE_RESTRICTED_HOOK(android_rvh_usb_dev_suspend,
++	TP_PROTO(struct usb_device *udev, pm_message_t msg, bool *bypass),
++	TP_ARGS(udev, msg, bypass), 1);
++
++DECLARE_HOOK(android_vh_usb_dev_resume,
++	TP_PROTO(struct usb_device *udev, pm_message_t msg, bool *bypass),
++	TP_ARGS(udev, msg, bypass));
++
++#endif /*  _TRACE_HOOK_USB_H */
++/*  This part must be outside protection */
++#include <trace/define_trace.h>
+diff --git a/kernel/trace/power-traces.c b/kernel/trace/power-traces.c
+index 0abaceea790e..b0e078166eb2 100644
+--- a/kernel/trace/power-traces.c
++++ b/kernel/trace/power-traces.c
+@@ -20,3 +20,4 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(cpu_frequency);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(device_pm_callback_start);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(device_pm_callback_end);
+ 
++EXPORT_TRACEPOINT_SYMBOL_GPL(clock_set_rate);
+diff --git a/net/ipv4/inet_connection_sock.c b/net/ipv4/inet_connection_sock.c
+index ddf2f323bdd6..732148c12b98 100644
+--- a/net/ipv4/inet_connection_sock.c
++++ b/net/ipv4/inet_connection_sock.c
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/jhash.h>
++#include <linux/tracepoint.h>
+ 
+ #include <net/inet_connection_sock.h>
+ #include <net/inet_hashtables.h>

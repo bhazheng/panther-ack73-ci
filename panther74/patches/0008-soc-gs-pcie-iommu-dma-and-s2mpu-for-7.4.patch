@@ -1,0 +1,2225 @@
+From dd331487c976bfc6e589e3e93e919181842184d6 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:38 +0700
+Subject: [PATCH] soc: gs: port PCIe, Samsung IOMMU, DMA, and pKVM S2MPU to 7.4
+
+Adapt Exynos DesignWare PCIe RC, Samsung IOMMU, PCIe SysMMU section
+bounds, DMA/DMA-BUF heaps, and pKVM S2MPU to Linux 7.4 APIs with
+resource rollback and optional board resource handling.
+---
+ .../dma-buf/heaps/deferred-free-helper.c      |  31 +-
+ .../soc/gs/drivers/dma-buf/heaps/page_pool.c  |  10 +-
+ .../dma-buf/heaps/samsung/samsung_heap.c      |   3 +-
+ google-modules/soc/gs/drivers/dma/pl330.c     |  68 ++-
+ .../soc/gs/drivers/dma/samsung-dma.c          |   7 +-
+ .../gs/drivers/iommu/exynos-pcie-iommu-exp.h  |   5 +
+ .../soc/gs/drivers/iommu/exynos-pcie-iommu.c  |  83 ++-
+ .../soc/gs/drivers/iommu/exynos-pcie-iommu.h  |   2 +-
+ .../gs/drivers/iommu/samsung-iommu-group.c    |   1 +
+ .../soc/gs/drivers/iommu/samsung-iommu.c      | 157 ++++-
+ .../pci/controller/dwc/pcie-exynos-rc.c       | 548 +++++++++++++-----
+ .../pci/controller/dwc/pcie-exynos-rc.h       |   2 +
+ .../drivers/soc/google/pkvm-s2mpu/hyp/s2mpu.c |  21 +-
+ 13 files changed, 703 insertions(+), 235 deletions(-)
+
+diff --git a/google-modules/soc/gs/drivers/dma-buf/heaps/deferred-free-helper.c b/google-modules/soc/gs/drivers/dma-buf/heaps/deferred-free-helper.c
+index 86de8253a009..1d62adbd7d8c 100644
+--- a/google-modules/soc/gs/drivers/dma-buf/heaps/deferred-free-helper.c
++++ b/google-modules/soc/gs/drivers/dma-buf/heaps/deferred-free-helper.c
+@@ -28,16 +28,19 @@ void deferred_free(struct deferred_freelist_item *item,
+ 		   size_t nr_pages)
+ {
+ 	unsigned long flags;
++	bool wake;
+ 
+ 	INIT_LIST_HEAD(&item->list);
+ 	item->nr_pages = nr_pages;
+ 	item->free = free;
+ 
+ 	spin_lock_irqsave(&free_list_lock, flags);
++	wake = (list_nr_pages == 0);
+ 	list_add(&item->list, &free_list);
+ 	list_nr_pages += nr_pages;
+ 	spin_unlock_irqrestore(&free_list_lock, flags);
+-	wake_up(&freelist_waitqueue);
++	if (wake)
++		wake_up(&freelist_waitqueue);
+ }
+ EXPORT_SYMBOL_GPL(deferred_free);
+ 
+@@ -96,14 +99,17 @@ static unsigned long freelist_shrink_scan(struct shrinker *shrinker,
+ 		total_freed += pages_freed;
+ 	}
+ 
+-	return total_freed;
++	return total_freed ? total_freed : SHRINK_STOP;
+ }
+ 
+ static int deferred_free_thread(void *data)
+ {
+-	while (true) {
++	while (!kthread_should_stop()) {
+ 		wait_event_freezable(freelist_waitqueue,
+-				     get_freelist_nr_pages() > 0);
++				     get_freelist_nr_pages() > 0 ||
++				     kthread_should_stop());
++		if (kthread_should_stop())
++			break;
+ 
+ 		free_one_item(DF_NORMAL);
+ 	}
+@@ -129,6 +135,8 @@ static int __init freelist_init_shrinker(void)
+ 
+ static int __init deferred_freelist_init(void)
+ {
++	int ret;
++
+ 	list_nr_pages = 0;
+ 
+ 	init_waitqueue_head(&freelist_waitqueue);
+@@ -136,19 +144,30 @@ static int __init deferred_freelist_init(void)
+ 				    "%s", "dmabuf-deferred-free-worker");
+ 	if (IS_ERR(freelist_task)) {
+ 		pr_err("Creating thread for deferred free failed\n");
+-		return -1;
++		return PTR_ERR(freelist_task);
+ 	}
+ 	sched_set_normal(freelist_task, 19);
+ 
+-	return freelist_init_shrinker();
++	ret = freelist_init_shrinker();
++	if (ret) {
++		kthread_stop(freelist_task);
++		freelist_task = NULL;
++	}
++
++	return ret;
+ }
+ 
+ static void __exit deferred_freelist_exit(void)
+ {
+ 	shrinker_free(freelist_shrinker);
++	if (!IS_ERR_OR_NULL(freelist_task)) {
++		kthread_stop(freelist_task);
++		freelist_task = NULL;
++	}
+ }
+ 
+ module_init(deferred_freelist_init);
+ module_exit(deferred_freelist_exit);
++MODULE_DESCRIPTION("DMA-BUF heap deferred freeing");
+ MODULE_LICENSE("GPL v2");
+ 
+diff --git a/google-modules/soc/gs/drivers/dma-buf/heaps/page_pool.c b/google-modules/soc/gs/drivers/dma-buf/heaps/page_pool.c
+index c0529d850fe2..fc2b18894f32 100644
+--- a/google-modules/soc/gs/drivers/dma-buf/heaps/page_pool.c
++++ b/google-modules/soc/gs/drivers/dma-buf/heaps/page_pool.c
+@@ -135,10 +135,10 @@ EXPORT_SYMBOL_GPL(dmabuf_page_pool_free);
+ 
+ static int dmabuf_page_pool_total(struct dmabuf_page_pool *pool, bool high)
+ {
+-	int count = pool->count[POOL_LOWPAGE];
++	int count = READ_ONCE(pool->count[POOL_LOWPAGE]);
+ 
+ 	if (high)
+-		count += pool->count[POOL_HIGHPAGE];
++		count += READ_ONCE(pool->count[POOL_HIGHPAGE]);
+ 
+ 	return count << pool->order;
+ }
+@@ -274,9 +274,12 @@ static unsigned long dmabuf_page_pool_shrink_count(struct shrinker *shrinker,
+ static unsigned long dmabuf_page_pool_shrink_scan(struct shrinker *shrinker,
+ 						  struct shrink_control *sc)
+ {
++	int freed;
++
+ 	if (sc->nr_to_scan == 0)
+ 		return 0;
+-	return dmabuf_page_pool_shrink(sc->gfp_mask, sc->nr_to_scan);
++	freed = dmabuf_page_pool_shrink(sc->gfp_mask, sc->nr_to_scan);
++	return freed ? freed : SHRINK_STOP;
+ }
+ 
+ static struct shrinker *pool_shrinker;
+@@ -302,4 +305,5 @@ static void __exit dmabuf_page_pool_exit_shrinker(void)
+ 
+ module_init(dmabuf_page_pool_init_shrinker);
+ module_exit(dmabuf_page_pool_exit_shrinker);
++MODULE_DESCRIPTION("DMA-BUF heap page pool");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/dma-buf/heaps/samsung/samsung_heap.c b/google-modules/soc/gs/drivers/dma-buf/heaps/samsung/samsung_heap.c
+index 431371bcaa97..f45f3f92f091 100644
+--- a/google-modules/soc/gs/drivers/dma-buf/heaps/samsung/samsung_heap.c
++++ b/google-modules/soc/gs/drivers/dma-buf/heaps/samsung/samsung_heap.c
+@@ -417,5 +417,6 @@ static void __exit samsung_dma_heap_exit(void)
+ module_init(samsung_dma_heap_init);
+ module_exit(samsung_dma_heap_exit);
+ MODULE_DESCRIPTION("DMA-BUF Samsung Heap");
+-MODULE_IMPORT_NS(DMA_BUF);
++MODULE_IMPORT_NS("DMA_BUF");
++MODULE_IMPORT_NS("DMA_BUF_HEAP");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/dma/pl330.c b/google-modules/soc/gs/drivers/dma/pl330.c
+index 8abbc2e0a28b..2a37f70e6842 100644
+--- a/google-modules/soc/gs/drivers/dma/pl330.c
++++ b/google-modules/soc/gs/drivers/dma/pl330.c
+@@ -2307,6 +2307,14 @@ static int dmac_free_threads(struct pl330_dmac *pl330)
+ 	for (i = 0; i < pl330->pcfg.num_chan; i++) {
+ 		thrd = &pl330->channels[i];
+ 		pl330_release_channel(thrd);
++		if (thrd->ar_wrapper) {
++			iounmap(thrd->ar_wrapper);
++			thrd->ar_wrapper = NULL;
++		}
++		if (thrd->aw_wrapper) {
++			iounmap(thrd->aw_wrapper);
++			thrd->aw_wrapper = NULL;
++		}
+ 	}
+ 
+ 	/* Free memory */
+@@ -2324,8 +2332,16 @@ static void pl330_del(struct pl330_dmac *pl330)
+ 	/* Free DMAC resources */
+ 	dmac_free_threads(pl330);
+ 
++	if (pl330->inst_wrapper) {
++		iounmap(pl330->inst_wrapper);
++		pl330->inst_wrapper = NULL;
++	}
++
+ 	dma_free_coherent(pl330->ddma.dev, pl330->pcfg.num_chan * pl330->mcbufsz,
+ 			  pl330->mcode_cpu, pl330->mcode_bus);
++
++	kfree(pl330->peripherals);
++	pl330->peripherals = NULL;
+ }
+ 
+ /* forward declaration */
+@@ -2600,10 +2616,12 @@ static int pl330_terminate_all(struct dma_chan *chan)
+ 	spin_lock_irqsave(&pch->lock, flags);
+ 
+ 	spin_lock(&pl330->lock);
+-	_stop(pch->thread);
+-	pch->thread->req[0].desc = NULL;
+-	pch->thread->req[1].desc = NULL;
+-	pch->thread->req_running = -1;
++	if (pch->thread) {
++		_stop(pch->thread);
++		pch->thread->req[0].desc = NULL;
++		pch->thread->req[1].desc = NULL;
++		pch->thread->req_running = -1;
++	}
+ 	spin_unlock(&pl330->lock);
+ 
+ 	power_down = pch->active;
+@@ -2620,9 +2638,11 @@ static int pl330_terminate_all(struct dma_chan *chan)
+ 		dma_cookie_complete(&desc->txd);
+ 	}
+ 
++	spin_lock(&pl330->pool_lock);
+ 	list_splice_tail_init(&pch->submitted_list, &pl330->desc_pool);
+ 	list_splice_tail_init(&pch->work_list, &pl330->desc_pool);
+ 	list_splice_tail_init(&pch->completed_list, &pl330->desc_pool);
++	spin_unlock(&pl330->pool_lock);
+ 	spin_unlock_irqrestore(&pch->lock, flags);
+ 	pm_runtime_mark_last_busy(pl330->ddma.dev);
+ 	if (power_down)
+@@ -2649,7 +2669,8 @@ static int pl330_pause(struct dma_chan *chan)
+ 	spin_lock_irqsave(&pch->lock, flags);
+ 
+ 	spin_lock(&pl330->lock);
+-	_stop(pch->thread);
++	if (pch->thread)
++		_stop(pch->thread);
+ 	spin_unlock(&pl330->lock);
+ 
+ 	spin_unlock_irqrestore(&pch->lock, flags);
+@@ -2670,11 +2691,16 @@ static void pl330_free_chan_resources(struct dma_chan *chan)
+ 	pm_runtime_get_sync(pch->dmac->ddma.dev);
+ 	spin_lock_irqsave(&pl330->lock, flags);
+ 
+-	pl330_release_channel(pch->thread);
+-	pch->thread = NULL;
++	if (pch->thread) {
++		pl330_release_channel(pch->thread);
++		pch->thread = NULL;
++	}
+ 
+-	if (pch->cyclic)
++	if (pch->cyclic) {
++		spin_lock(&pl330->pool_lock);
+ 		list_splice_tail_init(&pch->work_list, &pch->dmac->desc_pool);
++		spin_unlock(&pl330->pool_lock);
++	}
+ 
+ 	spin_unlock_irqrestore(&pl330->lock, flags);
+ 	pm_runtime_mark_last_busy(pch->dmac->ddma.dev);
+@@ -2728,6 +2754,10 @@ pl330_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
+ 		goto out;
+ 
+ 	spin_lock_irqsave(&pch->lock, flags);
++	if (!pch->thread) {
++		spin_unlock_irqrestore(&pch->lock, flags);
++		goto out;
++	}
+ 	spin_lock(&pch->thread->dmac->lock);
+ 
+ 	if (pch->thread->req_running != -1)
+@@ -2997,7 +3027,7 @@ struct dma_async_tx_descriptor *__pl330_prep_dma_cyclic(struct dma_chan *chan,
+ 	dma_addr_t src;
+ 	unsigned int *infinite = context;
+ 
+-	if (len % period_len != 0)
++	if (!period_len || (len % period_len != 0))
+ 		return NULL;
+ 
+ 	if (!is_slave_direction(direction)) {
+@@ -3058,7 +3088,7 @@ struct dma_async_tx_descriptor *__pl330_prep_dma_cyclic(struct dma_chan *chan,
+ 		desc->rqcfg.brst_size = pch->burst_sz;
+ 		desc->rqcfg.brst_len = pch->burst_len;
+ 		desc->bytes_requested = period_len;
+-		desc->infiniteloop = *infinite;
++		desc->infiniteloop = infinite ? *infinite : 0;
+ 		fill_px(&desc->px, dst, src, period_len);
+ 
+ 		if (!first)
+@@ -3243,7 +3273,7 @@ int pl330_dma_debug(struct dma_chan *chan)
+ 	struct pl330_thread *thrd;
+ 	unsigned int idx;
+ 
+-	if (unlikely(!pch))
++	if (unlikely(!pch || !pch->thread))
+ 		return -EINVAL;
+ 
+ 	thrd = pch->thread;
+@@ -3273,8 +3303,12 @@ int pl330_dma_debug(struct dma_chan *chan)
+ 	if (pch->dmac->inst_wrapper)
+ 		dev_info(pch->dmac->ddma.dev,
+ 			 "arwrapper_inst:0x%x\n", readl(pch->dmac->inst_wrapper));
+-	dev_info(pch->dmac->ddma.dev, "arwrapper:0x%x\n", readl(thrd->ar_wrapper));
+-	dev_info(pch->dmac->ddma.dev, "awwrapper:0x%x\n", readl(thrd->aw_wrapper));
++	if (thrd->ar_wrapper)
++		dev_info(pch->dmac->ddma.dev, "arwrapper:0x%x\n",
++			 readl(thrd->ar_wrapper));
++	if (thrd->aw_wrapper)
++		dev_info(pch->dmac->ddma.dev, "awwrapper:0x%x\n",
++			 readl(thrd->aw_wrapper));
+ 	dev_info(pch->dmac->ddma.dev, "DBGSTATUS:0x%x\n", readl(regs + DBGSTATUS));
+ 	dev_info(pch->dmac->ddma.dev, "INTMIS:0x%x\n", readl(regs + INTSTATUS));
+ 	dev_info(pch->dmac->ddma.dev, "INTEN:0x%x\n", readl(regs + INTEN));
+@@ -3300,7 +3334,7 @@ int pl330_dma_getposition(struct dma_chan *chan, dma_addr_t *src, dma_addr_t *ds
+ 	void __iomem *regs;
+ 	struct pl330_thread *thrd;
+ 
+-	if (unlikely(!pch))
++	if (unlikely(!pch || !pch->thread))
+ 		return -EINVAL;
+ 
+ 	thrd = pch->thread;
+@@ -3309,8 +3343,10 @@ int pl330_dma_getposition(struct dma_chan *chan, dma_addr_t *src, dma_addr_t *ds
+ 	*src = readl(regs + SA(thrd->id));
+ 	*dst = readl(regs + DA(thrd->id));
+ 
+-	*src |= (dma_addr_t)readl(thrd->ar_wrapper) << 32;
+-	*dst |= (dma_addr_t)readl(thrd->aw_wrapper) << 32;
++	if (thrd->ar_wrapper)
++		*src |= (dma_addr_t)readl(thrd->ar_wrapper) << 32;
++	if (thrd->aw_wrapper)
++		*dst |= (dma_addr_t)readl(thrd->aw_wrapper) << 32;
+ 
+ 	return 0;
+ }
+diff --git a/google-modules/soc/gs/drivers/dma/samsung-dma.c b/google-modules/soc/gs/drivers/dma/samsung-dma.c
+index e69e04367103..1fef659f22b7 100644
+--- a/google-modules/soc/gs/drivers/dma/samsung-dma.c
++++ b/google-modules/soc/gs/drivers/dma/samsung-dma.c
+@@ -29,7 +29,11 @@ static unsigned long samsung_dmadev_request(enum dma_ch dma_ch,
+ 		return 0;
+ 	}
+ 
+-	channel = (unsigned long)dma_request_slave_channel(dev, ch_name);
++	{
++		struct dma_chan *chan = dma_request_chan(dev, ch_name);
++
++		channel = IS_ERR(chan) ? 0 : (unsigned long)chan;
++	}
+ 	return channel;
+ }
+ 
+@@ -157,4 +161,5 @@ void *samsung_dmadev_get_ops(void)
+ }
+ EXPORT_SYMBOL(samsung_dmadev_get_ops);
+ 
++MODULE_DESCRIPTION("Samsung DMA controller support");
+ MODULE_LICENSE("GPL");
+diff --git a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu-exp.h b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu-exp.h
+index 9b92c4327bc9..4e590baa01b7 100644
+--- a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu-exp.h
++++ b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu-exp.h
+@@ -20,4 +20,9 @@ void pcie_sysmmu_disable(int hsi_block_num);
+ void pcie_sysmmu_all_buff_free(int hsi_block_num);
+ void print_pcie_sysmmu_tlb(int hsi_block_num);
+ 
++struct notifier_block;
++void pcie_iommu_tlb_invalidate_all(int hsi_block_num);
++void pcie_iommu_tlb_invalidate_range(dma_addr_t iova, size_t size, int hsi_block_num);
++int pcie_sysmmu_register_fault_handler(struct notifier_block *nb, int hsi_block_num);
++
+ #endif /* _EXYNOS_PCIE_IOMMU_EXP_H_ */
+diff --git a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c
+index 630089a63d1f..e7b97085a670 100644
+--- a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c
++++ b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.c
+@@ -53,13 +53,16 @@ static struct history_buff pcie_map_history, pcie_unmap_history;
+ 
+ void pcie_iommu_tlb_invalidate_all(int hsi_block_num)
+ {
+-	int pcie_vid = g_sysmmu_drvdata[hsi_block_num]->pcie_vid;
++	int pcie_vid;
+ 
+-	if (g_sysmmu_drvdata[hsi_block_num] == NULL) {
++	if (hsi_block_num < 0 || hsi_block_num >= MAX_HSI_BLOCK ||
++	    !g_sysmmu_drvdata[hsi_block_num]) {
+ 		pr_err("[%s] PCIe SysMMU feature is disabled!!!\n", __func__);
+-		return ;
++		return;
+ 	}
+ 
++	pcie_vid = g_sysmmu_drvdata[hsi_block_num]->pcie_vid;
++
+ 	if (!is_sysmmu_active(g_sysmmu_drvdata[hsi_block_num])) /* SKIP invalidation */
+ 		return;
+ 
+@@ -69,10 +72,19 @@ EXPORT_SYMBOL_GPL(pcie_iommu_tlb_invalidate_all);
+ 
+ void pcie_iommu_tlb_invalidate_range(dma_addr_t iova, size_t size, int hsi_block_num)
+ {
+-	void * __iomem sfrbase = g_sysmmu_drvdata[hsi_block_num]->sfrbase;
+-	int pcie_vid = g_sysmmu_drvdata[hsi_block_num]->pcie_vid;
++	void * __iomem sfrbase;
++	int pcie_vid;
+ 	u32 start_addr, end_addr;
+ 
++	if (hsi_block_num < 0 || hsi_block_num >= MAX_HSI_BLOCK ||
++	    !g_sysmmu_drvdata[hsi_block_num]) {
++		pr_err("[%s] PCIe SysMMU feature is disabled!!!\n", __func__);
++		return;
++	}
++
++	sfrbase = g_sysmmu_drvdata[hsi_block_num]->sfrbase;
++	pcie_vid = g_sysmmu_drvdata[hsi_block_num]->pcie_vid;
++
+ 	if (!is_sysmmu_active(g_sysmmu_drvdata[hsi_block_num])) /* SKIP invalidation */
+ 		return;
+ 
+@@ -281,7 +293,7 @@ void pcie_sysmmu_all_buff_free(int hsi_block_num)
+ 		virt_addr = phys_to_virt(lv2table_base(domain->pgtable + i));
+ 		kmem_cache_free(lv2table_kmem_cache, virt_addr);
+ #else /* Use genpool */
+-		gen_pool_free(lv2table_pool, lv1ent_page(domain->pgtable + i),
++		gen_pool_free(lv2table_pool, lv2table_base(domain->pgtable + i),
+ 			      LV2TABLE_AND_REFBUF_SZ);
+ #endif
+ 	}
+@@ -480,7 +492,7 @@ static int show_fault_information(struct sysmmu_drvdata *drvdata, int flags,
+ 
+ 	dump_sysmmu_tlb_port(drvdata);
+ 
+-	if (!strncmp(port_name, "PCIe_CH0", 8) && fault_addr == 0x0)
++	if (port_name && !strncmp(port_name, "PCIe_CH0", 8) && fault_addr == 0x0)
+ 		ret = SYSMMU_NO_PANIC;
+ 
+ finish:
+@@ -507,6 +519,8 @@ static irqreturn_t exynos_sysmmu_irq(int irq, void *dev_id)
+ 	     dev_name(drvdata->sysmmu));
+ 
+ 	int_status = __raw_readl(drvdata->sfrbase + REG_INT_STATUS);
++	if (!int_status)
++		return IRQ_NONE;
+ 	itype =  __ffs(int_status);
+ 	pcie_vid = itype / 4;
+ 	itype %= 4;
+@@ -1005,8 +1019,8 @@ static int exynos_iommu_map_once(unsigned long l_iova, phys_addr_t paddr,
+ int pcie_iommu_map(unsigned long iova, phys_addr_t paddr, size_t size,
+ 		   int prot, int hsi_block_num)
+ {
+-	struct exynos_iommu_domain *domain =
+-				g_sysmmu_drvdata[hsi_block_num]->domain;
++	struct sysmmu_drvdata *drvdata;
++	struct exynos_iommu_domain *domain;
+ 	unsigned long orig_iova = iova;
+ 	unsigned int min_pagesz;
+ 	size_t orig_size = size;
+@@ -1014,7 +1028,18 @@ int pcie_iommu_map(unsigned long iova, phys_addr_t paddr, size_t size,
+ 	int ret = 0;
+ 	unsigned long changed_iova, changed_size;
+ 	unsigned long flags;
+-	int pcie_vid = g_sysmmu_drvdata[hsi_block_num]->pcie_vid;
++	int pcie_vid;
++
++	if (hsi_block_num < 0 || hsi_block_num >= MAX_HSI_BLOCK ||
++	    !g_sysmmu_drvdata[hsi_block_num] ||
++	    !g_sysmmu_drvdata[hsi_block_num]->domain) {
++		pr_err_ratelimited("[%s] PCIe SysMMU hsi%d is not ready\n",
++				   __func__, hsi_block_num);
++		return -ENODEV;
++	}
++	drvdata = g_sysmmu_drvdata[hsi_block_num];
++	domain = drvdata->domain;
++	pcie_vid = drvdata->pcie_vid;
+ 
+ #ifdef ENABLE_DRAM_REGION_VALIDATION
+ 	if (check_memory_validation(paddr) != 0) {
+@@ -1056,7 +1081,8 @@ int pcie_iommu_map(unsigned long iova, phys_addr_t paddr, size_t size,
+ 	spin_lock_irqsave(&domain->pgtablelock, flags);
+ 
+ 	if (g_sysmmu_drvdata[hsi_block_num]->use_map_once) {
+-		if (size < SZ_64K) { /* This code assume that there is no LARGE Pages(64KB) */
++		if (size < SZ_64K &&
++		    (iova & ~SECT_MASK) + size <= SECT_SIZE) { /* This code assume that there is no LARGE Pages(64KB) */
+ 			ret = exynos_iommu_map_once(
+ 				iova, paddr, size, prot, domain, hsi_block_num);
+ 			if (ret == 0)
+@@ -1100,7 +1126,9 @@ int pcie_iommu_map(unsigned long iova, phys_addr_t paddr, size_t size,
+ 	/* unroll mapping in case something went wrong */
+ 	if (ret) {
+ 		pr_err("PCIe SysMMU mapping Error!\n");
+-		pcie_iommu_unmap(orig_iova, orig_size - size, hsi_block_num);
++		if (changed_size > size)
++			pcie_iommu_unmap(changed_iova, changed_size - size,
++					 hsi_block_num);
+ 	}
+ 
+ 	pr_debug("mapped: req 0x%lx(org : 0x%lx)  size 0x%zx(0x%zx)\n",
+@@ -1158,7 +1186,6 @@ static size_t exynos_iommu_unmap_once(unsigned long l_iova, size_t size,
+ 				"%s: VA: 0x%llx's ref conunt is not 0 - SKIP unmap\n",
+ 				__func__, iova);
+ 			*refcnt_buf = *refcnt_buf - 1;
+-			atomic_inc(lv2entcnt);
+ 			continue;
+ 		}
+ 
+@@ -1174,15 +1201,23 @@ static size_t exynos_iommu_unmap_once(unsigned long l_iova, size_t size,
+ 
+ size_t pcie_iommu_unmap(unsigned long iova, size_t size, int hsi_block_num)
+ {
+-	struct exynos_iommu_domain *domain =
+-				g_sysmmu_drvdata[hsi_block_num]->domain;
++	struct sysmmu_drvdata *drvdata;
++	struct exynos_iommu_domain *domain;
+ 	size_t unmapped_page, unmapped = 0;
+ 	unsigned int min_pagesz;
+ 	unsigned long __maybe_unused orig_iova = iova;
+ 	unsigned long __maybe_unused changed_iova;
+ 	size_t __maybe_unused orig_size = size;
+ 	unsigned long flags;
+-	int pcie_vid = g_sysmmu_drvdata[hsi_block_num]->pcie_vid;
++	int pcie_vid;
++
++	if (hsi_block_num < 0 || hsi_block_num >= MAX_HSI_BLOCK ||
++	    !g_sysmmu_drvdata[hsi_block_num] ||
++	    !g_sysmmu_drvdata[hsi_block_num]->domain)
++		return 0;
++	drvdata = g_sysmmu_drvdata[hsi_block_num];
++	domain = drvdata->domain;
++	pcie_vid = drvdata->pcie_vid;
+ 
+ 	/* Make sure start address align least 4KB */
+ 	if ((iova & SYSMMU_4KB_MASK) != 0) {
+@@ -1208,7 +1243,7 @@ size_t pcie_iommu_unmap(unsigned long iova, size_t size, int hsi_block_num)
+ 	if (!IS_ALIGNED(iova | size, min_pagesz)) {
+ 		pr_err("unaligned: iova 0x%lx size 0x%zx min_pagesz 0x%x\n",
+ 		       iova, size, min_pagesz);
+-		return -EINVAL;
++		return 0;
+ 	}
+ 
+ 	pr_debug("unmap this: iova 0x%lx size 0x%zx\n", iova, size);
+@@ -1216,7 +1251,8 @@ size_t pcie_iommu_unmap(unsigned long iova, size_t size, int hsi_block_num)
+ 	spin_lock_irqsave(&domain->pgtablelock, flags);
+ 
+ 	if (g_sysmmu_drvdata[hsi_block_num]->use_map_once) {
+-		if (size < SZ_64K) { /* This code assume that there is no LARGE Pages(64KB) */
++		if (size < SZ_64K &&
++		    (iova & ~SECT_MASK) + size <= SECT_SIZE) { /* This code assume that there is no LARGE Pages(64KB) */
+ 			unmapped = exynos_iommu_unmap_once(iova, size, domain, hsi_block_num);
+ 			if (unmapped == size)
+ 				goto end_unmap;
+@@ -1282,9 +1318,10 @@ static int __init sysmmu_parse_dt(struct device *sysmmu,
+ 	drvdata->qos = qos;
+ 
+ 	/* Set HSI block number */
+-	if (of_property_read_u32(sysmmu->of_node, "hsi-block-num", &val)) {
++	if (of_property_read_u32(sysmmu->of_node, "hsi-block-num", &val) ||
++	    val >= MAX_HSI_BLOCK) {
+ 		dev_err(sysmmu, "WARNNING : There is NO HSI block!!!\n");
+-		ret = -EINVAL;
++		return -EINVAL;
+ 	}
+ 	drvdata->hsi_block_num = val;
+ 
+@@ -1400,7 +1437,6 @@ static struct exynos_iommu_domain *exynos_iommu_domain_alloc(struct device *dev)
+ err_counter:
+ 	free_pages((unsigned long)domain->pgtable, 6);
+ err_pgtable:
+-	kfree(domain);
+ 	return NULL;
+ }
+ 
+@@ -1429,7 +1465,7 @@ static int __init exynos_sysmmu_probe(struct platform_device *pdev)
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq <= 0) {
+ 		dev_err(dev, "Unable to find IRQ resource\n");
+-		return irq;
++		return irq < 0 ? irq : -ENODEV;
+ 	}
+ 
+ 	ret = devm_request_irq(dev, irq, exynos_sysmmu_irq, 0, dev_name(dev),
+@@ -1456,14 +1492,13 @@ static int __init exynos_sysmmu_probe(struct platform_device *pdev)
+ 		dev_err(dev, "Failed to parse DT\n");
+ 		return ret;
+ 	}
+-	g_sysmmu_drvdata[data->hsi_block_num] = data;
+-
+ 	/* Create PCIe Channel0/1 domains */
+ 	data->domain = exynos_iommu_domain_alloc(dev);
+ 	if (!data->domain)
+ 		return -ENOMEM;
+ 
+ 	data->pgtable = virt_to_phys(data->domain->pgtable);
++	g_sysmmu_drvdata[data->hsi_block_num] = data;
+ 
+ 	dev_info(dev, "Probe HSI%d block, PCIe VID : %d\n",
+ 		 data->hsi_block_num, data->pcie_vid);
+diff --git a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.h b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.h
+index 851603ed4f05..1e797bc9f324 100644
+--- a/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.h
++++ b/google-modules/soc/gs/drivers/iommu/exynos-pcie-iommu.h
+@@ -491,7 +491,7 @@ static inline struct exynos_iovmm *exynos_get_iovmm(struct device *dev)
+ 	return NULL;
+ }
+ 
+-struct exynos_vm_region *find_iovm_region(struct exynos_iovmm *vmm,
++static inline struct exynos_vm_region *find_iovm_region(struct exynos_iovmm *vmm,
+ 					  dma_addr_t iova)
+ {
+ 	return NULL;
+diff --git a/google-modules/soc/gs/drivers/iommu/samsung-iommu-group.c b/google-modules/soc/gs/drivers/iommu/samsung-iommu-group.c
+index 425a7345363c..a295682f64e3 100644
+--- a/google-modules/soc/gs/drivers/iommu/samsung-iommu-group.c
++++ b/google-modules/soc/gs/drivers/iommu/samsung-iommu-group.c
+@@ -47,4 +47,5 @@ static struct platform_driver sysmmu_group_driver = {
+ 	.shutdown = sysmmu_group_device_shutdown,
+ };
+ module_platform_driver(sysmmu_group_driver);
++MODULE_DESCRIPTION("Samsung IOMMU group management");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/iommu/samsung-iommu.c b/google-modules/soc/gs/drivers/iommu/samsung-iommu.c
+index 2e8bd1b137a0..34209d33f5b4 100644
+--- a/google-modules/soc/gs/drivers/iommu/samsung-iommu.c
++++ b/google-modules/soc/gs/drivers/iommu/samsung-iommu.c
+@@ -5,8 +5,10 @@
+ 
+ #define pr_fmt(fmt) "sysmmu: " fmt
+ 
++#include <linux/err.h>
+ #include <linux/kmemleak.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_iommu.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+@@ -72,6 +74,7 @@ static const unsigned int sysmmu_reg_set[MAX_SET_IDX][MAX_REG_IDX] = {
+ static struct iommu_ops samsung_sysmmu_ops;
+ static struct platform_driver samsung_sysmmu_driver;
+ 
++static DEFINE_MUTEX(sysmmu_global_init_lock);
+ static bool sysmmu_global_init_done;
+ static struct device sync_dev;
+ static struct kmem_cache *flpt_cache, *slpt_cache;
+@@ -239,17 +242,10 @@ static bool samsung_sysmmu_capable(struct device *dev, enum iommu_cap cap)
+ 	return cap == IOMMU_CAP_CACHE_COHERENCY;
+ }
+ 
+-static struct iommu_domain *samsung_sysmmu_domain_alloc(unsigned int type)
++static struct iommu_domain *samsung_sysmmu_domain_alloc_paging(struct device *dev)
+ {
+ 	struct samsung_sysmmu_domain *domain;
+ 
+-	if (type != IOMMU_DOMAIN_UNMANAGED &&
+-	    type != IOMMU_DOMAIN_DMA &&
+-	    type != IOMMU_DOMAIN_IDENTITY) {
+-		pr_err("invalid domain type %u\n", type);
+-		return NULL;
+-	}
+-
+ 	domain = kzalloc(sizeof(*domain), GFP_KERNEL);
+ 	if (!domain)
+ 		return NULL;
+@@ -268,6 +264,7 @@ static struct iommu_domain *samsung_sysmmu_domain_alloc(unsigned int type)
+ 	pgtable_flush(domain->page_table, domain->page_table + NUM_LV1ENTRIES);
+ 
+ 	spin_lock_init(&domain->pgtablelock);
++	domain->domain.pgsize_bitmap = SECT_SIZE | LPAGE_SIZE | SPAGE_SIZE;
+ 
+ 	return &domain->domain;
+ 
+@@ -302,7 +299,7 @@ static inline void samsung_sysmmu_detach_drvdata(struct sysmmu_drvdata *data)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&data->lock, flags);
+-	if (--data->attached_count[0] == 0) {
++	if (data->attached_count[0] && --data->attached_count[0] == 0) {
+ 		if (pm_runtime_active(data->dev))
+ 			__sysmmu_disable(data);
+ 
+@@ -408,13 +405,15 @@ static struct samsung_sysmmu_domain *attach_helper(struct iommu_domain *dom, str
+ }
+ 
+ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
+-				     struct device *dev)
++				     struct device *dev,
++				     struct iommu_domain *old)
+ {
+ 	struct sysmmu_clientdata *client;
+ 	struct samsung_sysmmu_domain *domain;
+ 	struct sysmmu_groupdata *groupdata;
+ 	struct sysmmu_drvdata *drvdata;
+ 	struct iommu_group *group = dev->iommu_group;
++	struct iommu_group *old_group;
+ 	unsigned long flags;
+ 	phys_addr_t page_table;
+ 	int i, ret = -EINVAL;
+@@ -429,6 +428,7 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
+ 		return -EBUSY;
+ 	}
+ 
++	old_group = domain->group;
+ 	domain->group = group;
+ 	groupdata = iommu_group_get_iommudata(group);
+ 	page_table = virt_to_phys(domain->page_table);
+@@ -439,7 +439,8 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
+ 		drvdata = client->sysmmus[i];
+ 
+ 		spin_lock(&drvdata->lock);
+-		if (drvdata->attached_count[0]++ == 0) {
++		if (drvdata->attached_count[0] == 0) {
++			drvdata->attached_count[0] = 1;
+ 			list_add(&drvdata->list[0], &groupdata->sysmmu_list[0]);
+ 			groupdata->has_vcr &= drvdata->has_vcr;
+ 			drvdata->group = group;
+@@ -454,6 +455,8 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
+ 			spin_unlock(&drvdata->lock);
+ 			spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[0], flags);
+ 			goto err_drvdata_add;
++		} else {
++			drvdata->attached_count[0]++;
+ 		}
+ 		spin_unlock(&drvdata->lock);
+ 	}
+@@ -468,11 +471,14 @@ static int samsung_sysmmu_attach_dev(struct iommu_domain *dom,
+ 	return 0;
+ 
+ err_drvdata_add:
++	spin_lock_irqsave(&groupdata->sysmmu_list_lock[0], flags);
+ 	while (i-- > 0) {
+ 		drvdata = client->sysmmus[i];
+ 
+ 		samsung_sysmmu_detach_drvdata(drvdata);
+ 	}
++	spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[0], flags);
++	domain->group = old_group;
+ 
+ 	return ret;
+ }
+@@ -747,7 +753,7 @@ static int samsung_sysmmu_iotlb_sync_map(struct iommu_domain *dom,
+ 		if (end < section_end)
+ 			section_end = end;
+ 
+-		if (lv1ent_section(sent))
++		if (!lv1ent_page(sent))
+ 			goto next_section;
+ 
+ 		pent = page_entry(sent, iova);
+@@ -869,6 +875,7 @@ static struct iommu_group *samsung_sysmmu_device_group(struct device *dev)
+ 	struct platform_device *pdev;
+ 	struct sysmmu_groupdata *groupdata;
+ 	unsigned int i;
++	const char *np_name;
+ 	bool need_unmanaged_domain = false;
+ 
+ 	if (device_iommu_mapped(dev))
+@@ -890,13 +897,16 @@ static struct iommu_group *samsung_sysmmu_device_group(struct device *dev)
+ 	if (of_property_read_bool(np, "samsung,unmanaged-domain"))
+ 		need_unmanaged_domain = true;
+ 
++	np_name = np->name;
+ 	of_node_put(np);
+ 
+ 	group = platform_get_drvdata(pdev);
+ 	if (!group) {
+-		dev_err(dev, "no group in device_node[%s]\n", np->name);
++		dev_err(dev, "no group in device_node[%s]\n", np_name);
++		put_device(&pdev->dev);
+ 		return ERR_PTR(-EPROBE_DEFER);
+ 	}
++	put_device(&pdev->dev);
+ 
+ 	if (iommu_group_get_iommudata(group))
+ 		return group;
+@@ -918,12 +928,19 @@ static struct iommu_group *samsung_sysmmu_device_group(struct device *dev)
+ 
+ 	if (need_unmanaged_domain) {
+ 		int ret;
+-		struct iommu_domain *domain =
+-				iommu_domain_alloc(&platform_bus_type);
++		struct iommu_domain *domain = iommu_paging_domain_alloc(dev);
++
++		if (IS_ERR(domain)) {
++			dev_err(dev, "can't alloc iommu domain\n");
++			iommu_group_put(group);
++			return ERR_CAST(domain);
++		}
+ 
+ 		ret = iommu_attach_group(domain, group);
+ 		if (ret) {
+ 			dev_err(dev, "failed to attach group, ret:%d\n", ret);
++			iommu_domain_free(domain);
++			iommu_group_put(group);
+ 			return ERR_PTR(ret);
+ 		}
+ 	}
+@@ -942,16 +959,26 @@ static int samsung_sysmmu_of_xlate(struct device *dev,
+ 				   const struct of_phandle_args *args)
+ {
+ 	struct platform_device *sysmmu = of_find_device_by_node(args->np);
+-	struct sysmmu_drvdata *data = platform_get_drvdata(sysmmu);
++	struct sysmmu_drvdata *data;
+ 	struct sysmmu_drvdata **new_link;
+ 	struct sysmmu_clientdata *client;
+ 	struct iommu_fwspec *fwspec;
+ 	unsigned int fwid = 0;
+ 	int ret;
+ 
++	if (!sysmmu)
++		return -ENODEV;
++
++	data = platform_get_drvdata(sysmmu);
++	if (!data) {
++		put_device(&sysmmu->dev);
++		return -EPROBE_DEFER;
++	}
++
+ 	ret = iommu_fwspec_add_ids(dev, &fwid, 1);
+ 	if (ret) {
+ 		dev_err(dev, "failed to add fwspec. (err:%d)\n", ret);
++		put_device(&sysmmu->dev);
+ 		return ret;
+ 	}
+ 
+@@ -959,9 +986,12 @@ static int samsung_sysmmu_of_xlate(struct device *dev,
+ 	if (!dev_iommu_priv_get(dev)) {
+ 		client = devres_alloc(samsung_sysmmu_clientdata_release,
+ 				      sizeof(*client), GFP_KERNEL);
+-		if (!client)
++		if (!client) {
++			put_device(&sysmmu->dev);
+ 			return -ENOMEM;
++		}
+ 		dev_iommu_priv_set(dev, client);
++		/* The driver core requires an empty client devres list before probe. */
+ 		devres_add(&sysmmu->dev, client);
+ 	}
+ 
+@@ -969,8 +999,10 @@ static int samsung_sysmmu_of_xlate(struct device *dev,
+ 	new_link = krealloc(client->sysmmus,
+ 			    sizeof(data) * (client->sysmmu_count + 1),
+ 			    GFP_KERNEL);
+-	if (!new_link)
++	if (!new_link) {
++		put_device(&sysmmu->dev);
+ 		return -ENOMEM;
++	}
+ 
+ 	client->sysmmus = new_link;
+ 	client->sysmmus[client->sysmmu_count++] = data;
+@@ -978,11 +1010,12 @@ static int samsung_sysmmu_of_xlate(struct device *dev,
+ 	dev_info(dev, "has sysmmu %s (total count:%d)\n",
+ 		 dev_name(data->dev), client->sysmmu_count);
+ 
++	put_device(&sysmmu->dev);
+ 	return ret;
+ }
+ 
+ static int samsung_sysmmu_set_dev_pasid(struct iommu_domain *dom, struct device *dev,
+-					ioasid_t pasid)
++					ioasid_t pasid, struct iommu_domain *old)
+ {
+ 	struct sysmmu_clientdata *client;
+ 	struct samsung_sysmmu_domain *domain;
+@@ -1061,16 +1094,21 @@ static int samsung_sysmmu_set_dev_pasid(struct iommu_domain *dom, struct device
+ 	for (i = 0; i < (int)client->sysmmu_count; i++) {
+ 		drvdata = client->sysmmus[i];
+ 		spin_lock(&drvdata->lock);
+-		if (drvdata->attached_count[vid]++ == 0) {
++		if (drvdata->attached_count[vid] == 0) {
++			drvdata->attached_count[vid] = 1;
+ 			list_add(&drvdata->list[vid], &groupdata->sysmmu_list[vid]);
+ 			drvdata->pgtable[vid] = page_table;
+-			drvdata->domain = domain;
+ 
+ 			if (pm_runtime_active(drvdata->dev))
+ 				__sysmmu_enable_vid(drvdata, vid);
+ 		} else if (drvdata->pgtable[vid] != page_table) {
+ 			dev_err(dev, "%s vid %u is already attached to other domain\n",
+ 				dev_name(drvdata->dev), vid);
++			spin_unlock(&drvdata->lock);
++			ret = -EBUSY;
++			goto err_pasid_add;
++		} else {
++			drvdata->attached_count[vid]++;
+ 		}
+ 		spin_unlock(&drvdata->lock);
+ 	}
+@@ -1083,6 +1121,27 @@ static int samsung_sysmmu_set_dev_pasid(struct iommu_domain *dom, struct device
+ group_put:
+ 	iommu_group_put(group);
+ 	return ret;
++
++err_pasid_add:
++	while (i-- > 0) {
++		drvdata = client->sysmmus[i];
++		spin_lock(&drvdata->lock);
++		if (drvdata->attached_count[vid] && --drvdata->attached_count[vid] == 0) {
++			list_del(&drvdata->list[vid]);
++			drvdata->pgtable[vid] = 0;
++			if (pm_runtime_active(drvdata->dev))
++				__sysmmu_disable_vid(drvdata, vid);
++		}
++		spin_unlock(&drvdata->lock);
++	}
++	spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[vid], flags);
++
++	vid_map = groupdata->vid_map;
++	do {
++		map = vid_map;
++		cpu_relax();
++	} while ((vid_map = cmpxchg(&groupdata->vid_map, map, map & ~BIT(vid))) != map);
++	goto group_put;
+ }
+ 
+ static void samsung_sysmmu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
+@@ -1116,10 +1175,9 @@ static void samsung_sysmmu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
+ 		if (!drvdata->has_vcr)
+ 			continue;
+ 		spin_lock(&drvdata->lock);
+-		if (--drvdata->attached_count[vid] == 0) {
++		if (drvdata->attached_count[vid] && --drvdata->attached_count[vid] == 0) {
+ 			list_del(&drvdata->list[vid]);
+ 			drvdata->pgtable[vid] = 0;
+-			drvdata->domain = NULL;
+ 			if (pm_runtime_active(drvdata->dev))
+ 				__sysmmu_disable_vid(drvdata, vid);
+ 		}
+@@ -1194,16 +1252,58 @@ static void samsung_sysmmu_get_resv_regions(struct device *dev, struct list_head
+ 	}
+ }
+ 
++static int blocked_domain_attach_dev(struct iommu_domain *dom,
++				     struct device *dev,
++				     struct iommu_domain *old)
++{
++	struct sysmmu_clientdata *client = dev_iommu_priv_get(dev);
++	struct iommu_group *group = dev->iommu_group;
++	struct sysmmu_groupdata *groupdata;
++	unsigned long flags;
++	int i;
++
++	if (!old || old == dom || !client || !group)
++		return 0;
++
++	groupdata = iommu_group_get_iommudata(group);
++	if (!groupdata)
++		return 0;
++
++	spin_lock_irqsave(&groupdata->sysmmu_list_lock[0], flags);
++	for (i = 0; i < (int)client->sysmmu_count; i++) {
++		samsung_sysmmu_detach_drvdata(client->sysmmus[i]);
++	}
++	spin_unlock_irqrestore(&groupdata->sysmmu_list_lock[0], flags);
++
++	return 0;
++}
++
++static int blocked_domain_set_dev_pasid(struct iommu_domain *domain,
++					struct device *dev, ioasid_t pasid,
++					struct iommu_domain *old)
++{
++	if (old && old != domain && old->type != IOMMU_DOMAIN_BLOCKED)
++		samsung_sysmmu_remove_dev_pasid(dev, pasid, old);
++	return 0;
++}
++
++static struct iommu_domain samsung_sysmmu_blocked_domain = {
++	.type	= IOMMU_DOMAIN_BLOCKED,
++	.ops	= &(const struct iommu_domain_ops) {
++		.attach_dev = blocked_domain_attach_dev,
++		.set_dev_pasid = blocked_domain_set_dev_pasid,
++	}
++};
++
+ static struct iommu_ops samsung_sysmmu_ops = {
++	.blocked_domain		= &samsung_sysmmu_blocked_domain,
+ 	.capable		= samsung_sysmmu_capable,
+-	.domain_alloc		= samsung_sysmmu_domain_alloc,
++	.domain_alloc_paging	= samsung_sysmmu_domain_alloc_paging,
+ 	.probe_device		= samsung_sysmmu_probe_device,
+ 	.release_device		= samsung_sysmmu_release_device,
+ 	.device_group		= samsung_sysmmu_device_group,
+ 	.of_xlate		= samsung_sysmmu_of_xlate,
+ 	.get_resv_regions	= samsung_sysmmu_get_resv_regions,
+-	.remove_dev_pasid	= samsung_sysmmu_remove_dev_pasid,
+-	.pgsize_bitmap		= SECT_SIZE | LPAGE_SIZE | SPAGE_SIZE,
+ 	.owner						= THIS_MODULE,
+ 	.default_domain_ops	= &(const struct iommu_domain_ops) {
+ 		.attach_dev		= samsung_sysmmu_attach_dev,
+@@ -1454,13 +1554,16 @@ static int samsung_sysmmu_device_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	mutex_lock(&sysmmu_global_init_lock);
+ 	if (!sysmmu_global_init_done) {
+ 		ret = samsung_sysmmu_init_global();
+ 		if (ret) {
++			mutex_unlock(&sysmmu_global_init_lock);
+ 			dev_err(dev, "failed to initialize global data\n");
+ 			return ret;
+ 		}
+ 	}
++	mutex_unlock(&sysmmu_global_init_lock);
+ 
+ 	ret = iommu_device_sysfs_add(&data->iommu, data->dev,
+ 				     NULL, dev_name(dev));
+@@ -1487,6 +1590,7 @@ static int samsung_sysmmu_device_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ out_sysfs_remove:
++	pm_runtime_disable(dev);
+ 	iommu_device_sysfs_remove(&data->iommu);
+ 	return ret;
+ }
+@@ -1564,4 +1668,5 @@ static struct platform_driver samsung_sysmmu_driver = {
+ };
+ module_platform_driver(samsung_sysmmu_driver);
+ MODULE_SOFTDEP("pre: samsung-iommu-group");
++MODULE_DESCRIPTION("Samsung IOMMU driver");
+ MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
+index d46e6af8b574..8011c1fececf 100644
+--- a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
++++ b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
+@@ -61,6 +61,7 @@
+ #include "pcie-exynos-dbg.h"
+ 
+ #include <linux/dma-map-ops.h>
++#include <linux/scatterlist.h>
+ #include <soc/google/s2mpu.h>
+ #include "../../../iommu/exynos-pcie-iommu-exp.h"
+ 
+@@ -70,6 +71,7 @@ static struct separated_msi_vector sep_msi_vec[MAX_RC_NUM][PCIE_MAX_SEPA_IRQ_NUM
+ /* currnet_cnt & current_cnt2 for EOM test */
+ static int current_cnt;
+ static int current_cnt2;
++static DEFINE_MUTEX(eom_cnt_lock);
+ 
+ static struct pci_dev *exynos_pcie_get_pci_dev(struct dw_pcie_rp *pp);
+ 
+@@ -84,7 +86,7 @@ static struct exynos_pm_qos_request exynos_pcie_int_qos[MAX_RC_NUM];
+ #define pcie_ch_to_hsi(ch_num)	((ch_num) + 1)
+ #if IS_ENABLED(CONFIG_GS_S2MPU) || IS_ENABLED(CONFIG_EXYNOS_PCIE_IOMMU)
+ static const struct dma_map_ops pcie_dma_ops;
+-static struct device fake_dma_dev;
++static struct device fake_dma_dev __maybe_unused;
+ #define to_pci_dev_from_dev(dev) container_of((dev), struct pci_dev, dev)
+ 
+ #define MODEM_CH_NUM    0
+@@ -148,11 +150,15 @@ unsigned char s2mpu_get_and_modify(struct exynos_pcie *exynos_pcie,
+ 	return val;
+ }
+ 
++static int get_ch_num(struct pci_dev *epdev);
++
+ void s2mpu_update_refcnt(struct device *dev,
+ 			 dma_addr_t dma_addr, size_t size, bool incr,
+ 			 enum dma_data_direction dir)
+ {
+-	struct exynos_pcie *exynos_pcie = &g_pcie_rc[WIFI_CH_NUM];
++	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
++	int ch_num = get_ch_num(epdev);
++	struct exynos_pcie *exynos_pcie;
+ 	phys_addr_t align_addr;
+ 	size_t align_size;
+ 	unsigned char *refcnt_ptr;
+@@ -160,27 +166,26 @@ void s2mpu_update_refcnt(struct device *dev,
+ 	unsigned char refcnt;
+ 	unsigned long flags;
+ 
++	if (ch_num < 0 || ch_num >= MAX_RC_NUM)
++		return;
++	exynos_pcie = &g_pcie_rc[ch_num];
++
+ 	/* Align to 4K as required by S2MPU */
+ 	s2mpu_get_alignment(dma_addr, size, &align_addr, &align_size);
+ 
+-	/* Get the pointer into the ref count array used to keep track of
+-	 * the number of map and unmap calls for 4K blocks
+-	 * needed by the S2MPU.
+-	 * This is needed because there may be a few skbs within one 4K
+-	 * aligned block and we need to ensure that we don't prematurely
+-	 * disable access to this skb by calling s2mpu_close.
++	/* Put lock on lookup and loop to protect phys_mem_list and
++	 * s2mpu_open/s2mpu_close for align_size over 4K.
+ 	 */
++	spin_lock_irqsave(&exynos_pcie->s2mpu_refcnt_lock, flags);
+ 	refcnt_ptr = s2mpu_get_refcnt_ptr(exynos_pcie, align_addr);
+ 	if (!refcnt_ptr) {
++		spin_unlock_irqrestore(&exynos_pcie->s2mpu_refcnt_lock, flags);
+ 		dev_err(dev,
+ 			"s2mpu refcnt_ptr failed addr=%pad, size=%zx\n",
+ 			&dma_addr, size);
+ 		return;
+ 	}
+ 
+-	/* Put lock on while-loop to protect race condition on
+-	 * s2mpu_open/s2mpu_close and the case of align_size over 4K */
+-	spin_lock_irqsave(&exynos_pcie->s2mpu_refcnt_lock, flags);
+ 	while (align_size != 0) {
+ 		if (incr) {
+ 			refcnt = s2mpu_get_and_modify(exynos_pcie, refcnt_ptr,
+@@ -193,6 +198,7 @@ void s2mpu_update_refcnt(struct device *dev,
+ 				ret = s2mpu_open(exynos_pcie->s2mpu,
+ 						 align_addr, ALIGN_SIZE, dir);
+ 				if (ret) {
++					*refcnt_ptr = 0;
+ 					dev_err(dev,
+ 						"s2mpu_open failed addr=%pad, size=%zx\n",
+ 						&dma_addr, size);
+@@ -210,6 +216,7 @@ void s2mpu_update_refcnt(struct device *dev,
+ 				ret = s2mpu_close(exynos_pcie->s2mpu,
+ 						  align_addr, ALIGN_SIZE, dir);
+ 				if (ret) {
++					*refcnt_ptr = 1;
+ 					dev_err(dev,
+ 						"s2mpu_close failed addr=%pad, size=%zx\n",
+ 						&dma_addr, size);
+@@ -233,6 +240,13 @@ static int get_ch_num(struct pci_dev *epdev)
+ 	return ch_num;
+ }
+ 
++static struct device *pcie_dma_parent_dev(struct exynos_pcie *exynos_pcie)
++{
++	if (exynos_pcie && exynos_pcie->pci && exynos_pcie->pci->dev)
++		return exynos_pcie->pci->dev;
++	return &fake_dma_dev;
++}
++
+ static void *pcie_dma_alloc_attrs(struct device *dev, size_t size,
+ 				  dma_addr_t *dma_handle, gfp_t flag,
+ 				  unsigned long attrs)
+@@ -241,10 +255,13 @@ static void *pcie_dma_alloc_attrs(struct device *dev, size_t size,
+ 	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+ 	int ch_num = get_ch_num(epdev);
+ 	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct device *rc_dev = pcie_dma_parent_dev(exynos_pcie);
+ 	int ret;
+ 
+-	cpu_addr = dma_alloc_attrs(&fake_dma_dev, size,
+-				   dma_handle, flag, attrs);
++	cpu_addr = dma_alloc_attrs(rc_dev, size, dma_handle, flag, attrs);
++	if (!cpu_addr)
++		return NULL;
++
+ 	if (exynos_pcie->s2mpu) {
+ 		s2mpu_update_refcnt(dev, *dma_handle, size, true, DMA_BIDIRECTIONAL);
+ 	} else if (exynos_pcie->use_sysmmu) {
+@@ -252,8 +269,7 @@ static void *pcie_dma_alloc_attrs(struct device *dev, size_t size,
+ 				     DMA_BIDIRECTIONAL, pcie_ch_to_hsi(ch_num));
+ 		if (ret != 0) {
+ 			pr_err("Can't map PCIe SysMMU table!\n");
+-			dma_free_attrs(&fake_dma_dev, size,
+-				       cpu_addr, *dma_handle, attrs);
++			dma_free_attrs(rc_dev, size, cpu_addr, *dma_handle, attrs);
+ 			return NULL;
+ 		}
+ 	}
+@@ -268,27 +284,32 @@ static void pcie_dma_free_attrs(struct device *dev, size_t size,
+ 	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+ 	int ch_num = get_ch_num(epdev);
+ 	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct device *rc_dev = pcie_dma_parent_dev(exynos_pcie);
+ 
+-	dma_free_attrs(&fake_dma_dev, size, cpu_addr, dma_addr, attrs);
+ 	if (exynos_pcie->s2mpu)
+ 		s2mpu_update_refcnt(dev, dma_addr, size, false, DMA_BIDIRECTIONAL);
+ 	else if (exynos_pcie->use_sysmmu)
+ 		pcie_iommu_unmap(dma_addr, size, pcie_ch_to_hsi(ch_num));
++	dma_free_attrs(rc_dev, size, cpu_addr, dma_addr, attrs);
+ }
+ 
+-static dma_addr_t pcie_dma_map_page(struct device *dev, struct page *page,
+-				    size_t offset, size_t size,
+-				    enum dma_data_direction dir,
++static dma_addr_t pcie_dma_map_phys(struct device *dev, phys_addr_t phys,
++				    size_t size, enum dma_data_direction dir,
+ 				    unsigned long attrs)
+ {
+ 	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+ 	int ch_num = get_ch_num(epdev);
+ 	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct device *rc_dev = pcie_dma_parent_dev(exynos_pcie);
+ 	dma_addr_t dma_addr;
+ 	int ret;
+ 
+-	dma_addr = dma_map_page_attrs(&fake_dma_dev, page, offset,
+-				      size, dir, attrs);
++	if (unlikely(attrs & DMA_ATTR_MMIO))
++		return DMA_MAPPING_ERROR;
++
++	dma_addr = dma_map_phys(rc_dev, phys, size, dir, attrs);
++	if (dma_mapping_error(rc_dev, dma_addr))
++		return DMA_MAPPING_ERROR;
+ 	if (exynos_pcie->s2mpu) {
+ 		s2mpu_update_refcnt(dev, dma_addr, size, true, dir);
+ 	} else if (exynos_pcie->use_sysmmu) {
+@@ -296,26 +317,132 @@ static dma_addr_t pcie_dma_map_page(struct device *dev, struct page *page,
+ 				     dir, pcie_ch_to_hsi(ch_num));
+ 		if (ret != 0) {
+ 			pr_err("DMA map - Can't map PCIe SysMMU table!!!\n");
+-			return 0;
++			dma_unmap_phys(rc_dev, dma_addr, size, dir, attrs);
++			return DMA_MAPPING_ERROR;
+ 		}
+ 	}
+ 	return dma_addr;
+ }
+ 
+-static void pcie_dma_unmap_page(struct device *dev, dma_addr_t dma_addr,
++static void pcie_dma_unmap_phys(struct device *dev, dma_addr_t dma_addr,
+ 				size_t size, enum dma_data_direction dir,
+ 				unsigned long attrs)
+ {
+ 	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
+ 	int ch_num = get_ch_num(epdev);
+ 	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct device *rc_dev = pcie_dma_parent_dev(exynos_pcie);
+ 
+-	dma_unmap_page_attrs(&fake_dma_dev, dma_addr, size, dir, attrs);
++	if (unlikely(attrs & DMA_ATTR_MMIO))
++		return;
+ 
+ 	if (exynos_pcie->s2mpu)
+ 		s2mpu_update_refcnt(dev, dma_addr, size, false, dir);
+ 	else if (exynos_pcie->use_sysmmu)
+ 		pcie_iommu_unmap(dma_addr, size, pcie_ch_to_hsi(ch_num));
++
++	dma_unmap_phys(rc_dev, dma_addr, size, dir, attrs);
++}
++
++static int pcie_dma_map_sg(struct device *dev, struct scatterlist *sg,
++			   int nents, enum dma_data_direction dir,
++			   unsigned long attrs)
++{
++	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
++	int ch_num = get_ch_num(epdev);
++	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct device *rc_dev = pcie_dma_parent_dev(exynos_pcie);
++	struct scatterlist *s;
++	int mapped, i, j, ret;
++
++	mapped = dma_map_sg_attrs(rc_dev, sg, nents, dir, attrs);
++	if (mapped <= 0)
++		return mapped ? mapped : -EIO;
++
++	for_each_sg(sg, s, mapped, i) {
++		dma_addr_t addr = sg_dma_address(s);
++		size_t len = sg_dma_len(s);
++
++		if (exynos_pcie->s2mpu) {
++			s2mpu_update_refcnt(dev, addr, len, true, dir);
++		} else if (exynos_pcie->use_sysmmu) {
++			ret = pcie_iommu_map(addr, addr, len, dir,
++					     pcie_ch_to_hsi(ch_num));
++			if (ret != 0) {
++				pr_err("DMA map_sg - Can't map PCIe SysMMU table!\n");
++				for_each_sg(sg, s, i, j)
++					pcie_iommu_unmap(sg_dma_address(s),
++							 sg_dma_len(s),
++							 pcie_ch_to_hsi(ch_num));
++				dma_unmap_sg_attrs(rc_dev, sg, nents, dir, attrs);
++				return -EIO;
++			}
++		}
++	}
++
++	return mapped;
++}
++
++static void pcie_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
++			      int nents, enum dma_data_direction dir,
++			      unsigned long attrs)
++{
++	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
++	int ch_num = get_ch_num(epdev);
++	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct device *rc_dev = pcie_dma_parent_dev(exynos_pcie);
++	struct scatterlist *s;
++	int i;
++
++	for_each_sg(sg, s, nents, i) {
++		dma_addr_t addr = sg_dma_address(s);
++		size_t len = sg_dma_len(s);
++
++		if (!len)
++			continue;
++		if (exynos_pcie->s2mpu)
++			s2mpu_update_refcnt(dev, addr, len, false, dir);
++		else if (exynos_pcie->use_sysmmu)
++			pcie_iommu_unmap(addr, len, pcie_ch_to_hsi(ch_num));
++	}
++
++	dma_unmap_sg_attrs(rc_dev, sg, nents, dir, attrs);
++}
++
++static void pcie_dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
++					 size_t size, enum dma_data_direction dir)
++{
++	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
++	struct exynos_pcie *exynos_pcie = &g_pcie_rc[get_ch_num(epdev)];
++
++	dma_sync_single_for_cpu(pcie_dma_parent_dev(exynos_pcie), addr, size, dir);
++}
++
++static void pcie_dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
++					    size_t size, enum dma_data_direction dir)
++{
++	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
++	struct exynos_pcie *exynos_pcie = &g_pcie_rc[get_ch_num(epdev)];
++
++	dma_sync_single_for_device(pcie_dma_parent_dev(exynos_pcie), addr, size, dir);
++}
++
++static void pcie_dma_sync_sg_for_cpu(struct device *dev, struct scatterlist *sg,
++				     int nents, enum dma_data_direction dir)
++{
++	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
++	struct exynos_pcie *exynos_pcie = &g_pcie_rc[get_ch_num(epdev)];
++
++	dma_sync_sg_for_cpu(pcie_dma_parent_dev(exynos_pcie), sg, nents, dir);
++}
++
++static void pcie_dma_sync_sg_for_device(struct device *dev, struct scatterlist *sg,
++					int nents, enum dma_data_direction dir)
++{
++	struct pci_dev *epdev = to_pci_dev_from_dev(dev);
++	struct exynos_pcie *exynos_pcie = &g_pcie_rc[get_ch_num(epdev)];
++
++	dma_sync_sg_for_device(pcie_dma_parent_dev(exynos_pcie), sg, nents, dir);
+ }
+ 
+ static const struct dma_map_ops pcie_dma_ops = {
+@@ -323,16 +450,14 @@ static const struct dma_map_ops pcie_dma_ops = {
+ 	.free = pcie_dma_free_attrs,
+ 	.mmap = NULL,
+ 	.get_sgtable = NULL,
+-	.map_page = pcie_dma_map_page,
+-	.unmap_page = pcie_dma_unmap_page,
+-	.map_sg = NULL,
+-	.unmap_sg = NULL,
+-	.map_resource = NULL,
+-	.unmap_resource = NULL,
+-	.sync_single_for_cpu = NULL,
+-	.sync_single_for_device = NULL,
+-	.sync_sg_for_cpu = NULL,
+-	.sync_sg_for_device = NULL,
++	.map_phys = pcie_dma_map_phys,
++	.unmap_phys = pcie_dma_unmap_phys,
++	.map_sg = pcie_dma_map_sg,
++	.unmap_sg = pcie_dma_unmap_sg,
++	.sync_single_for_cpu = pcie_dma_sync_single_for_cpu,
++	.sync_single_for_device = pcie_dma_sync_single_for_device,
++	.sync_sg_for_cpu = pcie_dma_sync_sg_for_cpu,
++	.sync_sg_for_device = pcie_dma_sync_sg_for_device,
+ 	.cache_sync = NULL,
+ 	.dma_supported = NULL,
+ 	.get_required_mask = NULL,
+@@ -343,13 +468,15 @@ static const struct dma_map_ops pcie_dma_ops = {
+ 
+ static void save_pma_regs(struct exynos_pcie *exynos_pcie)
+ {
+-	struct device *dev = exynos_pcie->pci->dev;
++	struct device *dev;
+ 	u32 *save;
+ 	int i;
+ 
+ 	if (!exynos_pcie)
+ 		return;
+ 
++	dev = exynos_pcie->pci->dev;
++
+ 	if (exynos_pcie->pma_regs_valid)
+ 		return;
+ 
+@@ -364,7 +491,7 @@ static void save_pma_regs(struct exynos_pcie *exynos_pcie)
+ 
+ static void restore_pma_regs(struct exynos_pcie *exynos_pcie)
+ {
+-	struct device *dev = exynos_pcie->pci->dev;
++	struct device *dev;
+ 	u32 *save;
+ 	u32 val;
+ 	int i;
+@@ -372,6 +499,8 @@ static void restore_pma_regs(struct exynos_pcie *exynos_pcie)
+ 	if (!exynos_pcie)
+ 		return;
+ 
++	dev = exynos_pcie->pci->dev;
++
+ 	if (!exynos_pcie->pma_regs_valid) {
+ 		dev_err(dev, "pma regs are not valid, restore skipped\n");
+ 		return;
+@@ -550,7 +679,7 @@ static ssize_t exynos_pcie_eom1_show(struct device *dev, struct device_attribute
+ 	int i = 0, ret;
+ 
+ 	if (!eom_result) {
+-		len += snprintf(buf + len, PAGE_SIZE, "eom_result structure is NULL !!!\n");
++		len += sysfs_emit_at(buf, len, "eom_result structure is NULL !!!\n");
+ 
+ 		goto exit;
+ 	}
+@@ -559,12 +688,13 @@ static ssize_t exynos_pcie_eom1_show(struct device *dev, struct device_attribute
+ 	if (ret)
+ 		lane_width = 0;
+ 
++	mutex_lock(&eom_cnt_lock);
+ 	while (current_cnt != EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX) {
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"%u %u %lu\n",
+-				eom_result[i][current_cnt].phase,
+-				eom_result[i][current_cnt].vref,
+-				eom_result[i][current_cnt].err_cnt);
++		len += sysfs_emit_at(buf, len,
++				     "%u %u %lu\n",
++				     eom_result[i][current_cnt].phase,
++				     eom_result[i][current_cnt].vref,
++				     eom_result[i][current_cnt].err_cnt);
+ 		current_cnt++;
+ 		test_cnt++;
+ 		if (test_cnt == 100)
+@@ -573,6 +703,7 @@ static ssize_t exynos_pcie_eom1_show(struct device *dev, struct device_attribute
+ 
+ 	if (current_cnt == EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX)
+ 		current_cnt = 0;
++	mutex_unlock(&eom_cnt_lock);
+ 
+ exit:
+ 	return len;
+@@ -592,8 +723,10 @@ static ssize_t exynos_pcie_eom1_store(struct device *dev, struct device_attribut
+ 			exynos_pcie->phy_ops.phy_eom(dev, exynos_pcie->phy_base);
+ 
+ 		/* reset the counter before start eom_show() func. */
++		mutex_lock(&eom_cnt_lock);
+ 		current_cnt = 0;
+ 		current_cnt2 = 0;
++		mutex_unlock(&eom_cnt_lock);
+ 
+ 		break;
+ 	}
+@@ -625,7 +758,7 @@ static ssize_t exynos_pcie_eom2_show(struct device *dev, struct device_attribute
+ 	int i = 1, ret;
+ 
+ 	if (!eom_result) {
+-		len += snprintf(buf + len, PAGE_SIZE, "eom_result structure is NULL!!\n");
++		len += sysfs_emit_at(buf, len, "eom_result structure is NULL!!\n");
+ 
+ 		goto exit;
+ 	}
+@@ -633,23 +766,24 @@ static ssize_t exynos_pcie_eom2_show(struct device *dev, struct device_attribute
+ 	ret = of_property_read_u32(np, "num-lanes", &lane_width);
+ 	if (ret) {
+ 		lane_width = 0;
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"can't get num of lanes!!\n");
++		len += sysfs_emit_at(buf, len,
++				     "can't get num of lanes!!\n");
+ 		goto exit;
+ 	}
+ 
+ 	if (lane_width == 1) {
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"EOM2NULL\n");
++		len += sysfs_emit_at(buf, len,
++				     "EOM2NULL\n");
+ 		goto exit;
+ 	}
+ 
++	mutex_lock(&eom_cnt_lock);
+ 	while (current_cnt2 != EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX) {
+-		len += snprintf(buf + len, PAGE_SIZE,
+-				"%u %u %lu\n",
+-				eom_result[i][current_cnt2].phase,
+-				eom_result[i][current_cnt2].vref,
+-				eom_result[i][current_cnt2].err_cnt);
++		len += sysfs_emit_at(buf, len,
++				     "%u %u %lu\n",
++				     eom_result[i][current_cnt2].phase,
++				     eom_result[i][current_cnt2].vref,
++				     eom_result[i][current_cnt2].err_cnt);
+ 		current_cnt2++;
+ 		test_cnt++;
+ 		if (test_cnt == 100)
+@@ -658,6 +792,7 @@ static ssize_t exynos_pcie_eom2_show(struct device *dev, struct device_attribute
+ 
+ 	if (current_cnt2 == EOM_PH_SEL_MAX * EOM_DEF_VREF_MAX)
+ 		current_cnt2 = 0;
++	mutex_unlock(&eom_cnt_lock);
+ 
+ exit:
+ 	return len;
+@@ -674,7 +809,7 @@ static ssize_t l12_state_show(struct device *dev,
+ 
+ 	ret = scnprintf(buf, PAGE_SIZE, "l1ss_ctrl_id_state = 0x%08x\n",
+ 			exynos_pcie->l1ss_ctrl_id_state);
+-	ret += scnprintf(buf, PAGE_SIZE, "LTSSM: 0x%08x, PM_STATE = 0x%08x\n",
++	ret += scnprintf(buf + ret, PAGE_SIZE - ret, "LTSSM: 0x%08x, PM_STATE = 0x%08x\n",
+ 			 exynos_elbi_read(exynos_pcie, PCIE_ELBI_RDLH_LINKUP),
+ 			 exynos_phy_pcs_read(exynos_pcie, PM_POWER_STATE));
+ 	return ret;
+@@ -1202,6 +1337,8 @@ static inline void remove_pcie_sys_file(struct device *dev)
+ 	struct pci_dev *pdev = to_pci_dev_from_dev(dev);
+ 
+ 	device_remove_file(dev, &dev_attr_pcie_rc_test);
++	device_remove_file(dev, &dev_attr_eom1);
++	device_remove_file(dev, &dev_attr_eom2);
+ 	device_remove_file(dev, &dev_attr_l12_state);
+ 	device_remove_file(dev, &dev_attr_link_speed);
+ 	device_remove_file(dev, &dev_attr_link_state);
+@@ -1218,8 +1355,14 @@ static int exynos_pcie_rc_clock_enable(struct dw_pcie_rp *pp, int enable)
+ 	int ret = 0;
+ 
+ 	if (enable) {
+-		for (i = 0; i < exynos_pcie->pcie_clk_num; i++)
++		for (i = 0; i < exynos_pcie->pcie_clk_num; i++) {
+ 			ret = clk_prepare_enable(clks->pcie_clks[i]);
++			if (ret) {
++				while (--i >= 0)
++					clk_disable_unprepare(clks->pcie_clks[i]);
++				break;
++			}
++		}
+ 	} else {
+ 		for (i = 0; i < exynos_pcie->pcie_clk_num; i++)
+ 			clk_disable_unprepare(clks->pcie_clks[i]);
+@@ -1382,7 +1525,7 @@ static void exynos_pcie_rc_prog_viewport_cfg0(struct dw_pcie_rp *pp, u32 busdev)
+ 				   pp->cfg0_base + pp->cfg0_size - 1);
+ 	exynos_pcie_rc_wr_own_conf(pp, PCIE_ATU_LOWER_TARGET_OUTBOUND0, 4, busdev);
+ 	exynos_pcie_rc_wr_own_conf(pp, PCIE_ATU_UPPER_TARGET_OUTBOUND0, 4, 0);
+-	exynos_pcie_rc_wr_own_conf(pp, PCIE_ATU_CR1_OUTBOUND0, 4, PCIE_ATU_TYPE_CFG0);
++	exynos_pcie_rc_wr_own_conf(pp, PCIE_ATU_CR1_OUTBOUND0, 4, EXYNOS_PCIE_ATU_TYPE_CFG0);
+ 	exynos_pcie_rc_wr_own_conf(pp, PCIE_ATU_CR2_OUTBOUND0, 4, EXYNOS_PCIE_ATU_ENABLE);
+ }
+ 
+@@ -1653,19 +1796,16 @@ void exynos_pcie_rc_write_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg,
+ 	exynos_pcie_rc_wr_own_conf(pp, reg, size, val);
+ }
+ 
+-static int exynos_pcie_rc_link_up(struct dw_pcie *pci)
++static bool exynos_pcie_rc_link_up(struct dw_pcie *pci)
+ {
+ 	struct exynos_pcie *exynos_pcie = to_exynos_pcie(pci);
+ 	u32 val;
+ 
+ 	if (exynos_pcie->state != STATE_LINK_UP)
+-		return 0;
++		return false;
+ 
+ 	val = exynos_elbi_read(exynos_pcie, PCIE_ELBI_RDLH_LINKUP) & PCIE_ELBI_LTSSM_STATE_MASK;
+-	if (val >= S_RCVRY_LOCK && val <= S_L1_IDLE)
+-		return 1;
+-
+-	return 0;
++	return val >= S_RCVRY_LOCK && val <= S_L1_IDLE;
+ }
+ 
+ static const struct dw_pcie_ops dw_pcie_ops = {
+@@ -1791,10 +1931,10 @@ static int exynos_pcie_rc_parse_dt(struct device *dev, struct exynos_pcie *exyno
+ 		exynos_pcie->max_link_speed = LINK_SPEED_GEN1;
+ 	}
+ 
+-	if (of_property_read_u32(np, "chip-ver", &exynos_pcie->chip_ver)) {
+-		dev_err(dev, "Failed to parse the number of chip-ver, default '0'\n");
++	if (!of_property_present(np, "chip-ver"))
+ 		exynos_pcie->chip_ver = 0;
+-	}
++	else if (of_property_read_u32(np, "chip-ver", &exynos_pcie->chip_ver))
++		return dev_err_probe(dev, -EINVAL, "Invalid chip-ver\n");
+ 
+ 	if (of_property_read_u32(np, "num-lanes", &exynos_pcie->num_lanes)) {
+ 		dev_err(dev, "Failed to parse the # of lanes, default '1'\n");
+@@ -2014,21 +2154,15 @@ static int exynos_pcie_rc_parse_dt(struct device *dev, struct exynos_pcie *exyno
+ 	}
+ 
+ 	/* SSD & WIFI power control */
+-	exynos_pcie->wlan_gpio = devm_gpiod_get_optional(dev, "pcie,wlan", GPIOD_ASIS);
+-	if (IS_ERR_OR_NULL(exynos_pcie->wlan_gpio)) {
+-		dev_err(dev, "wlan gpio is not defined -> don't use wifi through pcie#%d\n",
+-			exynos_pcie->ch_num);
+-	} else {
+-		gpiod_direction_output(exynos_pcie->wlan_gpio, 0);
+-	}
++	exynos_pcie->wlan_gpio = devm_gpiod_get_optional(dev, "pcie,wlan", GPIOD_OUT_LOW);
++	if (IS_ERR(exynos_pcie->wlan_gpio))
++		return dev_err_probe(dev, PTR_ERR(exynos_pcie->wlan_gpio),
++				     "Cannot configure wlan GPIO\n");
+ 
+-	exynos_pcie->ssd_gpio = devm_gpiod_get_optional(dev, "pcie,ssd", GPIOD_ASIS);
+-	if (IS_ERR_OR_NULL(exynos_pcie->ssd_gpio)) {
+-		dev_err(dev, "ssd gpio is not defined -> don't use ssd through pcie#%d\n",
+-			exynos_pcie->ch_num);
+-	} else {
+-		gpiod_direction_output(exynos_pcie->ssd_gpio, 0);
+-	}
++	exynos_pcie->ssd_gpio = devm_gpiod_get_optional(dev, "pcie,ssd", GPIOD_OUT_LOW);
++	if (IS_ERR(exynos_pcie->ssd_gpio))
++		return dev_err_probe(dev, PTR_ERR(exynos_pcie->ssd_gpio),
++				     "Cannot configure ssd GPIO\n");
+ 
+ 	return 0;
+ }
+@@ -2060,13 +2194,19 @@ static int exynos_pcie_rc_get_pin_state(struct platform_device *pdev,
+ 	}
+ 	exynos_pcie->pin_state[PCIE_PIN_IDLE] =
+ 		pinctrl_lookup_state(exynos_pcie->pcie_pinctrl, "idle");
+-	if (IS_ERR(exynos_pcie->pin_state[PCIE_PIN_IDLE]))
+-		dev_err(&pdev->dev, "No idle pin state(but it's OK)!!\n");
+-	else
+-		pinctrl_select_state(exynos_pcie->pcie_pinctrl,
+-				     exynos_pcie->pin_state[PCIE_PIN_IDLE]);
++	if (IS_ERR(exynos_pcie->pin_state[PCIE_PIN_IDLE])) {
++		int err = PTR_ERR(exynos_pcie->pin_state[PCIE_PIN_IDLE]);
+ 
+-	return 0;
++		return err == -ENODEV ? 0 : err;
++	}
++
++	return pinctrl_select_state(exynos_pcie->pcie_pinctrl,
++				    exynos_pcie->pin_state[PCIE_PIN_IDLE]);
++}
++
++static void exynos_pcie_clk_put(void *data)
++{
++	clk_put(data);
+ }
+ 
+ static int exynos_pcie_rc_clock_get(struct dw_pcie_rp *pp)
+@@ -2084,21 +2224,21 @@ static int exynos_pcie_rc_clock_get(struct dw_pcie_rp *pp)
+ 	total_clk_num = exynos_pcie->pcie_clk_num + exynos_pcie->phy_clk_num;
+ 
+ 	for (i = 0; i < total_clk_num; i++) {
+-		if (i < exynos_pcie->pcie_clk_num) {
+-			clks->pcie_clks[i] = of_clk_get(dev->of_node, i);
+-			if (IS_ERR(clks->pcie_clks[i])) {
+-				dev_err(dev, "Failed to get pcie clock\n");
++		struct clk *clk = of_clk_get(dev->of_node, i);
+ 
+-				return -ENODEV;
+-			}
++		if (IS_ERR(clk)) {
++			dev_err(dev, "Failed to get pcie clock\n");
++			return -ENODEV;
++		}
++		if (devm_add_action_or_reset(dev, exynos_pcie_clk_put, clk)) {
++			dev_err(dev, "Failed to register pcie clock cleanup\n");
++			return -ENOMEM;
++		}
++		if (i < exynos_pcie->pcie_clk_num) {
++			clks->pcie_clks[i] = clk;
+ 		} else {
+ 			phy_count = i - exynos_pcie->pcie_clk_num;
+-			clks->phy_clks[phy_count] = of_clk_get(dev->of_node, i);
+-			if (IS_ERR(clks->phy_clks[i])) {
+-				dev_err(dev, "Failed to get pcie clock\n");
+-
+-				return -ENODEV;
+-			}
++			clks->phy_clks[phy_count] = clk;
+ 		}
+ 	}
+ 
+@@ -2133,6 +2273,8 @@ static int exynos_pcie_rc_get_resource(struct platform_device *pdev,
+ 	int ret;
+ 
+ 	temp_rsc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "elbi");
++	if (!temp_rsc)
++		return -ENODEV;
+ 	exynos_pcie->elbi_base_physical_addr = temp_rsc->start;
+ 	exynos_pcie->elbi_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
+ 	if (IS_ERR(exynos_pcie->elbi_base)) {
+@@ -2142,13 +2284,17 @@ static int exynos_pcie_rc_get_resource(struct platform_device *pdev,
+ 	}
+ 
+ 	temp_rsc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "udbg");
+-	exynos_pcie->udbg_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
+-	if (temp_rsc && IS_ERR(exynos_pcie->udbg_base)) {
+-		ret = PTR_ERR(exynos_pcie->udbg_base);
+-		return ret;
++	if (temp_rsc) {
++		exynos_pcie->udbg_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
++		if (IS_ERR(exynos_pcie->udbg_base)) {
++			ret = PTR_ERR(exynos_pcie->udbg_base);
++			return ret;
++		}
+ 	}
+ 
+ 	temp_rsc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "phy");
++	if (!temp_rsc)
++		return -ENODEV;
+ 	exynos_pcie->phy_base_physical_addr = temp_rsc->start;
+ 	exynos_pcie->phy_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
+ 	if (IS_ERR(exynos_pcie->phy_base)) {
+@@ -2158,6 +2304,8 @@ static int exynos_pcie_rc_get_resource(struct platform_device *pdev,
+ 	}
+ 
+ 	temp_rsc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sysreg");
++	if (!temp_rsc)
++		return -ENODEV;
+ 	exynos_pcie->sysreg_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
+ 	if (IS_ERR(exynos_pcie->sysreg_base)) {
+ 		ret = PTR_ERR(exynos_pcie->sysreg_base);
+@@ -2166,6 +2314,8 @@ static int exynos_pcie_rc_get_resource(struct platform_device *pdev,
+ 	}
+ 
+ 	temp_rsc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dbi");
++	if (!temp_rsc)
++		return -ENODEV;
+ 	exynos_pcie->rc_dbi_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
+ 	if (IS_ERR(exynos_pcie->rc_dbi_base)) {
+ 		ret = PTR_ERR(exynos_pcie->rc_dbi_base);
+@@ -2174,6 +2324,8 @@ static int exynos_pcie_rc_get_resource(struct platform_device *pdev,
+ 	}
+ 
+ 	temp_rsc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pcs");
++	if (!temp_rsc)
++		return -ENODEV;
+ 	exynos_pcie->phy_pcs_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
+ 	if (IS_ERR(exynos_pcie->phy_pcs_base)) {
+ 		ret = PTR_ERR(exynos_pcie->phy_pcs_base);
+@@ -2183,6 +2335,8 @@ static int exynos_pcie_rc_get_resource(struct platform_device *pdev,
+ 
+ 	if (exynos_pcie->use_ia) {
+ 		temp_rsc = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ia");
++		if (!temp_rsc)
++			return -ENODEV;
+ 		exynos_pcie->ia_base_physical_addr = temp_rsc->start;
+ 		exynos_pcie->ia_base = devm_ioremap_resource(&pdev->dev, temp_rsc);
+ 		if (IS_ERR(exynos_pcie->ia_base)) {
+@@ -3377,7 +3531,7 @@ static int exynos_pcie_rc_establish_link(struct dw_pcie_rp *pp)
+ 
+ int exynos_pcie_rc_poweron(int ch_num)
+ {
+-	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct exynos_pcie *exynos_pcie;
+ 	struct dw_pcie *pci;
+ 	struct dw_pcie_rp *pp;
+ 	struct device *dev;
+@@ -3385,11 +3539,12 @@ int exynos_pcie_rc_poweron(int ch_num)
+ 	unsigned long flags;
+ 	u32 val;
+ 
+-	if (!exynos_pcie) {
++	if (ch_num < 0 || ch_num >= MAX_RC_NUM || !g_pcie_rc[ch_num].pci) {
+ 		pr_err("%s: ch#%d PCIe device is not loaded\n", __func__, ch_num);
+ 
+ 		return -ENODEV;
+ 	}
++	exynos_pcie = &g_pcie_rc[ch_num];
+ 
+ 	pci = exynos_pcie->pci;
+ 	pp = &pci->pp;
+@@ -3408,6 +3563,12 @@ int exynos_pcie_rc_poweron(int ch_num)
+ 		ret = exynos_pcie_rc_clock_enable(pp, PCIE_ENABLE_CLOCK);
+ 		dev_dbg(dev, "pcie clk enable, ret value = %d\n", ret);
+ 		logbuffer_log(exynos_pcie->log, "pcie clk enable, ret value = %d", ret);
++		if (ret) {
++			dev_err(dev, "pcie clk enable failed (%d)\n", ret);
++			if (exynos_pcie->use_pcieon_sleep)
++				pcie_is_linkup = 0;
++			return ret;
++		}
+ 
+ #if IS_ENABLED(CONFIG_CPU_IDLE)
+ 		if (exynos_pcie->use_sicd) {
+@@ -3484,7 +3645,7 @@ int exynos_pcie_rc_poweron(int ch_num)
+ 					dev_err(dev, "%s: Failed MSI initialization(%d)\n",
+ 						__func__, ret);
+ 
+-					return ret;
++					goto poweron_fail;
+ 				}
+ 			}
+ 
+@@ -3502,14 +3663,16 @@ int exynos_pcie_rc_poweron(int ch_num)
+ 				pci_store_saved_state(exynos_pcie->pci_dev);
+ 
+ 			exynos_pcie->ep_pci_dev = exynos_pcie_get_pci_dev(&pci->pp);
++			if (!exynos_pcie->ep_pci_dev) {
++				dev_err(dev, "Failed to find EP pci_dev after rescan\n");
++				goto poweron_fail;
++			}
+ 
+ #if IS_ENABLED(CONFIG_GS_S2MPU) || IS_ENABLED(CONFIG_EXYNOS_PCIE_IOMMU)
+ 			if (exynos_pcie->s2mpu || exynos_pcie->use_sysmmu) {
+ 				if (exynos_pcie->ep_device_type == EP_BCM_WIFI) {
+ 					set_dma_ops(&exynos_pcie->ep_pci_dev->dev, &pcie_dma_ops);
+ 					dev_info(dev, "Wifi DMA operations are changed\n");
+-					memcpy(&fake_dma_dev, exynos_pcie->pci->dev,
+-					       sizeof(fake_dma_dev));
+ 				}
+ 			}
+ #endif
+@@ -3538,7 +3701,7 @@ int exynos_pcie_rc_poweron(int ch_num)
+ 		}
+ 	}
+ 
+-	if (exynos_pcie->ep_l1ss_cap_off == U32_MAX)
++	if (exynos_pcie->ep_pci_dev && exynos_pcie->ep_l1ss_cap_off == U32_MAX)
+ 		WRITE_ONCE(exynos_pcie->ep_l1ss_cap_off,
+ 			   pci_find_ext_capability(exynos_pcie->ep_pci_dev, PCI_EXT_CAP_ID_L1SS));
+ 
+@@ -3556,17 +3719,18 @@ int exynos_pcie_rc_poweron(int ch_num)
+ 
+ void exynos_pcie_rc_poweroff(int ch_num)
+ {
+-	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
++	struct exynos_pcie *exynos_pcie;
+ 	struct dw_pcie *pci;
+ 	struct dw_pcie_rp *pp;
+ 	struct device *dev;
+ 	unsigned long flags, flags1;
+ 	u32 val;
+ 
+-	if (!exynos_pcie) {
++	if (ch_num < 0 || ch_num >= MAX_RC_NUM || !g_pcie_rc[ch_num].pci) {
+ 		pr_err("%s: ch#%d PCIe device is not loaded\n", __func__, ch_num);
+ 		return;
+ 	}
++	exynos_pcie = &g_pcie_rc[ch_num];
+ 
+ 	pci = exynos_pcie->pci;
+ 	pp = &pci->pp;
+@@ -3751,8 +3915,12 @@ static struct pci_dev *exynos_pcie_get_pci_dev(struct dw_pcie_rp *pp)
+ 		return exynos_pcie->ep_pci_dev;
+ 
+ 	/* Get EP vendor/device ID to get pci_dev structure */
++	if (!exynos_pcie->pci_dev || !exynos_pcie->pci_dev->bus)
++		return NULL;
+ 	domain_num = exynos_pcie->pci_dev->bus->domain_nr;
+ 	ep_pci_bus = pci_find_bus(domain_num, 1);
++	if (!ep_pci_bus)
++		return NULL;
+ 
+ 	exynos_pcie_rc_rd_other_conf(pp, ep_pci_bus, 0, PCI_VENDOR_ID, 4, &val);
+ 
+@@ -4469,10 +4637,9 @@ int exynos_pcie_register_event(struct exynos_pcie_register_event *reg)
+ 		return -ENODEV;
+ 	}
+ 	pp = PCIE_BUS_PRIV_DATA(((struct pci_dev *)reg->user));
+-	pci = to_dw_pcie_from_pp(pp);
+-	exynos_pcie = to_exynos_pcie(pci);
+-
+ 	if (pp) {
++		pci = to_dw_pcie_from_pp(pp);
++		exynos_pcie = to_exynos_pcie(pci);
+ 		exynos_pcie->event_reg = reg;
+ 		dev_info(pci->dev, "Event 0x%x is registered for RC %d\n",
+ 			 reg->events, exynos_pcie->ch_num);
+@@ -4504,10 +4671,9 @@ int exynos_pcie_deregister_event(struct exynos_pcie_register_event *reg)
+ 	}
+ 
+ 	pp = PCIE_BUS_PRIV_DATA(((struct pci_dev *)reg->user));
+-	pci = to_dw_pcie_from_pp(pp);
+-	exynos_pcie = to_exynos_pcie(pci);
+-
+ 	if (pp) {
++		pci = to_dw_pcie_from_pp(pp);
++		exynos_pcie = to_exynos_pcie(pci);
+ 		exynos_pcie->event_reg = NULL;
+ 		dev_info(pci->dev, "Event is deregistered for RC %d\n", exynos_pcie->ch_num);
+ 	} else {
+@@ -4542,10 +4708,13 @@ EXPORT_SYMBOL_GPL(exynos_pcie_rc_set_affinity);
+ 
+ int exynos_pcie_rc_set_enable_wake(struct irq_data *data, unsigned int enable)
+ {
+-	struct dw_pcie_rp *pp = data->parent_data->domain->host_data;
+-	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct dw_pcie_rp *pp;
+ 	struct irq_data *parent;
+ 
++	if (!data || !data->parent_data || !data->parent_data->domain)
++		return -EINVAL;
++	pp = data->parent_data->domain->host_data;
++
+ 	pr_debug("%s: enable = %d\n", __func__, enable);
+ 
+ 	if (pp == NULL) {
+@@ -4554,7 +4723,7 @@ int exynos_pcie_rc_set_enable_wake(struct irq_data *data, unsigned int enable)
+ 	}
+ 
+ 	parent = irq_get_irq_data(pp->irq);
+-	if (parent && parent->chip->irq_set_wake)
++	if (parent && parent->chip && parent->chip->irq_set_wake)
+ 		return parent->chip->irq_set_wake(parent, enable);
+ 
+ 	return -EINVAL;
+@@ -4633,7 +4802,7 @@ static int exynos_pcie_msi_set_affinity(struct irq_data *irq_data, const struct
+ 		return -ENODEV;
+ 
+ 	if (idata->chip->irq_set_affinity)
+-		idata->chip->irq_set_affinity(idata, mask, force);
++		return idata->chip->irq_set_affinity(idata, mask, force);
+ 
+ 	return 0;
+ }
+@@ -4704,21 +4873,21 @@ static irqreturn_t exynos_pcie_msi0_handler(int irq, void *arg)
+ 		struct irq_data *irq_data;
+ 		int i, virq, mapped_irq, changed_irq = 0;
+ 
+-		virq = irq_find_mapping(pp->irq_domain, 0);
+-		mapped_irq = pp->irq_domain->mapcount;
++		virq = irq_find_mapping(pp->msi_irq_domain, 0);
++		mapped_irq = pp->msi_irq_domain->mapcount;
+ 
+ 		dev_dbg(dev, "Start virq = %d, Total mapped irq = %d\n",
+ 				virq, mapped_irq);
+ 
+ 		for (i = 0; i < PCIE_DOMAIN_MAX_IRQ; i++) {
+-			irq_data = irq_domain_get_irq_data(pp->irq_domain, virq);
++			irq_data = irq_domain_get_irq_data(pp->msi_irq_domain, virq);
+ 			if (irq_data == NULL) {
+ 				virq++;
+ 				continue;
+ 			}
+ 
+ 			dev_dbg(dev, "Change flow interrupt for virq(%d)\n", virq);
+-			irq_domain_set_info(pp->irq_domain, virq, irq_data->hwirq,
++			irq_domain_set_info(pp->msi_irq_domain, virq, irq_data->hwirq,
+ 					pp->msi_irq_chip,
+ 					pp, handle_level_irq,
+ 					NULL, NULL);
+@@ -4851,11 +5020,18 @@ irqreturn_t (*msi_handler[PCIE_MAX_SEPA_IRQ_NUM])(int , void *) = {
+ int register_separated_msi_vector(int ch_num, irq_handler_t handler, void *context,
+ 		int *irq_num)
+ {
+-	struct exynos_pcie *exynos_pcie = &g_pcie_rc[ch_num];
+-	struct dw_pcie *pci = exynos_pcie->pci;
+-	struct dw_pcie_rp *pp = &pci->pp;
++	struct exynos_pcie *exynos_pcie;
++	struct dw_pcie *pci;
++	struct dw_pcie_rp *pp;
+ 	int i, ret;
+ 
++	if (ch_num < 0 || ch_num >= MAX_RC_NUM || !g_pcie_rc[ch_num].pci)
++		return -EINVAL;
++
++	exynos_pcie = &g_pcie_rc[ch_num];
++	pci = exynos_pcie->pci;
++	pp = &pci->pp;
++
+ 	for (i = 1; i < PCIE_MAX_SEPA_IRQ_NUM; i++) {
+ 		if (!sep_msi_vec[ch_num][i].is_used)
+ 			break;
+@@ -4884,6 +5060,14 @@ int register_separated_msi_vector(int ch_num, irq_handler_t handler, void *conte
+ 			sep_irq_name[i], pp);
+ 	if (ret) {
+ 		pr_err("failed to request MSI%d irq\n", i);
++		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK +
++				(i * MSI_REG_CTRL_BLOCK_SIZE), 4, ~0U);
++		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_ENABLE +
++				(i * MSI_REG_CTRL_BLOCK_SIZE), 4, 0);
++		sep_msi_vec[ch_num][i].is_used = false;
++		sep_msi_vec[ch_num][i].context = NULL;
++		sep_msi_vec[ch_num][i].msi_irq_handler = NULL;
++		*irq_num = 0;
+ 
+ 		return ret;
+ 	}
+@@ -4892,16 +5076,61 @@ int register_separated_msi_vector(int ch_num, irq_handler_t handler, void *conte
+ }
+ EXPORT_SYMBOL_GPL(register_separated_msi_vector);
+ 
++static struct msi_parent_ops exynos_pcie_msi_parent_ops[MAX_RC_NUM];
++static bool (*exynos_pcie_orig_init_dev_msi_info[MAX_RC_NUM])(
++	struct device *dev, struct irq_domain *domain,
++	struct irq_domain *real_parent, struct msi_domain_info *info);
++
++static bool exynos_pcie_init_dev_msi_info(struct device *dev,
++					  struct irq_domain *domain,
++					  struct irq_domain *real_parent,
++					  struct msi_domain_info *info)
++{
++	struct dw_pcie_rp *pp;
++	struct dw_pcie *pci;
++	struct exynos_pcie *exynos_pcie;
++	int ch_num;
++	bool (*orig_init)(struct device *dev, struct irq_domain *domain,
++			  struct irq_domain *real_parent,
++			  struct msi_domain_info *info);
++
++	if (!real_parent || !real_parent->host_data || !info)
++		return false;
++
++	pp = real_parent->host_data;
++	pci = to_dw_pcie_from_pp(pp);
++	exynos_pcie = to_exynos_pcie(pci);
++	ch_num = exynos_pcie->ch_num;
++
++	if (ch_num < 0 || ch_num >= MAX_RC_NUM)
++		return false;
++
++	orig_init = exynos_pcie_orig_init_dev_msi_info[ch_num];
++	if (orig_init && !orig_init(dev, domain, real_parent, info))
++		return false;
++
++	if (!info->chip)
++		return false;
++
++	info->chip->irq_set_affinity = exynos_pcie_msi_set_affinity;
++	info->chip->irq_set_wake = exynos_pcie_rc_set_enable_wake;
++	if (exynos_pcie->ep_device_type == EP_QC_WIFI ||
++	    exynos_pcie->ep_device_type == EP_SAMSUNG_MODEM) {
++		info->chip->irq_mask = pci_msi_mask_irq;
++		info->chip->irq_unmask = pci_msi_unmask_irq;
++	}
++
++	return true;
++}
++
+ static int exynos_pcie_rc_add_port(struct platform_device *pdev, struct dw_pcie_rp *pp, int ch_num)
+ {
+-	struct irq_domain *msi_domain;
+-	struct msi_domain_info *msi_domain_info;
+ 	int ret, i, sep_irq;
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct exynos_pcie *exynos_pcie = to_exynos_pcie(pci);
+ 
+ 	pp->irq = platform_get_irq(pdev, 0);
+-	if (!pp->irq) {
++	if (pp->irq < 0) {
+ 		dev_err(&pdev->dev, "failed to get irq\n");
+ 		return -ENODEV;
+ 	}
+@@ -4961,16 +5190,16 @@ static int exynos_pcie_rc_add_port(struct platform_device *pdev, struct dw_pcie_
+ 	// Reset this back to 36-bits
+ 	dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
+ 
+-	if (pp->msi_domain) {
+-		msi_domain = pp->msi_domain;
+-		msi_domain_info = (struct msi_domain_info *)msi_domain->host_data;
+-		msi_domain_info->chip->irq_set_affinity = exynos_pcie_msi_set_affinity;
+-		msi_domain_info->chip->irq_set_wake = exynos_pcie_rc_set_enable_wake;
+-		if (exynos_pcie->ep_device_type == EP_QC_WIFI ||
+-				exynos_pcie->ep_device_type == EP_SAMSUNG_MODEM) {
+-			msi_domain_info->chip->irq_mask = pci_msi_mask_irq;
+-			msi_domain_info->chip->irq_unmask = pci_msi_unmask_irq;
+-		}
++	if (ch_num >= 0 && ch_num < MAX_RC_NUM &&
++	    pp->msi_irq_domain && irq_domain_is_msi_parent(pp->msi_irq_domain) &&
++	    pp->msi_irq_domain->msi_parent_ops &&
++	    pp->msi_irq_domain->msi_parent_ops != &exynos_pcie_msi_parent_ops[ch_num]) {
++		exynos_pcie_orig_init_dev_msi_info[ch_num] =
++			pp->msi_irq_domain->msi_parent_ops->init_dev_msi_info;
++		exynos_pcie_msi_parent_ops[ch_num] = *pp->msi_irq_domain->msi_parent_ops;
++		exynos_pcie_msi_parent_ops[ch_num].init_dev_msi_info =
++			exynos_pcie_init_dev_msi_info;
++		pp->msi_irq_domain->msi_parent_ops = &exynos_pcie_msi_parent_ops[ch_num];
+ 	}
+ 
+ 	return 0;
+@@ -5059,7 +5288,8 @@ static int exynos_pcie_rc_make_reg_tb(struct device *dev, struct exynos_pcie *ex
+ 	while (pos) {
+ 		val = readl(exynos_pcie->rc_dbi_base + pos);
+ 		id = val & CAP_ID_MASK;
+-		exynos_pcie->pci_cap[id] = pos;
++		if (id < ARRAY_SIZE(exynos_pcie->pci_cap))
++			exynos_pcie->pci_cap[id] = pos;
+ 		pos = (readl(exynos_pcie->rc_dbi_base + pos) & CAP_NEXT_OFFSET_MASK) >> 8;
+ 		dev_dbg(dev, "Next Cap pointer : 0x%x\n", pos);
+ 	}
+@@ -5074,7 +5304,8 @@ static int exynos_pcie_rc_make_reg_tb(struct device *dev, struct exynos_pcie *ex
+ 			break;
+ 		}
+ 		id = PCI_EXT_CAP_ID(val);
+-		exynos_pcie->pci_ext_cap[id] = pos;
++		if (id < ARRAY_SIZE(exynos_pcie->pci_ext_cap))
++			exynos_pcie->pci_ext_cap[id] = pos;
+ 		pos = PCI_EXT_CAP_NEXT(val);
+ 		dev_dbg(dev, "Next ext Cap pointer : 0x%x\n", pos);
+ 	}
+@@ -5120,7 +5351,7 @@ static int setup_s2mpu_mem(struct device *dev, struct exynos_pcie *exynos_pcie)
+ 	struct resource res;
+ 	struct phys_mem *pm;
+ 	phys_addr_t addr;
+-	int ret;
++	int ret = 0;
+ 
+ 	/* Parse the memory nodes in the device tree to determine which areas
+ 	 * the s2mpu should protect.
+@@ -5211,10 +5442,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+ 
+ 	dev_info(&pdev->dev, "## PCIe RC PROBE start\n");
+ 
+-	if (create_pcie_sys_file(&pdev->dev))
+-		dev_err(&pdev->dev, "Failed to create pcie sys file\n");
+-
+-	if (of_property_read_u32(np, "ch-num", &ch_num)) {
++	if (of_property_read_u32(np, "ch-num", &ch_num) ||
++	    ch_num < 0 || ch_num >= MAX_RC_NUM) {
+ 		dev_err(&pdev->dev, "Failed to parse the channel number\n");
+ 		return -EINVAL;
+ 	}
+@@ -5297,7 +5526,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+ 		of_node_put(s2mpu_dn);
+ 		if (!exynos_pcie->s2mpu) {
+ 			dev_err(&pdev->dev, "Failed to get S2MPU\n");
+-			return -EPROBE_DEFER;
++			ret = -EPROBE_DEFER;
++			goto probe_fail_pm;
+ 		}
+ 
+ 		ret = setup_s2mpu_mem(&pdev->dev, exynos_pcie);
+@@ -5327,6 +5557,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto probe_fail;
+ 	pci->dbi_base = exynos_pcie->rc_dbi_base;
++	pci->elbi_base = exynos_pcie->elbi_base;
+ 
+ 	/* NOTE: TDB */
+ 	/* Mapping PHY functions */
+@@ -5387,17 +5618,15 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+ 	if (exynos_pcie->idle_ip_index < 0)
+ 		dev_err(&pdev->dev, "Cant get idle_ip_dex!!!\n");
+ 	else
+-		dev_err(&pdev->dev, "PCIE idle ip index : %d\n", exynos_pcie->idle_ip_index);
+-
+-	exynos_update_ip_idle_status(exynos_pcie->idle_ip_index, PCIE_IS_IDLE);
++		exynos_update_ip_idle_status(exynos_pcie->idle_ip_index, PCIE_IS_IDLE);
+ 	dev_info(&pdev->dev, "%s, ip idle status : %d, idle_ip_index: %d\n",
+ 		 __func__, PCIE_IS_IDLE, exynos_pcie->idle_ip_index);
+ #endif
+ 
+ 	exynos_pcie->pcie_wq = create_freezable_workqueue("pcie_wq");
+-	if (IS_ERR(exynos_pcie->pcie_wq)) {
++	if (!exynos_pcie->pcie_wq) {
+ 		dev_err(&pdev->dev, "couldn't create workqueue\n");
+-		ret = EBUSY;
++		ret = -EBUSY;
+ 
+ 		goto probe_fail;
+ 	}
+@@ -5419,13 +5648,27 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, exynos_pcie);
+ 
++	if (create_pcie_sys_file(&pdev->dev)) {
++		dev_err(&pdev->dev, "Failed to create pcie sys file\n");
++		remove_pcie_sys_file(&pdev->dev);
++	}
++
+ probe_fail:
+ 	if (exynos_pcie->use_phy_isol_con)
+ 		exynos_pcie_phy_isolation(exynos_pcie, PCIE_PHY_ISOLATION);
+ 
++#if IS_ENABLED(CONFIG_GS_S2MPU)
++probe_fail_pm:
++#endif
+ 	if (ret) {
++		pm_runtime_put_sync(&pdev->dev);
++		pm_runtime_disable(&pdev->dev);
++		if (exynos_pcie->log) {
++			logbuffer_log(exynos_pcie->log, "PCIe %d: probe failed", ch_num);
++			logbuffer_unregister(exynos_pcie->log);
++			exynos_pcie->log = NULL;
++		}
+ 		dev_err(&pdev->dev, "## %s: PCIe probe failed\n", __func__);
+-		logbuffer_log(exynos_pcie->log, "PCIe %d: probe failed", ch_num);
+ 	} else {
+ 		dev_info(&pdev->dev, "## %s: PCIe probe success\n", __func__);
+ 		logbuffer_log(exynos_pcie->log, "PCIe %d: probe done", ch_num);
+@@ -5437,6 +5680,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+ static void exynos_pcie_rc_remove(struct platform_device *pdev)
+ {
+ 	dev_info(&pdev->dev, "%s\n", __func__);
++	remove_pcie_sys_file(&pdev->dev);
+ }
+ 
+ #if IS_ENABLED(CONFIG_PM)
+diff --git a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.h b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.h
+index 0b656cd6e2d7..3464156a9393 100644
+--- a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.h
++++ b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.h
+@@ -165,7 +165,9 @@
+ #define PCIE_PORT_LINK_CONTROL		0x710
+ 
+ #define PCIE_MISC_CONTROL		0x8BC
++#ifndef DBI_RO_WR_EN
+ #define DBI_RO_WR_EN			0x1
++#endif
+ 
+ #define PCIE_COHERENCY_CONTROL_3_OFF	0x8E8
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/pkvm-s2mpu/hyp/s2mpu.c b/google-modules/soc/gs/drivers/soc/google/pkvm-s2mpu/hyp/s2mpu.c
+index 20c235012375..e9dd0fc7e00f 100644
+--- a/google-modules/soc/gs/drivers/soc/google/pkvm-s2mpu/hyp/s2mpu.c
++++ b/google-modules/soc/gs/drivers/soc/google/pkvm-s2mpu/hyp/s2mpu.c
+@@ -33,6 +33,7 @@
+ #define SYNC_MAX_RETRIES		5
+ #define SYNC_TIMEOUT			5
+ #define SYNC_TIMEOUT_MULTIPLIER		3
++#define STATUS_WAIT_MAX_ATTEMPTS	100000
+ 
+ #define CTX_CFG_ENTRY(ctxid, nr_ctx, vid) \
+ 	(CONTEXT_CFG_VALID_VID_CTX_VID(ctxid, vid) \
+@@ -241,11 +242,20 @@ static bool __wait_until(void __iomem *addr, u32 mask, size_t max_attempts)
+ 	return false;
+ }
+ 
+-/* Poll the given SFR as long as its value has all bits of a given mask set. */
+-static void __wait_while(void __iomem *addr, u32 mask)
++/*
++ * Poll the given SFR as long as any bit of a given mask is set.
++ * Returns true if cleared, false if not cleared after a given number of
++ * attempts.
++ */
++static bool __wait_while(void __iomem *addr, u32 mask, size_t max_attempts)
+ {
+-	while ((readl_relaxed(addr) & mask) == mask)
+-		continue;
++	size_t i;
++
++	for (i = 0; i < max_attempts; i++) {
++		if ((readl_relaxed(addr) & mask) == 0)
++			return true;
++	}
++	return false;
+ }
+ 
+ static void __sync_cmd_start(struct pkvm_iommu *sync)
+@@ -301,7 +311,8 @@ static void __invalidation_barrier_complete(struct pkvm_iommu *dev)
+ 	/* Must not access SFRs while S2MPU is busy invalidating */
+ 	if (is_version(dev, S2MPU_VERSION_2) || is_version(dev, S2MPU_VERSION_9)) {
+ 		__wait_while(dev->va + REG_NS_STATUS,
+-			     STATUS_BUSY | STATUS_ON_INVALIDATING);
++			     STATUS_BUSY | STATUS_ON_INVALIDATING,
++			     STATUS_WAIT_MAX_ATTEMPTS);
+ 	}
+ }
+ 

@@ -1,0 +1,91 @@
+From 5c2af640bb8e4172d6ce3ed284edf14cd40ae7b1 Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Mon, 28 Dec 2026 13:55:42 +0700
+Subject: [PATCH] mm, rcu, net: tune watermark boost, compaction, vmstat, RCU,
+ and TCP
+
+Disable watermark boosting and proactive compaction by default, raise
+vmstat update interval to 5 s, clear rcu_expedited after kernel boot,
+disable tcp_slow_start_after_idle, and cap tcp_notsent_lowat at 128 KiB.
+---
+ kernel/rcu/update.c | 2 ++
+ mm/compaction.c     | 2 +-
+ mm/page_alloc.c     | 2 +-
+ mm/vmstat.c         | 2 +-
+ net/ipv4/tcp_ipv4.c | 4 ++--
+ 5 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/kernel/rcu/update.c b/kernel/rcu/update.c
+index 23abe30a379c..3cf2b008dc38 100644
+--- a/kernel/rcu/update.c
++++ b/kernel/rcu/update.c
+@@ -274,6 +274,8 @@ static void rcu_end_inkernel_boot_locked(void)
+ 	cancel_delayed_work(&rcu_boot_end_work);
+ 	rcu_unexpedite_gp();
+ 	rcu_async_relax();
++	if (READ_ONCE(rcu_expedited))
++		WRITE_ONCE(rcu_expedited, 0);
+ 	if (rcu_normal_after_boot)
+ 		WRITE_ONCE(rcu_normal, 1);
+ 	rcu_boot_ended = true;
+diff --git a/mm/compaction.c b/mm/compaction.c
+index f14ca9444d4e..97af974068b5 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1940,7 +1940,7 @@ static int sysctl_compact_unevictable_allowed __read_mostly = CONFIG_COMPACT_UNE
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
+  */
+-static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++static unsigned int __read_mostly sysctl_compaction_proactiveness;
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
+ 
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index a1e044409e1b..4f7423a44705 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -322,7 +322,7 @@ const char * const migratetype_names[MIGRATE_TYPES] = {
+ 
+ int min_free_kbytes = 1024;
+ int user_min_free_kbytes = -1;
+-static int watermark_boost_factor __read_mostly = 15000;
++static int watermark_boost_factor __read_mostly;
+ static int watermark_scale_factor = 10;
+ int defrag_mode;
+ 
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+index c6beac6be2bc..61fa9f9b6173 100644
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1989,7 +1989,7 @@ static const struct seq_operations vmstat_op = {
+ 
+ #ifdef CONFIG_SMP
+ static DEFINE_PER_CPU(struct delayed_work, vmstat_work);
+-static int sysctl_stat_interval __read_mostly = HZ;
++static int sysctl_stat_interval __read_mostly = 10 * HZ;
+ static int vmstat_late_init_done;
+ 
+ #ifdef CONFIG_PROC_FS
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index b4dcb3446e1b..846c11324709 100644
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -3516,7 +3516,7 @@ static int __net_init tcp_sk_init(struct net *net)
+ 	net->ipv4.sysctl_tcp_retries2 = TCP_RETR2;
+ 	net->ipv4.sysctl_tcp_orphan_retries = 0;
+ 	net->ipv4.sysctl_tcp_fin_timeout = TCP_FIN_TIMEOUT;
+-	net->ipv4.sysctl_tcp_notsent_lowat = UINT_MAX;
++	net->ipv4.sysctl_tcp_notsent_lowat = 131072;
+ 	net->ipv4.sysctl_tcp_tw_reuse = 2;
+ 	net->ipv4.sysctl_tcp_tw_reuse_delay = 1 * MSEC_PER_SEC;
+ 	net->ipv4.sysctl_tcp_no_ssthresh_metrics_save = 1;
+@@ -3529,7 +3529,7 @@ static int __net_init tcp_sk_init(struct net *net)
+ 	net->ipv4.sysctl_tcp_timestamps = 1;
+ 	net->ipv4.sysctl_tcp_early_retrans = 3;
+ 	net->ipv4.sysctl_tcp_recovery = TCP_RACK_LOSS_DETECTION;
+-	net->ipv4.sysctl_tcp_slow_start_after_idle = 1; /* By default, RFC2861 behavior.  */
++	net->ipv4.sysctl_tcp_slow_start_after_idle = 0;
+ 	net->ipv4.sysctl_tcp_retrans_collapse = 1;
+ 	net->ipv4.sysctl_tcp_max_reordering = 300;
+ 	net->ipv4.sysctl_tcp_dsack = 1;
