@@ -1,36 +1,21 @@
-From f2f49e69b490e1791ad97f67152327f2f205e87f Mon Sep 17 00:00:00 2001
+From c058cfeab56e8f8751119528a94208140f8d13c8 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Sun, 27 Dec 2026 16:20:15 +0700
-Subject: [PATCH] mm, net: tune MGLRU min_ttl, vmstat interval, and TCP idle
- defaults
+Subject: [PATCH] mm, net: tune vmstat interval and TCP idle defaults
 
-Set default MGLRU lru_gen_min_ttl to 1 second (HZ) to protect active
-working-set pages from short reclaim bursts without triggering premature
-OOM kills. Increase default SMP vmstat folding interval from 1 second to
-10 seconds (10 * HZ) to reduce periodic timer wakeups during idle and
-light use. Disable RFC 2861 TCP slow start after idle by default so
-interactive connections keep their congestion window across short pauses.
+Increase default SMP vmstat folding interval from 1 second to 10 seconds
+(10 * HZ) to reduce periodic timer wakeups during idle and light use.
+Disable RFC 2861 TCP slow start after idle by default so interactive
+connections keep their congestion window across short pauses.
 
-All three parameters remain writable at runtime through sysfs and sysctl.
+Keep MGLRU lru_gen_min_ttl at 0 so Android lmkd and userspace memory
+management handle background reclaim without premature kernel OOM kills.
+Both parameters remain writable at runtime through sysctl.
 ---
- mm/vmscan.c         | 2 +-
  mm/vmstat.c         | 2 +-
  net/ipv4/tcp_ipv4.c | 2 +-
- 3 files changed, 3 insertions(+), 3 deletions(-)
+ 2 files changed, 2 insertions(+), 2 deletions(-)
 
-diff --git a/mm/vmscan.c b/mm/vmscan.c
-index d66e293c8c38..fdb06746cb97 100644
---- a/mm/vmscan.c
-+++ b/mm/vmscan.c
-@@ -4395,7 +4395,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
- }
- 
- /* to protect the working set of the last N jiffies */
--static unsigned long lru_gen_min_ttl __read_mostly;
-+static unsigned long lru_gen_min_ttl __read_mostly = HZ;
- 
- static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
- {
 diff --git a/mm/vmstat.c b/mm/vmstat.c
 index c6beac6be2bc..61fa9f9b6173 100644
 --- a/mm/vmstat.c
