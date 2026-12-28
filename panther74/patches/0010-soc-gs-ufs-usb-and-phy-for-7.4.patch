@@ -1,11 +1,13 @@
-From 9200e74d68f9f18f3e5afe057a404290613a0299 Mon Sep 17 00:00:00 2001
+From e12e933b9256070ae0f63f36f6bac97441d87a6d Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:39 +0700
+Date: Mon, 28 Dec 2026 14:31:38 +0700
 Subject: [PATCH] soc: gs: port UFS, USB host/gadget, Type-C, and PHY drivers
  to 7.4
 
 Adapt Exynos GS UFS variant ops, xHCI Exynos, DWC3, USB/MIPI PHYs, and
 Google Type-C / TCPCI / USB offload drivers to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../drivers/phy/samsung/phy-exynos-usbdrd.c   | 160 ++++++++-----
  .../drivers/phy/samsung/phy-exynos-usbdrd.h   |   2 +

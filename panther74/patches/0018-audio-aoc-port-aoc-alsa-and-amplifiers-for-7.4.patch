@@ -1,12 +1,14 @@
-From 2d8d86e88b95376f012ca301cb7dd5439158e43b Mon Sep 17 00:00:00 2001
+From 8453a4e918dedcc84428963deff5ed332de94fff Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:41 +0700
+Date: Mon, 28 Dec 2026 14:31:40 +0700
 Subject: [PATCH] audio: aoc: port AoC IPC, ALSA PCM, and amplifier/haptic
  drivers to 7.4
 
 Adapt AoC core/channels/ALSA/USB/IPC, CS35L41, CS40L26, and DRV2624
 drivers, DAPM/IRQ handlers, ION mmap validation, and resource teardown
 to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../amplifiers/audiometrics/audiometrics.c    |  36 ++--
  google-modules/amplifiers/cs35l41/cs35l41.c   | 132 ++++++++-------

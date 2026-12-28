@@ -1,10 +1,12 @@
-From 234ad3b1d5093187c124daba3784b32057b57c4e Mon Sep 17 00:00:00 2001
+From ffbed84773a37e6100f85ccc6e21707f81375f32 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:37 +0700
+Date: Mon, 28 Dec 2026 14:31:35 +0700
 Subject: [PATCH] kbuild: integrate GS201 Google modules into ACK 7.4
 
 Wire google-modules into top-level Kbuild and Kconfig, and propagate
 vendor module KBUILD_OPTIONS and flags in scripts/Makefile.build.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  Kbuild                 |  1 +
  Kconfig                |  1 +

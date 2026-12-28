@@ -1,11 +1,13 @@
-From 55e684742a245be5bbf848a2205673ab612384dd Mon Sep 17 00:00:00 2001
+From 9b2ab33264cdf35ae29e6b140f03d37929d7808a Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:40 +0700
+Date: Mon, 28 Dec 2026 14:31:39 +0700
 Subject: [PATCH] gpu: mali: port Valhall CSF driver and pixel_gpu to 7.4
 
 Adapt Mali kbase Kbuild, memory mapping, non-migrating pages, DMA
 metadata cleanup, CSF queue/clock/workqueue lifetimes, and pixel_gpu
 context accounting and metrics to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../include/linux/version_compat_defs.h       |   4 +-
  google-modules/gpu/mali_kbase/Kbuild          |   4 +-

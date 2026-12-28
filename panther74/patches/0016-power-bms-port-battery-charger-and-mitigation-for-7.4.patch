@@ -1,12 +1,14 @@
-From e57daaa7da52b4c2c066823c36fabcbecedd8b0a Mon Sep 17 00:00:00 2001
+From 237d90d1b5faa9b7fab997f082988009fd133b29 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:41 +0700
+Date: Mon, 28 Dec 2026 14:31:39 +0700
 Subject: [PATCH] power: bms: port Google battery, charger, fuel gauge, and BCL
  to 7.4
 
 Adapt Google BMS, chargers, fuel gauges, wireless charging, BCL
 mitigation, OF-node refcounts, unbound periodic works, and removal
 synchronization to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  google-modules/bms/gbms_storage.c             |  87 ++++--
  google-modules/bms/google_battery.c           | 269 ++++++++++++------

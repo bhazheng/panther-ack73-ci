@@ -1,11 +1,13 @@
-From d2dc25dc7516073d99edae6583ef46eb67c04317 Mon Sep 17 00:00:00 2001
+From 11ac493aee9586b5dd0656c3a6afaaf4c3086a61 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:40 +0700
+Date: Mon, 28 Dec 2026 14:31:38 +0700
 Subject: [PATCH] soc: gs: port G2D, Exynos MFC, and SMFC media drivers to 7.4
 
 Adapt Exynos G2D (DMA fences, runtime PM, system_percpu_wq), MFC
 (V4L2 queues, IOMMU, workqueue teardown), and SMFC ioctl file context
 handling to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../soc/gs/drivers/gpu/exynos/g2d/g2d_debug.c |   9 +-
  .../soc/gs/drivers/gpu/exynos/g2d/g2d_drv.c   |  41 +++++--

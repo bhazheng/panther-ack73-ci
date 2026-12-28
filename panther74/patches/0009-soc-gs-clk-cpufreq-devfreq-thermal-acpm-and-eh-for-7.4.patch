@@ -1,12 +1,14 @@
-From fd4df66630141c99e6b67b62a6a6c9fa37567109 Mon Sep 17 00:00:00 2001
+From 15f371f45d52d1c8fdcf5991e0b225d524a86cb9 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:39 +0700
+Date: Mon, 28 Dec 2026 14:31:37 +0700
 Subject: [PATCH] soc: gs: port clock, cpufreq, devfreq, thermal, ACPM, and EH
  to 7.4
 
 Port GS201 clock, MCT, Exynos ACME cpufreq, devfreq, memlat monitors,
 GS ACPM thermal plugin separation, BTS, SLC PT, and Emerald Hill on-demand
 power control to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../soc/gs/drivers/bts/exynos-bts.c           | 116 +++--
  .../soc/gs/drivers/clk/gs/composite.c         |  47 +-

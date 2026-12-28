@@ -1,10 +1,12 @@
-From b9fa35483957989c3db416e129a966dc3e7041a2 Mon Sep 17 00:00:00 2001
+From c2b39f8bf2c4a4953d9f19060c8e63ff7cb233f2 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:39 +0700
+Date: Mon, 28 Dec 2026 14:31:37 +0700
 Subject: [PATCH] net: cpif: port modem transport, DIT, and s51xx PCIe to 7.4
 
 Port Samsung CPIF modem transport, NAPI, page-fragment cache, IOMMU
 cleanup, bounds checks, and s51xx PCIe control interfaces to ACK 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../soc/google/cpif/bootdump_io_device.c      |  2 +-
  .../soc/gs/drivers/soc/google/cpif/cp_btl.c   | 17 +++--

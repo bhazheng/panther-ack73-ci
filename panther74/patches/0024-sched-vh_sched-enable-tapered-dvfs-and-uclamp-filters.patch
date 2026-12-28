@@ -1,6 +1,6 @@
-From 73ccd38944fb92970c54f61a4b5aa116fd70f735 Mon Sep 17 00:00:00 2001
+From fae5a66add2333caa64a2dde60fb41330c934541 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:43 +0700
+Date: Mon, 28 Dec 2026 14:31:41 +0700
 Subject: [PATCH] sched: vh_sched: enable tapered DVFS headroom and uclamp
  filters
 
@@ -8,6 +8,8 @@ Default tapered_dvfs_headroom_enable, uclamp_min_filter_enable, and
 uclamp_max_filter_enable to true in vh_sched so upper MID/BIG OPPs
 avoid unnecessary DVFS over-boosting and brief tasks do not spike or
 uncap CPU frequency. All three remain tunable via /proc/vendor_sched.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../soc/gs/drivers/soc/google/vh/kernel/sched/core.c        | 6 +++---
  .../soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c | 2 +-

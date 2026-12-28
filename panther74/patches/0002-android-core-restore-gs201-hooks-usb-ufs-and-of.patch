@@ -1,34 +1,34 @@
-From b4d96a09a408fb8e5ae6c35f65c76a65796007be Mon Sep 17 00:00:00 2001
+From c71f07ab9fa4b9a429c89f6399282b6cb829bf52 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:37 +0700
+Date: Mon, 28 Dec 2026 14:31:36 +0700
 Subject: [PATCH] android: restore GS201 core hooks, USB/UFS/OF support, and
- 7.4 wrapfd
+ mailbox queue
 
 Restore GS201 vendor hooks, debug-monitor traps, clock trace events,
 USB AoC bypass and TCPM partner capabilities, UFS reserved command check,
 OF platform naming for ACPM/TMU, genksyms tracepoint declarations,
-Linux 7.4 mman and Rust wrapfd compatibility, and higher mailbox TX queue.
+Linux 7.4 mman compatibility, and higher mailbox TX queue.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
- arch/arm64/kernel/debug-monitors.c    |  5 +++++
- drivers/android/vendor_hooks.c        |  4 ++++
- drivers/android/wrapfd/rust_wrapfd.rs | 10 +++++----
- drivers/android/wrapfd/wrap.rs        |  2 +-
- drivers/cpufreq/freq_table.c          |  1 +
- drivers/mailbox/mailbox.c             |  2 +-
- drivers/of/platform.c                 | 22 +++++++++++++++++++-
- drivers/ufs/core/ufshcd-priv.h        |  1 +
- drivers/usb/core/driver.c             | 11 ++++++++++
- drivers/usb/host/xhci-ring.c          |  1 +
- drivers/usb/typec/tcpm/tcpm.c         | 18 ++++++++++++++++
- include/linux/mailbox_controller.h    |  2 +-
- include/linux/mman.h                  |  4 ++--
- include/linux/usb/tcpm.h              |  1 +
- include/trace/events/power.h          | 22 ++++++++++++++++++++
- include/trace/hooks/traps.h           |  4 ++++
- include/trace/hooks/usb.h             | 30 +++++++++++++++++++++++++++
- kernel/trace/power-traces.c           |  1 +
- net/ipv4/inet_connection_sock.c       |  1 +
- 19 files changed, 132 insertions(+), 10 deletions(-)
+ arch/arm64/kernel/debug-monitors.c |  5 +++++
+ drivers/android/vendor_hooks.c     |  4 ++++
+ drivers/cpufreq/freq_table.c       |  1 +
+ drivers/mailbox/mailbox.c          |  2 +-
+ drivers/of/platform.c              | 22 +++++++++++++++++++++-
+ drivers/ufs/core/ufshcd-priv.h     |  1 +
+ drivers/usb/core/driver.c          | 11 +++++++++++
+ drivers/usb/host/xhci-ring.c       |  1 +
+ drivers/usb/typec/tcpm/tcpm.c      | 18 ++++++++++++++++++
+ include/linux/mailbox_controller.h |  2 +-
+ include/linux/mman.h               |  4 ++--
+ include/linux/usb/tcpm.h           |  1 +
+ include/trace/events/power.h       | 22 ++++++++++++++++++++++
+ include/trace/hooks/traps.h        |  4 ++++
+ include/trace/hooks/usb.h          | 30 ++++++++++++++++++++++++++++++
+ kernel/trace/power-traces.c        |  1 +
+ net/ipv4/inet_connection_sock.c    |  1 +
+ 17 files changed, 125 insertions(+), 5 deletions(-)
  create mode 100644 include/trace/hooks/usb.h
 
 diff --git a/arch/arm64/kernel/debug-monitors.c b/arch/arm64/kernel/debug-monitors.c
@@ -90,41 +90,6 @@ index 922fc8549cae..5233b93a7dec 100644
  EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_use_amu_fie);
  EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_watchdog_timer_softlockup);
  EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_watermark_fast_ok);
-diff --git a/drivers/android/wrapfd/rust_wrapfd.rs b/drivers/android/wrapfd/rust_wrapfd.rs
-index 567e28365f64..2aa62ae6a523 100644
---- a/drivers/android/wrapfd/rust_wrapfd.rs
-+++ b/drivers/android/wrapfd/rust_wrapfd.rs
-@@ -44,11 +44,13 @@ fn init(_module: &'static ThisModule) -> impl PinInit<Self, Error> {
-             name: kernel::c_str!("wrapfd"),
-         };
- 
-+        // SAFETY: The pinned module owns the registration until module teardown,
-+        // when dropping the field deregisters the device.
-+        let registration = unsafe {
-+            kernel::miscdevice::MiscDeviceRegistration::register(options, Ok(WrapFdDevice))
-+        };
-         try_pin_init!(Self {
--            miscdev <- kernel::miscdevice::MiscDeviceRegistration::register(
--                options,
--                Ok(WrapFdDevice),
--            ),
-+            miscdev <- registration,
-         })
-     }
- }
-diff --git a/drivers/android/wrapfd/wrap.rs b/drivers/android/wrapfd/wrap.rs
-index 57f75a344b23..d630f1cf00cb 100644
---- a/drivers/android/wrapfd/wrap.rs
-+++ b/drivers/android/wrapfd/wrap.rs
-@@ -1113,7 +1113,7 @@ fn with_wrap_helper(file: *mut bindings::file, f: impl FnOnce(&Wrap) -> Result)
-         // SAFETY: We've acquired an extra reference in `wrapfd_get_mappable` that we now no
-         // longer need. We retain our own reference to `content.dmabuf` through ARef<>.
-         unsafe {
--            <DmaBuf as AlwaysRefCounted>::dec_ref(NonNull::from_ref(&content.dmabuf));
-+            <DmaBuf as AlwaysRefCounted>::dec_ref(NonNull::from(&*content.dmabuf));
-         }
-         guard.num_mappable_refs -= 1;
-         guard.generate_event(uapi::WRAPFD_EVENT_UNMAP);
 diff --git a/drivers/cpufreq/freq_table.c b/drivers/cpufreq/freq_table.c
 index d8b4a9661224..c5f79e1c7669 100644
 --- a/drivers/cpufreq/freq_table.c

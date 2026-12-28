@@ -1,35 +1,34 @@
-# === 1. Kbuild and Core ACK 7.4 (0001-0005) ===
+# === 1. Kbuild and Core ACK 7.4 Hooks (0001-0004) ===
 0001-kbuild-integrate-gs201-google-modules.patch
-0002-android-core-restore-gs201-hooks-usb-ufs-of-and-wrapfd.patch
+0002-android-core-restore-gs201-hooks-usb-ufs-and-of.patch
 0003-sched-core-exports-and-hooks-for-vh_sched.patch
-0004-pmdomain-sync-genpd-power-off-after-runtime-suspend.patch
-0005-android17-compat-fuse-passthrough-and-netbpfload-uname.patch
+0004-sys-report-lts-uname-release-to-android17-netbpfload.patch
 
-# === 2. GS201 Device Tree (0006) ===
-0006-arm64-dts-gs201-adapt-device-trees-for-ack-7.4.patch
+# === 2. GS201 Device Tree (0005) ===
+0005-arm64-dts-gs201-adapt-device-trees-for-ack-7.4.patch
 
-# === 3. GS201 SoC Platform Drivers (0007-0014) ===
-0007-sched-vh_sched-port-pixel-scheduler-and-em-to-7.4.patch
-0008-soc-gs-pcie-iommu-dma-and-s2mpu-for-7.4.patch
-0009-net-cpif-port-modem-transport-and-s51xx-pcie-to-7.4.patch
-0010-soc-gs-clk-cpufreq-devfreq-thermal-acpm-and-eh-for-7.4.patch
-0011-soc-gs-ufs-usb-and-phy-for-7.4.patch
-0012-soc-gs-pinctrl-bus-pmic-input-and-peripherals-for-7.4.patch
-0013-soc-gs-g2d-mfc-and-smfc-media-for-7.4.patch
-0014-soc-gs-pm-cpupm-debug-gsa-and-pixel_stat-for-7.4.patch
+# === 3. GS201 SoC Platform Drivers (0006-0013) ===
+0006-sched-vh_sched-port-pixel-scheduler-and-em-to-7.4.patch
+0007-soc-gs-pcie-iommu-dma-and-s2mpu-for-7.4.patch
+0008-net-cpif-port-modem-transport-and-s51xx-pcie-to-7.4.patch
+0009-soc-gs-clk-cpufreq-devfreq-thermal-acpm-and-eh-for-7.4.patch
+0010-soc-gs-ufs-usb-and-phy-for-7.4.patch
+0011-soc-gs-pinctrl-bus-pmic-input-and-peripherals-for-7.4.patch
+0012-soc-gs-g2d-mfc-and-smfc-media-for-7.4.patch
+0013-soc-gs-pm-cpupm-debug-gsa-and-pixel_stat-for-7.4.patch
 
-# === 4. Google Subsystems (0015-0022) ===
-0015-drm-google-display-dsim-and-panel-drivers-for-7.4.patch
-0016-gpu-mali-port-valhall-and-pixel-gpu-for-7.4.patch
-0017-power-bms-port-battery-charger-and-mitigation-for-7.4.patch
-0018-wifi-bcmdhd-port-bcm4389-driver-for-7.4.patch
-0019-audio-aoc-port-aoc-alsa-and-amplifiers-for-7.4.patch
-0020-media-camera-port-lwis-and-bigwave-for-7.4.patch
-0021-accel-port-edgetpu-gxp-gcip-and-trusty-for-7.4.patch
-0022-peripherals-port-touch-gps-nfc-uwb-bt-and-fp-for-7.4.patch
+# === 4. Google Subsystems (0014-0021) ===
+0014-drm-google-display-dsim-and-panel-drivers-for-7.4.patch
+0015-gpu-mali-port-valhall-and-pixel-gpu-for-7.4.patch
+0016-power-bms-port-battery-charger-and-mitigation-for-7.4.patch
+0017-wifi-bcmdhd-port-bcm4389-driver-for-7.4.patch
+0018-audio-aoc-port-aoc-alsa-and-amplifiers-for-7.4.patch
+0019-media-camera-port-lwis-and-bigwave-for-7.4.patch
+0020-accel-port-edgetpu-gxp-gcip-and-trusty-for-7.4.patch
+0021-peripherals-port-touch-gps-nfc-uwb-bt-and-fp-for-7.4.patch
 
-# === 5. Panther Power and Performance Tuning (0023-0026) ===
-0023-mm-rcu-net-tune-vmscan-rcu-and-tcp-defaults.patch
-0024-arm64-dts-gs201-lower-gpu-firmware-idle-hysteresis.patch
-0025-sched-vh_sched-enable-tapered-dvfs-and-uclamp-filters.patch
-0026-cpif-pcie-exynos-reduce-modem-wake-time-and-link-spin.patch
+# === 5. Panther Power and Performance Tuning (0022-0025) ===
+0022-mm-rcu-net-tune-vmscan-rcu-and-tcp-defaults.patch
+0023-arm64-dts-gs201-lower-gpu-firmware-idle-hysteresis.patch
+0024-sched-vh_sched-enable-tapered-dvfs-and-uclamp-filters.patch
+0025-cpif-pcie-exynos-reduce-modem-wake-time-and-link-spin.patch

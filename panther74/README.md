@@ -4,7 +4,7 @@ This directory builds, tests, and packages the Android 18 ACK 7.4 (`7.4.0-androi
 
 ## Directory Layout
 
-- `patches/`: `26` ordered subsystem patches (`0001` to `0026`) and `series` applied on top of pinned ACK 7.4 (`71f763e6160b281b786e8b7e62361aa9ceab4c30`) plus pinned GS201 `google-modules` donor (`0224ca015a5cb909aa479108ea2f0caf2af4f3fa`).
+- `patches/`: `25` ordered subsystem patches (`0001` to `0025`) and `series` applied on top of clean ACK 7.4 (`116161e7387044245ab0aa3345118053d9b0f69a`, merged cleanly from `android18-7.3-lts` `7.3.6` and Linux `v7.4` `87b69755cfd30f028f8f8822a7f1ea88036f7d88`) plus pinned GS201 `google-modules` donor (`0224ca015a5cb909aa479108ea2f0caf2af4f3fa`).
 - `apply-patches.sh`: Verifies and applies `patches/series` with `--whitespace=error`.
 - `probe.sh`: Verifies Panther device tree overlays (`a0`, `b0`, `b0_v2-ipop`), applies ACK 7.4 Kconfig options, compiles `google-modules/soc/gs`, all Google modules, `Image`, and loadable `.ko` modules.
 - `pahole.sh`: Installs pinned `pahole v1.29` for BTF generation.
@@ -15,11 +15,11 @@ This directory builds, tests, and packages the Android 18 ACK 7.4 (`7.4.0-androi
 
 ## Patch Series Categories (`patches/series`)
 
-1. **Kbuild and Core ACK 7.4 (`0001`-`0005`):** Kbuild integration, GS201 vendor hooks, USB/UFS/OF/wrapfd compatibility, scheduler exports, `pmdomain` runtime suspend power-off, and Android 17 FUSE passthrough plus `netbpfload` compatibility.
-2. **GS201 Device Tree (`0006`):** GS201 base DTS and Panther overlay fixes for ACK 7.4.
-3. **GS201 SoC Platform Drivers (`0007`-`0014`):** `vh_sched` / `pixel_em`, PCIe / IOMMU / DMA / S2MPU, CPIF modem transport, clock / cpufreq / devfreq / thermal / ACPM / EH, UFS / USB / PHY, pinctrl / bus / PMIC / input, G2D / MFC / SMFC, and PM / debug / GSA / `pixel_stat`.
-4. **Google Subsystems (`0015`-`0022`):** Display / DRM / panels, Mali Valhall / `pixel_gpu`, BMS / chargers / BCL, BCM4389 Wi-Fi, AoC / ALSA / amplifiers, LWIS / BigWave, EdgeTPU / GXP / GCIP / Trusty, and touch / GPS / NFC / UWB / Bluetooth / fingerprint.
-5. **Panther Power and Performance Tuning (`0023`-`0026`):** `mm` / RCU / TCP defaults, Mali GPU 30 ms idle hysteresis, `vh_sched` tapered DVFS headroom and `uclamp` filters, and CPIF / Exynos PCIe modem wake-time and link-cycle optimizations.
+1. **Kbuild and Core ACK 7.4 Hooks (`0001`-`0004`):** Kbuild integration, GS201 vendor hooks, USB/UFS/OF/mailbox compatibility, scheduler exports, and Android 17 `netbpfload` compatibility.
+2. **GS201 Device Tree (`0005`):** GS201 base DTS and Panther overlay fixes for ACK 7.4.
+3. **GS201 SoC Platform Drivers (`0006`-`0013`):** `vh_sched` / `pixel_em`, PCIe / IOMMU / DMA / S2MPU, CPIF modem transport, clock / cpufreq / devfreq / thermal / ACPM / EH, UFS / USB / PHY, pinctrl / bus / PMIC / input, G2D / MFC / SMFC, and PM / debug / GSA / `pixel_stat`.
+4. **Google Subsystems (`0014`-`0021`):** Display / DRM / panels, Mali Valhall / `pixel_gpu`, BMS / chargers / BCL, BCM4389 Wi-Fi, AoC / ALSA / amplifiers, LWIS / BigWave, EdgeTPU / GXP / GCIP / Trusty, and touch / GPS / NFC / UWB / Bluetooth / fingerprint.
+5. **Panther Power and Performance Tuning (`0022`-`0025`):** `mm` / RCU / TCP defaults, Mali GPU 30 ms idle hysteresis, `vh_sched` tapered DVFS headroom and `uclamp` filters, and CPIF / Exynos PCIe modem wake-time and link-cycle optimizations.
 
 ## Applying Patches Locally
 
@@ -29,7 +29,7 @@ Start from a clean checkout of pinned ACK 7.4 with the donor `google-modules/` t
 bash panther74/apply-patches.sh linux
 ```
 
-To import the `26` patches as Git commits:
+To import the `25` patches as Git commits:
 
 ```bash
 mapfile -t series < <(grep -Ev '^(#|$)' panther74/patches/series)

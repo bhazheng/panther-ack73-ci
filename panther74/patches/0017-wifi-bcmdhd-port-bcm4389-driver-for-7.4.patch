@@ -1,12 +1,14 @@
-From aed38b2ecc4ef424b2381b1b4744dac31169df6d Mon Sep 17 00:00:00 2001
+From 4f1ab2200ea5c6f08cc8b5f5fffed493d59c5d8d Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:41 +0700
+Date: Mon, 28 Dec 2026 14:31:40 +0700
 Subject: [PATCH] wifi: bcmdhd: port BCM4389 driver and cfg80211 callbacks to
  7.4
 
 Adapt BCM4389 timers, cfg80211/mgmt_tx/remain-on-channel callbacks,
 NAPI, PCI suspend state, TASK_IDLE runtime PM, dhd_dpc CPU 0-5 affinity,
 and detach/locking hardening to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  google-modules/wlan/bcm4389/Kbuild            |   4 +
  google-modules/wlan/bcm4389/bcmutils.c        |   2 +-

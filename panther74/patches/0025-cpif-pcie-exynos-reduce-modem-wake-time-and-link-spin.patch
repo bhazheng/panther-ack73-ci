@@ -1,6 +1,6 @@
-From ba1dc71c4d7c725cb29a12a175cb3f42ad670238 Mon Sep 17 00:00:00 2001
+From eb5748a1f94cbfbec4b9fc96bc4ca960b8e8cc47 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:43 +0700
+Date: Mon, 28 Dec 2026 14:31:42 +0700
 Subject: [PATCH] cpif, pcie-exynos: reduce modem wake time and link-cycle CPU
  overhead
 
@@ -8,6 +8,8 @@ Lower rmnet NET_WAKE_TIME from 500 ms to 200 ms, sleep instead of
 busy-waiting in sleepable mif_gpio_set_value() and PCIe0 power-on reset
 paths, and gate debug-only PCIe endpoint config and MSI reads behind
 DEBUG or CONFIG_DYNAMIC_DEBUG.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../pci/controller/dwc/pcie-exynos-gs201-rc-cal.c   |  2 +-
  .../gs/drivers/pci/controller/dwc/pcie-exynos-rc.c  |  4 ++--

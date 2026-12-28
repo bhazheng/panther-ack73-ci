@@ -1,12 +1,14 @@
-From 5c2af640bb8e4172d6ce3ed284edf14cd40ae7b1 Mon Sep 17 00:00:00 2001
+From cbd6a2622b640e7ba006f1c6c27060fe77ae7bb5 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:42 +0700
+Date: Mon, 28 Dec 2026 14:31:41 +0700
 Subject: [PATCH] mm, rcu, net: tune watermark boost, compaction, vmstat, RCU,
  and TCP
 
 Disable watermark boosting and proactive compaction by default, raise
 vmstat update interval to 5 s, clear rcu_expedited after kernel boot,
 disable tcp_slow_start_after_idle, and cap tcp_notsent_lowat at 128 KiB.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  kernel/rcu/update.c | 2 ++
  mm/compaction.c     | 2 +-

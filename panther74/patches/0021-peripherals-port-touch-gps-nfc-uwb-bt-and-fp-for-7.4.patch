@@ -1,12 +1,14 @@
-From 0d4037330f78591f4d2f39ed2304b76f72c04242 Mon Sep 17 00:00:00 2001
+From e60e3746a18d3fa82b52e274655822ed226cbe97 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:42 +0700
+Date: Mon, 28 Dec 2026 14:31:41 +0700
 Subject: [PATCH] peripherals: port touch, GPS, NFC, UWB, Bluetooth, and
  fingerprint to 7.4
 
 Adapt FocalTech/Synaptics touch and panel bridge detach, Broadcom GPS
 BBD/ttyBCM, ST21NFC PIDLE serialization, Qorvo DW3000/MCPS802154 UWB,
 Nitrous Bluetooth, and Goodix fingerprint drivers to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  google-modules/bluetooth/broadcom/nitrous.c   |  13 +-
  .../fps_touch_handler/fps_touch_handler.c     |  21 ++-

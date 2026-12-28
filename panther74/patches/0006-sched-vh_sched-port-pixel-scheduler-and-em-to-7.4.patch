@@ -1,6 +1,6 @@
-From d1a0fb154ac5b8b14a207128e17e28a866a0b761 Mon Sep 17 00:00:00 2001
+From 37cb6f0e1da17a7fcbe95d377676fbc5845386f8 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:38 +0700
+Date: Mon, 28 Dec 2026 14:31:37 +0700
 Subject: [PATCH] sched: vh_sched: port Pixel scheduler, pixel_em, and sched_tp
  to 7.4
 
@@ -8,6 +8,8 @@ Port vh_sched, pixel_em, and sched_tp to Linux 7.4 EEVDF, delayed
 dequeue, proxy execution, typed HRTICK checks, idle PMU sampling,
 RT backup-mask filtering, RCU-safe procfs handling, paired UCLAMP
 active-state resets, and jump-label transition safe uclamp checks.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../drivers/soc/google/vh/include/pixel_em.h  |   2 +
  .../gs/drivers/soc/google/vh/include/sched.h  |   6 +-

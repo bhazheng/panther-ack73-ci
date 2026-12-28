@@ -1,12 +1,14 @@
-From 3e4f58153ee695d089377448213fd45021d04dc0 Mon Sep 17 00:00:00 2001
+From 1a4b841904d00d941add82605f3cf9834f62a233 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:38 +0700
+Date: Mon, 28 Dec 2026 14:31:36 +0700
 Subject: [PATCH] arm64: dts: gs201: adapt device trees and Panther overlays
  for ACK 7.4
 
 Fix GS201 S2MPU/PCIe addresses, USI/TMU/USB-C graph nodes, unit-address
 alignment, shared GPIOs, SPI chip-select and pin states, GPS/BT/WLAN
 wake pins, and optional debug device matches across GS201 DTS files.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../arm64/boot/dts/google/gs101-audio.dtsi    |    2 +-
  .../arch/arm64/boot/dts/google/gs201-a0.dts   |  213 +--

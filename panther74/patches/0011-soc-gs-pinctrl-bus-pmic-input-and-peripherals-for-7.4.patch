@@ -1,12 +1,14 @@
-From 2473df6963726281fdfc055a103e271711b65a77 Mon Sep 17 00:00:00 2001
+From 251c962bfb78dfb740505e53a6348f00f711972a Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:39 +0700
+Date: Mon, 28 Dec 2026 14:31:38 +0700
 Subject: [PATCH] soc: gs: port pinctrl, I2C/SPI/UART, PMIC, regulators, and
  input to 7.4
 
 Adapt Samsung pinctrl (get_direction, shared GPIOs, wakeup warning
 rate-limiting), Exynos5 I2C, S3C64xx SPI, Exynos UART, S2MPG12/13 and
 SLG5100x MFD/regulators, RTC, WDT, IIO, and key/input drivers to 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../soc/gs/drivers/i2c/busses/i2c-acpm.c      |  11 +-
  .../soc/gs/drivers/i2c/busses/i2c-exynos5.c   | 122 ++++++++++++------

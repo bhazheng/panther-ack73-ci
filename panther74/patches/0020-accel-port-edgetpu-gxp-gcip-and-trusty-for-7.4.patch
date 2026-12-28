@@ -1,11 +1,13 @@
-From 5f77e6d226c455027e96feae18f40cec16b86fb9 Mon Sep 17 00:00:00 2001
+From cf73d08206baf458b2a878e9df921472baa753d5 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Mon, 28 Dec 2026 13:55:42 +0700
+Date: Mon, 28 Dec 2026 14:31:40 +0700
 Subject: [PATCH] accel: port EdgeTPU Janeiro, GXP, GCIP, and Trusty drivers to
  7.4
 
 Adapt EdgeTPU Janeiro, GXP coprocessor, GCIP IOMMU/KCI/fence lifetimes,
 thermal votes, and Trusty core/IPC/log/virtio drivers to Linux 7.4.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../janeiro/drivers/edgetpu/edgetpu-core.c    |   3 +-
  .../drivers/edgetpu/edgetpu-device-group.c    |  44 ++++---
