@@ -1,0 +1,38 @@
+From ee553f94fd3d5b205e7db6fc0018d591fbda67fa Mon Sep 17 00:00:00 2001
+From: bhazheng <bhazheng@gmail.com>
+Date: Tue, 29 Dec 2026 15:51:41 +0700
+Subject: [PATCH] audio: aoc: assign dma_heap pointer in ion_physical_heap
+
+samsung_dma_heap_create_helper() registers the AoC physical DMA-BUF
+heaps (sensor_direct_heap, aaudio_playback_heap, aaudio_capture_heap)
+with dma_heap_add() but leaves samsung_dma_heap->dma_heap as NULL.
+
+Because aoc_unlocked_ioctl_handle_ion_fd() validates that
+dma_heap_buf->heap->dma_heap matches one of those three AoC heaps,
+every AOC_IOCTL_ION_FD_TO_HANDLE ioctl fails with -EINVAL. That breaks
+Gralloc Sensor Direct Channels (gyroscope and gravity in Lyric and
+Google Camera) and AAudio MMAP buffers.
+
+Assign samsung_dma_heap->dma_heap on successful dma_heap_add() to match
+__samsung_heap_add() in samsung_heap.c.
+
+Signed-off-by: bhazheng <bhazheng@gmail.com>
+---
+ google-modules/aoc/ion_physical_heap.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/google-modules/aoc/ion_physical_heap.c b/google-modules/aoc/ion_physical_heap.c
+index cc5449b59d1b..fc78d88618eb 100644
+--- a/google-modules/aoc/ion_physical_heap.c
++++ b/google-modules/aoc/ion_physical_heap.c
+@@ -180,6 +180,8 @@ static struct dma_heap *samsung_dma_heap_create_helper(const char *name,
+ 	heap = dma_heap_add(&exp_info);
+ 	if (IS_ERR(heap))
+ 		kfree(samsung_dma_heap);
++	else
++		samsung_dma_heap->dma_heap = heap;
+ 
+ 	return heap;
+ }
+-- 
+2.56.1.windows.2

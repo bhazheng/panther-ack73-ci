@@ -27,10 +27,11 @@
 0020-accel-port-edgetpu-gxp-gcip-and-trusty-for-7.4.patch
 0021-peripherals-port-touch-gps-nfc-uwb-bt-and-fp-for-7.4.patch
 
-# === 5. Panther Power and Performance Tuning (0022-0027) ===
+# === 5. Panther Power, Stability, and Performance Tuning (0022-0028) ===
 0022-mm-rcu-net-tune-vmscan-rcu-and-tcp-defaults.patch
 0023-arm64-dts-gs201-lower-gpu-firmware-idle-hysteresis.patch
 0024-sched-vh_sched-enable-tapered-dvfs-and-uclamp-filters.patch
 0025-cpif-pcie-exynos-reduce-modem-wake-time-and-link-spin.patch
 0026-soc-gs-demote-periodic-suspend-and-meter-info-logs.patch
 0027-wifi-bcmdhd-reenable-power-stats-sysfs.patch
+0028-audio-aoc-set-dma-heap-handle-in-ion-physical-heap.patch
