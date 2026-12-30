@@ -1,4 +1,4 @@
-From 27c62267115c8122027585be9127f4c6da451291 Mon Sep 17 00:00:00 2001
+From ec43d6dfcf6330f1ebd7208ed6dfdf64472525a4 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Tue, 29 Dec 2026 09:39:34 +0700
 Subject: [PATCH] wifi: bcmdhd: re-enable /sys/wifi/power_stats sysfs interface
@@ -9,18 +9,18 @@ counters from /sys/wifi/power_stats without logcat errors.
 
 Serialize reads, track firmware generations and handle PCIe rollover.
 Use boottime for suspend accounting and validate actual reply lengths.
-Propagate PCIe event registration errors.
+Propagate PCIe event registration errors. Release each sysfs object once.
 ---
  google-modules/wlan/bcm4389/Kbuild            |   5 +-
  google-modules/wlan/bcm4389/dhd.h             |   3 +
  .../wlan/bcm4389/dhd_custom_google.c          |   6 +-
  google-modules/wlan/bcm4389/dhd_linux.c       |   3 +-
- .../wlan/bcm4389/dhd_linux_exportfs.c         | 361 ++++++++++++------
+ .../wlan/bcm4389/dhd_linux_exportfs.c         | 358 ++++++++++++------
  google-modules/wlan/bcm4389/dhd_msgbuf.c      |  35 +-
  google-modules/wlan/bcm4389/dhd_pcie.c        |  70 +++-
  google-modules/wlan/bcm4389/dhd_pcie.h        |   6 +
  google-modules/wlan/bcm4389/dhd_pcie_linux.c  |   6 +-
- 9 files changed, 350 insertions(+), 145 deletions(-)
+ 9 files changed, 347 insertions(+), 145 deletions(-)
 
 diff --git a/google-modules/wlan/bcm4389/Kbuild b/google-modules/wlan/bcm4389/Kbuild
 index 678080e0c038..f1d7c0d765e3 100644
@@ -101,7 +101,7 @@ index 590598b2c93a..1830750e666a 100644
  
  #if defined(BT_OVER_SDIO)
 diff --git a/google-modules/wlan/bcm4389/dhd_linux_exportfs.c b/google-modules/wlan/bcm4389/dhd_linux_exportfs.c
-index ab12f0957445..dd4bae400879 100644
+index ab12f0957445..3a1ed8aadbcc 100644
 --- a/google-modules/wlan/bcm4389/dhd_linux_exportfs.c
 +++ b/google-modules/wlan/bcm4389/dhd_linux_exportfs.c
 @@ -32,6 +32,7 @@
@@ -570,31 +570,28 @@ index ab12f0957445..dd4bae400879 100644
  #endif /* PWRSTATS_SYSFS */
  
  static struct dhd_attr dhd_attr_tcm_test_mode =
-@@ -3068,17 +3165,35 @@ void dhd_sysfs_exit(dhd_info_t *dhd)
+@@ -3068,17 +3165,32 @@ void dhd_sysfs_exit(dhd_info_t *dhd)
  	}
  
  #ifdef DHD_LB
 -	if (dhd->dhd_lb_kobj.state_initialized)
-+	if (dhd->dhd_lb_kobj.state_initialized) {
-+		if (dhd->dhd_lb_kobj.state_in_sysfs)
-+			kobject_del(&dhd->dhd_lb_kobj);
++	if (dhd->dhd_lb_kobj.state_in_sysfs) {
++		kobject_del(&dhd->dhd_lb_kobj);
  		kobject_put(&dhd->dhd_lb_kobj);
 +	}
  #endif /* DHD_LB */
  
  	/* DPC bounds */
 -	if (dhd->dhd_dpc_bounds_kobj.state_initialized)
-+	if (dhd->dhd_dpc_bounds_kobj.state_initialized) {
-+		if (dhd->dhd_dpc_bounds_kobj.state_in_sysfs)
-+			kobject_del(&dhd->dhd_dpc_bounds_kobj);
++	if (dhd->dhd_dpc_bounds_kobj.state_in_sysfs) {
++		kobject_del(&dhd->dhd_dpc_bounds_kobj);
  		kobject_put(&dhd->dhd_dpc_bounds_kobj);
 +	}
  
  	/* Release the kobject */
 -	if (dhd->dhd_kobj.state_initialized)
-+	if (dhd->dhd_kobj.state_initialized) {
-+		if (dhd->dhd_kobj.state_in_sysfs)
-+			kobject_del(&dhd->dhd_kobj);
++	if (dhd->dhd_kobj.state_in_sysfs) {
++		kobject_del(&dhd->dhd_kobj);
  		kobject_put(&dhd->dhd_kobj);
 +	}
 +
