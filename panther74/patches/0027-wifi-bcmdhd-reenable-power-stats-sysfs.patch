@@ -1,6 +1,6 @@
-From ec43d6dfcf6330f1ebd7208ed6dfdf64472525a4 Mon Sep 17 00:00:00 2001
+From 713291864e86b595129b621c88518fbfb9ca68a4 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
-Date: Tue, 29 Dec 2026 09:39:34 +0700
+Date: Wed, 30 Dec 2026 10:36:00 +0700
 Subject: [PATCH] wifi: bcmdhd: re-enable /sys/wifi/power_stats sysfs interface
 
 Re-enable -DPWRSTATS_SYSFS in bcm4389 Kbuild so Android
@@ -8,19 +8,20 @@ power.stats-service.pixel can read WIFI and WIFI-PCIE residency
 counters from /sys/wifi/power_stats without logcat errors.
 
 Serialize reads, track firmware generations and handle PCIe rollover.
-Use boottime for suspend accounting and validate actual reply lengths.
-Propagate PCIe event registration errors. Release each sysfs object once.
+Accumulate unsynced D3 suspend intervals across brief wakes using
+boottime, validate actual reply lengths, propagate PCIe event
+registration errors, and release each sysfs object once.
 ---
  google-modules/wlan/bcm4389/Kbuild            |   5 +-
  google-modules/wlan/bcm4389/dhd.h             |   3 +
  .../wlan/bcm4389/dhd_custom_google.c          |   6 +-
  google-modules/wlan/bcm4389/dhd_linux.c       |   3 +-
- .../wlan/bcm4389/dhd_linux_exportfs.c         | 358 ++++++++++++------
+ .../wlan/bcm4389/dhd_linux_exportfs.c         | 385 ++++++++++++------
  google-modules/wlan/bcm4389/dhd_msgbuf.c      |  35 +-
- google-modules/wlan/bcm4389/dhd_pcie.c        |  70 +++-
- google-modules/wlan/bcm4389/dhd_pcie.h        |   6 +
+ google-modules/wlan/bcm4389/dhd_pcie.c        | 160 +++++++-
+ google-modules/wlan/bcm4389/dhd_pcie.h        |  12 +
  google-modules/wlan/bcm4389/dhd_pcie_linux.c  |   6 +-
- 9 files changed, 347 insertions(+), 145 deletions(-)
+ 9 files changed, 470 insertions(+), 145 deletions(-)
 
 diff --git a/google-modules/wlan/bcm4389/Kbuild b/google-modules/wlan/bcm4389/Kbuild
 index 678080e0c038..f1d7c0d765e3 100644
@@ -101,7 +102,7 @@ index 590598b2c93a..1830750e666a 100644
  
  #if defined(BT_OVER_SDIO)
 diff --git a/google-modules/wlan/bcm4389/dhd_linux_exportfs.c b/google-modules/wlan/bcm4389/dhd_linux_exportfs.c
-index ab12f0957445..3a1ed8aadbcc 100644
+index ab12f0957445..512cfc240779 100644
 --- a/google-modules/wlan/bcm4389/dhd_linux_exportfs.c
 +++ b/google-modules/wlan/bcm4389/dhd_linux_exportfs.c
 @@ -32,6 +32,7 @@
@@ -163,7 +164,7 @@ index ab12f0957445..3a1ed8aadbcc 100644
  
  	ret += scnprintf(buf + ret, PAGE_SIZE - ret, "\nWIFI-PCIE\n");
  	ret += scnprintf(buf + ret, PAGE_SIZE - ret, "L0:\n");
-@@ -553,36 +561,149 @@ ssize_t print_pwrstats_cum(char *buf)
+@@ -553,36 +561,155 @@ ssize_t print_pwrstats_cum(char *buf)
  	return ret;
  }
  
@@ -215,6 +216,8 @@ index ab12f0957445..3a1ed8aadbcc 100644
 +
 +	/* A firmware restart resets both PM and PCIe counters. */
 +	if (reset) {
++		if (accumstats.pm_dur < reported_pm_dur)
++			accumstats.pm_dur = reported_pm_dur;
 +		memset(&laststats, 0, sizeof(laststats));
 +		laststats_valid = true;
 +		last_pwrstats_dev = dev;
@@ -270,10 +273,8 @@ index ab12f0957445..3a1ed8aadbcc 100644
 +			if (ts > reported_awake_entry_us)
 +				reported_awake_entry_us = ts;
 +			laststats.awake_last_entry_us = sample->awake_last_entry_us;
- 		}
--	} else if (*now != 0) { /* last entry timestamp case */
--		*last = *now + last_delta;
- 	}
++		}
++	}
 +	if (sample->pm_last_entry_us &&
 +	    (reset || sample->pm_last_entry_us != laststats.pm_last_entry_us)) {
 +		uint64 ts = pwrstats_entry_time(host, sample->current_ts,
@@ -283,8 +284,10 @@ index ab12f0957445..3a1ed8aadbcc 100644
 +			if (ts > reported_pm_entry_us)
 +				reported_pm_entry_us = ts;
 +			laststats.pm_last_entry_us = sample->pm_last_entry_us;
-+		}
-+	}
+ 		}
+-	} else if (*now != 0) { /* last entry timestamp case */
+-		*last = *now + last_delta;
+ 	}
 +
 +	pwrstats_add32(&accumstats.l0_cnt, &laststats.l0_cnt,
 +			sample->l0_cnt);
@@ -326,11 +329,15 @@ index ab12f0957445..3a1ed8aadbcc 100644
 +extern int dhd_ioctl_entry_local(struct net_device *net, wl_ioctl_t *ioc, int cmd);
 +#ifdef BCMPCIE
 +extern uint64 dhdpcie_get_suspend_elapsed_us(dhd_pub_t *dhdp);
++extern void dhdpcie_snapshot_pwrstats_suspend(dhd_pub_t *dhdp,
++	uint32 *seq, uint64 *unsynced_us);
++extern bool dhdpcie_consume_pwrstats_suspend(dhd_pub_t *dhdp,
++	uint32 seq_before, uint64 consumed_us);
 +#endif /* BCMPCIE */
  
  static ssize_t
  show_pwrstats_path(struct dhd_info *dev, char *buf)
-@@ -591,56 +712,47 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
+@@ -591,56 +718,51 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
  	void *p_data = NULL;
  	ssize_t ret = 0;
  	dhd_info_t *dhd = (dhd_info_t *)dev;
@@ -367,7 +374,11 @@ index ab12f0957445..3a1ed8aadbcc 100644
 -					(curr_time - last_suspend_end_time) / NSEC_PER_USEC;
 -				estimated_pm_dur += laststats.pm_dur;
 +	uint32 gen_before, gen_after;
-+	uint64 estimate = 0, host_us = 0;
++#ifdef BCMPCIE
++	uint32 d3_seq_before = 0;
++	uint64 unsynced_before = 0;
++#endif /* BCMPCIE */
++	uint64 estimate = 0, host_us = 0, total_pm_dur;
 +	bool have_pcie = false, have_pm = false;
 +
 +	mutex_lock(&pwrstats_lock);
@@ -412,7 +423,7 @@ index ab12f0957445..3a1ed8aadbcc 100644
  	if (p_query == NULL) {
  		DHD_ERROR(("%s Fail to malloc buffer\n", __FUNCTION__));
  		goto done;
-@@ -652,14 +764,31 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
+@@ -652,14 +774,38 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
  		p_query->type[i] = pwrstats_req_type[i];
  	}
  
@@ -426,6 +437,9 @@ index ab12f0957445..3a1ed8aadbcc 100644
 +
 +	/* Query with desired type list and capture actual returned length. */
 +	gen_before = atomic_read(&dhd->pub.pwrstats_gen);
++#ifdef BCMPCIE
++	dhdpcie_snapshot_pwrstats_suspend(&dhd->pub, &d3_seq_before, &unsynced_before);
++#endif /* BCMPCIE */
 +	bzero(&ioc, sizeof(ioc));
 +	ioc.cmd = WLC_GET_VAR;
 +	ioc.buf = iovar_buf;
@@ -435,6 +449,10 @@ index ab12f0957445..3a1ed8aadbcc 100644
  	if (err != BCME_OK) {
  		DHD_ERROR(("error (%d) - size = %zu\n", err, sizeof(wl_pwrstats_t)));
 -		ret = print_pwrstats_cum(buf);
++#ifdef BCMPCIE
++		if (READ_ONCE(dhd->pub.busstate) == DHD_BUS_SUSPEND)
++			estimate = dhdpcie_get_suspend_elapsed_us(&dhd->pub);
++#endif /* BCMPCIE */
  		goto done;
  	}
 +	gen_after = atomic_read(&dhd->pub.pwrstats_gen);
@@ -448,7 +466,7 @@ index ab12f0957445..3a1ed8aadbcc 100644
  
  	/* Check version */
  	pwrstats = (wl_pwrstats_t *) iovar_buf;
-@@ -669,9 +798,15 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
+@@ -669,9 +815,15 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
  	}
  
  	/* Parse TLVs */
@@ -466,7 +484,7 @@ index ab12f0957445..3a1ed8aadbcc 100644
  		type = dtoh16(((uint16*)p_data)[0]);
  		taglen = dtoh16(((uint16*)p_data)[1]);
  
-@@ -703,6 +838,7 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
+@@ -703,6 +855,7 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
  				DHD_ERROR(("link stats are not supported for this pcie core\n"));
  			}
  
@@ -474,7 +492,7 @@ index ab12f0957445..3a1ed8aadbcc 100644
  			pwrstats_sysfs.l0_cnt = dtoh32(stats->pcie.l0_cnt);
  			pwrstats_sysfs.l0_dur_us = dtoh32(stats->pcie.l0_usecs);
  			pwrstats_sysfs.l1_cnt = dtoh32(stats->pcie.l1_cnt);
-@@ -727,6 +863,7 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
+@@ -727,6 +880,7 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
  				goto done;
  			}
  
@@ -482,7 +500,7 @@ index ab12f0957445..3a1ed8aadbcc 100644
  			pwrstats_sysfs.current_ts =
  				dtoh64(stats->accum_data.current_ts);
  			pwrstats_sysfs.pm_cnt =
-@@ -753,63 +890,23 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
+@@ -753,63 +907,33 @@ show_pwrstats_path(struct dhd_info *dev, char *buf)
  		taglen = (ROUNDUP(taglen, 4) > len) ? len : ROUNDUP(taglen, 4);
  		len -= taglen;
  		*(uint8**)&p_data += taglen;
@@ -544,8 +562,16 @@ index ab12f0957445..3a1ed8aadbcc 100644
  	}
  
 +	/* Never advance baselines from an incomplete response. */
-+	if (have_pcie && have_pm && pwrstats_sysfs.current_ts)
++	if (have_pcie && have_pm && pwrstats_sysfs.current_ts) {
++#ifdef BCMPCIE
++		if (dhdpcie_consume_pwrstats_suspend(&dhd->pub, d3_seq_before, unsynced_before))
++			pwrstats_update(dhd, &pwrstats_sysfs, host_us, gen_after);
++		else
++			estimate = dhdpcie_get_suspend_elapsed_us(&dhd->pub);
++#else
 +		pwrstats_update(dhd, &pwrstats_sysfs, host_us, gen_after);
++#endif /* BCMPCIE */
++	}
 +done:
 +	if (p_query)
 +		MFREE(dhd->pub.osh, p_query, query_len);
@@ -554,14 +580,16 @@ index ab12f0957445..3a1ed8aadbcc 100644
 +
 +	mutex_unlock(&dhd->pub.ndev_op_sync);
 +cached:
-+	if (accumstats.pm_dur + estimate > reported_pm_dur)
-+		reported_pm_dur = accumstats.pm_dur + estimate;
++	total_pm_dur = (accumstats.pm_dur <= U64_MAX - estimate) ?
++		accumstats.pm_dur + estimate : U64_MAX;
++	if (total_pm_dur > reported_pm_dur)
++		reported_pm_dur = total_pm_dur;
 +	ret = print_pwrstats_cum(buf);
 +	mutex_unlock(&pwrstats_lock);
  	return ret;
  }
  #endif /* PWRSTATS_SYSFS */
-@@ -898,7 +995,7 @@ static struct dhd_attr dhd_attr_sig_path =
+@@ -898,7 +1022,7 @@ static struct dhd_attr dhd_attr_sig_path =
  
  #ifdef PWRSTATS_SYSFS
  static struct dhd_attr dhd_attr_pwrstats_path =
@@ -570,7 +598,7 @@ index ab12f0957445..3a1ed8aadbcc 100644
  #endif /* PWRSTATS_SYSFS */
  
  static struct dhd_attr dhd_attr_tcm_test_mode =
-@@ -3068,17 +3165,32 @@ void dhd_sysfs_exit(dhd_info_t *dhd)
+@@ -3068,17 +3192,32 @@ void dhd_sysfs_exit(dhd_info_t *dhd)
  	}
  
  #ifdef DHD_LB
@@ -697,7 +725,7 @@ index d2092c18304a..2dfe0b2b362d 100644
  done:
  	return ret;
 diff --git a/google-modules/wlan/bcm4389/dhd_pcie.c b/google-modules/wlan/bcm4389/dhd_pcie.c
-index 29b91329756f..398dd25c2c7a 100644
+index 29b91329756f..aa9df9648756 100644
 --- a/google-modules/wlan/bcm4389/dhd_pcie.c
 +++ b/google-modules/wlan/bcm4389/dhd_pcie.c
 @@ -55,6 +55,9 @@
@@ -710,7 +738,7 @@ index 29b91329756f..398dd25c2c7a 100644
  #endif /* __linux__ */
  #include <dhdioctl.h>
  #include <sdiovar.h>
-@@ -1738,6 +1741,15 @@ dhdpcie_cc_watchdog_reset(dhd_bus_t *bus)
+@@ -1738,6 +1741,52 @@ dhdpcie_cc_watchdog_reset(dhd_bus_t *bus)
  		(WD_SSRESET_PCIE_F0_EN | WD_SSRESET_PCIE_ALL_FN_EN);
  	pcie_watchdog_reset(bus->osh, bus->sih, WD_ENABLE_MASK, wd_en);
  }
@@ -718,15 +746,52 @@ index 29b91329756f..398dd25c2c7a 100644
 +static void
 +dhdpcie_bump_pwrstats_gen(dhd_pub_t *dhdp)
 +{
-+	if (dhdp)
-+		atomic_inc(&dhdp->pwrstats_gen);
++	unsigned long flags;
++
++	if (!dhdp)
++		return;
++
++	DHD_GENERAL_LOCK(dhdp, flags);
++	if (dhdp->bus) {
++		dhdp->bus->pwrstats_d3_start_ns = 0;
++		dhdp->bus->pwrstats_unsynced_d3_us = 0;
++		dhdp->bus->pwrstats_d3_seq++;
++	}
++	atomic_inc(&dhdp->pwrstats_gen);
++	DHD_GENERAL_UNLOCK(dhdp, flags);
++}
++
++static void
++dhdpcie_finish_suspend_interval(dhd_bus_t *bus)
++{
++	unsigned long flags;
++	uint64 now = ktime_get_boottime_ns();
++
++	if (!bus || !bus->dhd)
++		return;
++
++	DHD_GENERAL_LOCK(bus->dhd, flags);
++	if (bus->pwrstats_d3_start_ns) {
++		if (bus->dhd->up && now > bus->pwrstats_d3_start_ns) {
++			uint64 delta_us = DIV_U64_BY_U32(now - bus->pwrstats_d3_start_ns,
++				NSEC_PER_USEC);
++
++			if (bus->pwrstats_unsynced_d3_us <= U64_MAX - delta_us)
++				bus->pwrstats_unsynced_d3_us += delta_us;
++			else
++				bus->pwrstats_unsynced_d3_us = U64_MAX;
++		}
++		bus->pwrstats_d3_start_ns = 0;
++		bus->pwrstats_d3_seq++;
++	}
++	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 +}
 +#endif /* PWRSTATS_SYSFS */
 +
  void
  dhdpcie_dongle_reset(dhd_bus_t *bus)
  {
-@@ -1749,6 +1761,10 @@ dhdpcie_dongle_reset(dhd_bus_t *bus)
+@@ -1749,6 +1798,10 @@ dhdpcie_dongle_reset(dhd_bus_t *bus)
  		return;
  	}
  
@@ -737,27 +802,31 @@ index 29b91329756f..398dd25c2c7a 100644
  	/* Currently BP reset using CFG reg is done only for android platforms */
  #ifdef DHD_USE_BP_RESET_SPROM
  	/* This is for architectures that does NOT control subsystem reset */
-@@ -2771,6 +2787,9 @@ dhdpcie_bus_remove_prep(dhd_bus_t *bus)
+@@ -2771,6 +2824,11 @@ dhdpcie_bus_remove_prep(dhd_bus_t *bus)
  	DHD_GENERAL_LOCK(bus->dhd, flags);
  	DHD_ERROR(("%s: making DHD_BUS_DOWN\n", __FUNCTION__));
  	bus->dhd->busstate = DHD_BUS_DOWN;
 +#ifdef PWRSTATS_SYSFS
 +	bus->pwrstats_d3_start_ns = 0;
++	bus->pwrstats_unsynced_d3_us = 0;
++	bus->pwrstats_d3_seq++;
 +#endif /* PWRSTATS_SYSFS */
  	DHD_GENERAL_UNLOCK(bus->dhd, flags);
  
  	dhd_os_sdlock(bus->dhd);
-@@ -3166,6 +3185,9 @@ void dhd_bus_stop(struct dhd_bus *bus, bool enforce_mutex)
+@@ -3166,6 +3224,11 @@ void dhd_bus_stop(struct dhd_bus *bus, bool enforce_mutex)
  	DHD_GENERAL_LOCK(bus->dhd, flags);
  	DHD_ERROR(("%s: making DHD_BUS_DOWN\n", __FUNCTION__));
  	bus->dhd->busstate = DHD_BUS_DOWN;
 +#ifdef PWRSTATS_SYSFS
 +	bus->pwrstats_d3_start_ns = 0;
++	bus->pwrstats_unsynced_d3_us = 0;
++	bus->pwrstats_d3_seq++;
 +#endif /* PWRSTATS_SYSFS */
  	DHD_GENERAL_UNLOCK(bus->dhd, flags);
  
  #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-@@ -7224,6 +7246,9 @@ dhd_bus_perform_flr(dhd_bus_t *bus, bool force_fail)
+@@ -7224,6 +7287,9 @@ dhd_bus_perform_flr(dhd_bus_t *bus, bool force_fail)
  	       DHD_ERROR(("Chip does not support FLR\n"));
  	       return BCME_UNSUPPORTED;
  	}
@@ -767,7 +836,7 @@ index 29b91329756f..398dd25c2c7a 100644
  	/* Check if we are already in FLR, if we are then just go to restore part of it  */
  	val = OSL_PCI_READ_CONFIG(bus->osh, PCIE_CFG_SUBSYSTEM_CONTROL, sizeof(val));
  	DHD_ERROR(("config space 0x88 is 0x%x\n", val));
-@@ -7673,6 +7698,9 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
+@@ -7673,6 +7739,9 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
  		}
  
  		bus->dhd->dongle_reset = TRUE;
@@ -777,14 +846,13 @@ index 29b91329756f..398dd25c2c7a 100644
  		DHD_ERROR(("%s:  WLAN OFF Done\n", __FUNCTION__));
  
  	} else { /* Turn on WLAN */
-@@ -9277,9 +9305,25 @@ dhdpcie_bus_clear_intstatus(struct dhd_bus *bus)
+@@ -9277,9 +9346,74 @@ dhdpcie_bus_clear_intstatus(struct dhd_bus *bus)
  
  #ifdef PWRSTATS_SYSFS
  uint64
 -dhdpcie_get_last_suspend_time(dhd_pub_t *dhdp)
 +dhdpcie_get_suspend_elapsed_us(dhd_pub_t *dhdp)
- {
--	return dhdp->bus->last_suspend_end_time;
++{
 +	uint64 elapsed_us = 0;
 +	unsigned long flags;
 +
@@ -792,20 +860,70 @@ index 29b91329756f..398dd25c2c7a 100644
 +		return 0;
 +
 +	DHD_GENERAL_LOCK(dhdp, flags);
-+	if (dhdp->bus && dhdp->up && dhdp->busstate == DHD_BUS_SUSPEND &&
-+	    dhdp->bus->pwrstats_d3_start_ns) {
-+		uint64 now = ktime_get_boottime_ns();
++	if (dhdp->bus && dhdp->up) {
++		elapsed_us = dhdp->bus->pwrstats_unsynced_d3_us;
++		if (dhdp->busstate == DHD_BUS_SUSPEND &&
++		    dhdp->bus->pwrstats_d3_start_ns) {
++			uint64 now = ktime_get_boottime_ns();
 +
-+		if (now > dhdp->bus->pwrstats_d3_start_ns)
-+			elapsed_us = DIV_U64_BY_U32(now - dhdp->bus->pwrstats_d3_start_ns,
-+				NSEC_PER_USEC);
++			if (now > dhdp->bus->pwrstats_d3_start_ns) {
++				uint64 cur_us = DIV_U64_BY_U32(
++					now - dhdp->bus->pwrstats_d3_start_ns,
++					NSEC_PER_USEC);
++
++				if (elapsed_us <= U64_MAX - cur_us)
++					elapsed_us += cur_us;
++				else
++					elapsed_us = U64_MAX;
++			}
++		}
 +	}
 +	DHD_GENERAL_UNLOCK(dhdp, flags);
 +	return elapsed_us;
++}
++
++void
++dhdpcie_snapshot_pwrstats_suspend(dhd_pub_t *dhdp, uint32 *seq, uint64 *unsynced_us)
+ {
+-	return dhdp->bus->last_suspend_end_time;
++	unsigned long flags;
++
++	*seq = 0;
++	*unsynced_us = 0;
++	if (!dhdp)
++		return;
++
++	DHD_GENERAL_LOCK(dhdp, flags);
++	if (dhdp->bus) {
++		*seq = dhdp->bus->pwrstats_d3_seq;
++		*unsynced_us = dhdp->bus->pwrstats_unsynced_d3_us;
++	}
++	DHD_GENERAL_UNLOCK(dhdp, flags);
++}
++
++bool
++dhdpcie_consume_pwrstats_suspend(dhd_pub_t *dhdp, uint32 seq_before, uint64 consumed_us)
++{
++	unsigned long flags;
++	bool synced = false;
++
++	if (!dhdp)
++		return false;
++
++	DHD_GENERAL_LOCK(dhdp, flags);
++	if (dhdp->bus && dhdp->bus->pwrstats_d3_seq == seq_before) {
++		if (dhdp->bus->pwrstats_unsynced_d3_us > consumed_us)
++			dhdp->bus->pwrstats_unsynced_d3_us -= consumed_us;
++		else
++			dhdp->bus->pwrstats_unsynced_d3_us = 0;
++		synced = true;
++	}
++	DHD_GENERAL_UNLOCK(dhdp, flags);
++	return synced;
  }
  #endif /* PWRSTATS_SYSFS */
  
-@@ -9402,6 +9446,9 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
+@@ -9402,6 +9536,9 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
  #endif /* LINUX || linux */
  
  		bus->last_suspend_start_time = OSL_LOCALTIME_NS();
@@ -815,7 +933,7 @@ index 29b91329756f..398dd25c2c7a 100644
  
  		/* stop all interface network queue. */
  		dhd_bus_stop_queue(bus);
-@@ -9685,7 +9732,18 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
+@@ -9685,7 +9822,20 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
  				DHD_INFO(("Doing the D3\n"));
  				rc = dhdpcie_pci_suspend_resume(bus, state);
  				if (!rc) {
@@ -823,30 +941,30 @@ index 29b91329756f..398dd25c2c7a 100644
 +					uint64 d3_ts = ktime_get_boottime_ns();
 +
 +					DHD_GENERAL_LOCK(bus->dhd, flags);
- 					bus->last_suspend_end_time = OSL_LOCALTIME_NS();
++					bus->last_suspend_end_time = OSL_LOCALTIME_NS();
 +					if (bus->dhd->up && bus->dhd->busstate == DHD_BUS_SUSPEND &&
-+					    !(bus->lpm_mode && bus->dhd->fw_lpm_support))
++					    !(bus->lpm_mode && bus->dhd->fw_lpm_support)) {
 +						bus->pwrstats_d3_start_ns = d3_ts;
++						bus->pwrstats_d3_seq++;
++					}
 +					DHD_GENERAL_UNLOCK(bus->dhd, flags);
 +#else
-+					bus->last_suspend_end_time = OSL_LOCALTIME_NS();
+ 					bus->last_suspend_end_time = OSL_LOCALTIME_NS();
 +#endif /* PWRSTATS_SYSFS */
  				}
  				DHD_INFO(("Doing the FLR, lpm_mode %d, lpm_force_flr %d,"
  					" fwsupport %d\n",
-@@ -9813,6 +9871,11 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
+@@ -9813,6 +9963,9 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
  	} else {
  		/* Resume */
  		DHD_RPM(("%s: Entering resume state\n", __FUNCTION__));
 +#ifdef PWRSTATS_SYSFS
-+		DHD_GENERAL_LOCK(bus->dhd, flags);
-+		bus->pwrstats_d3_start_ns = 0;
-+		DHD_GENERAL_UNLOCK(bus->dhd, flags);
++		dhdpcie_finish_suspend_interval(bus);
 +#endif /* PWRSTATS_SYSFS */
  		bus->last_resume_start_time = OSL_LOCALTIME_NS();
  
  		/**
-@@ -14283,6 +14346,9 @@ int dhd_bus_init(dhd_pub_t *dhdp, bool enforce_mutex)
+@@ -14283,6 +14436,9 @@ int dhd_bus_init(dhd_pub_t *dhdp, bool enforce_mutex)
  
  	/* Set bus state according to enable result */
  	dhdp->busstate = DHD_BUS_DATA;
@@ -857,25 +975,31 @@ index 29b91329756f..398dd25c2c7a 100644
  	dhdp->dhd_bus_busy_state = 0;
  
 diff --git a/google-modules/wlan/bcm4389/dhd_pcie.h b/google-modules/wlan/bcm4389/dhd_pcie.h
-index afbb1f10baca..48787709539d 100644
+index afbb1f10baca..0e9558ccaba6 100644
 --- a/google-modules/wlan/bcm4389/dhd_pcie.h
 +++ b/google-modules/wlan/bcm4389/dhd_pcie.h
-@@ -455,6 +455,9 @@ typedef struct dhd_bus {
+@@ -455,6 +455,11 @@ typedef struct dhd_bus {
  	uint64 last_process_edl_time;
  	uint64 last_suspend_start_time;
  	uint64 last_suspend_end_time;
 +#ifdef PWRSTATS_SYSFS
 +	uint64 pwrstats_d3_start_ns;
++	uint64 pwrstats_unsynced_d3_us;
++	uint32 pwrstats_d3_seq;
 +#endif /* PWRSTATS_SYSFS */
  	uint64 last_resume_start_time;
  	uint64 last_resume_end_time;
  	uint64 last_non_ours_irq_time;
-@@ -957,6 +960,9 @@ extern bool dhdpcie_is_chip_supported(uint32 chipid, int *idx);
+@@ -957,6 +962,13 @@ extern bool dhdpcie_is_chip_supported(uint32 chipid, int *idx);
  
  extern int dhd_get_pcie_linkspeed(dhd_pub_t *dhd);
  extern void dhdpcie_bar1_window_switch_enab(dhd_bus_t *bus);
 +#ifdef PWRSTATS_SYSFS
 +extern uint64 dhdpcie_get_suspend_elapsed_us(dhd_pub_t *dhdp);
++extern void dhdpcie_snapshot_pwrstats_suspend(dhd_pub_t *dhdp,
++	uint32 *seq, uint64 *unsynced_us);
++extern bool dhdpcie_consume_pwrstats_suspend(dhd_pub_t *dhdp,
++	uint32 seq_before, uint64 consumed_us);
 +#endif /* PWRSTATS_SYSFS */
  
  #ifdef PCIE_INB_DW
@@ -898,3 +1022,6 @@ index 89da1d9bfb17..a9b47182ce83 100644
  		plat_event_reg = TRUE;
  #ifdef CONFIG_ARCH_MSM
  		bus->no_cfg_restore = FALSE;
+-- 
+2.56.1.windows.2
+
