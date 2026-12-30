@@ -1,4 +1,4 @@
-From 20a36d19d8256023489052b55d5e8b64497614ca Mon Sep 17 00:00:00 2001
+From 3e7c2f218b867a51d41cde9c563920ef03bd0cfa Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:37 +0700
 Subject: [PATCH] soc: gs: port PCIe, Samsung IOMMU, DMA, and pKVM S2MPU to 7.4
@@ -7,22 +7,24 @@ Adapt Exynos DesignWare PCIe RC, Samsung IOMMU, PCIe SysMMU section
 bounds, DMA/DMA-BUF heaps, and pKVM S2MPU to Linux 7.4 APIs with
 resource rollback and optional board resource handling.
 
+Release separated MSI vectors during modem cleanup.
+
 Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../dma-buf/heaps/deferred-free-helper.c      |  31 +-
  .../soc/gs/drivers/dma-buf/heaps/page_pool.c  |  10 +-
  .../dma-buf/heaps/samsung/samsung_heap.c      |   3 +-
- google-modules/soc/gs/drivers/dma/pl330.c     |  68 ++-
+ google-modules/soc/gs/drivers/dma/pl330.c     |  68 +-
  .../soc/gs/drivers/dma/samsung-dma.c          |   7 +-
  .../gs/drivers/iommu/exynos-pcie-iommu-exp.h  |   5 +
  .../soc/gs/drivers/iommu/exynos-pcie-iommu.c  |  83 ++-
  .../soc/gs/drivers/iommu/exynos-pcie-iommu.h  |   2 +-
  .../gs/drivers/iommu/samsung-iommu-group.c    |   1 +
  .../soc/gs/drivers/iommu/samsung-iommu.c      | 157 ++++-
- .../pci/controller/dwc/pcie-exynos-rc.c       | 548 +++++++++++++-----
+ .../pci/controller/dwc/pcie-exynos-rc.c       | 585 +++++++++++++-----
  .../pci/controller/dwc/pcie-exynos-rc.h       |   2 +
  .../drivers/soc/google/pkvm-s2mpu/hyp/s2mpu.c |  21 +-
- 13 files changed, 703 insertions(+), 235 deletions(-)
+ 13 files changed, 740 insertions(+), 235 deletions(-)
 
 diff --git a/google-modules/soc/gs/drivers/dma-buf/heaps/deferred-free-helper.c b/google-modules/soc/gs/drivers/dma-buf/heaps/deferred-free-helper.c
 index 86de8253a009..1d62adbd7d8c 100644
@@ -1017,7 +1019,7 @@ index 2e8bd1b137a0..34209d33f5b4 100644
 +MODULE_DESCRIPTION("Samsung IOMMU driver");
  MODULE_LICENSE("GPL v2");
 diff --git a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
-index d46e6af8b574..8011c1fececf 100644
+index d46e6af8b574..9cd6865d6941 100644
 --- a/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
 +++ b/google-modules/soc/gs/drivers/pci/controller/dwc/pcie-exynos-rc.c
 @@ -61,6 +61,7 @@
@@ -1954,10 +1956,47 @@ index d46e6af8b574..8011c1fececf 100644
  
  		return ret;
  	}
-@@ -4892,16 +5076,61 @@ int register_separated_msi_vector(int ch_num, irq_handler_t handler, void *conte
+@@ -4892,16 +5076,98 @@ int register_separated_msi_vector(int ch_num, irq_handler_t handler, void *conte
  }
  EXPORT_SYMBOL_GPL(register_separated_msi_vector);
  
++void unregister_separated_msi_vector(int ch_num, int irq_num, void *context)
++{
++	struct exynos_pcie *exynos_pcie;
++	struct dw_pcie *pci;
++	struct dw_pcie_rp *pp;
++	int i;
++
++	if (ch_num < 0 || ch_num >= MAX_RC_NUM || !g_pcie_rc[ch_num].pci ||
++	    irq_num <= 0)
++		return;
++
++	exynos_pcie = &g_pcie_rc[ch_num];
++	pci = exynos_pcie->pci;
++	pp = &pci->pp;
++
++	for (i = PCIE_START_SEP_MSI_VEC; i < PCIE_MAX_SEPA_IRQ_NUM; i++) {
++		struct separated_msi_vector *msi_vec = &sep_msi_vec[ch_num][i];
++
++		if (!msi_vec->is_used || msi_vec->irq != irq_num ||
++		    msi_vec->context != context)
++			continue;
++
++		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_MASK +
++				(i * MSI_REG_CTRL_BLOCK_SIZE), 4, ~0U);
++		exynos_pcie_rc_wr_own_conf(pp, PCIE_MSI_INTR0_ENABLE +
++				(i * MSI_REG_CTRL_BLOCK_SIZE), 4, 0);
++		msi_vec->is_used = false;
++		devm_free_irq(pci->dev, msi_vec->irq, pp);
++		msi_vec->context = NULL;
++		msi_vec->msi_irq_handler = NULL;
++		msi_vec->flags = 0;
++		pr_info("PCIe Ch%d MSI%d vector is unregistered!\n", ch_num, i);
++		return;
++	}
++}
++EXPORT_SYMBOL_GPL(unregister_separated_msi_vector);
++
 +static struct msi_parent_ops exynos_pcie_msi_parent_ops[MAX_RC_NUM];
 +static bool (*exynos_pcie_orig_init_dev_msi_info[MAX_RC_NUM])(
 +	struct device *dev, struct irq_domain *domain,
@@ -2019,7 +2058,7 @@ index d46e6af8b574..8011c1fececf 100644
  		dev_err(&pdev->dev, "failed to get irq\n");
  		return -ENODEV;
  	}
-@@ -4961,16 +5190,16 @@ static int exynos_pcie_rc_add_port(struct platform_device *pdev, struct dw_pcie_
+@@ -4961,16 +5227,16 @@ static int exynos_pcie_rc_add_port(struct platform_device *pdev, struct dw_pcie_
  	// Reset this back to 36-bits
  	dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
  
@@ -2046,7 +2085,7 @@ index d46e6af8b574..8011c1fececf 100644
  	}
  
  	return 0;
-@@ -5059,7 +5288,8 @@ static int exynos_pcie_rc_make_reg_tb(struct device *dev, struct exynos_pcie *ex
+@@ -5059,7 +5325,8 @@ static int exynos_pcie_rc_make_reg_tb(struct device *dev, struct exynos_pcie *ex
  	while (pos) {
  		val = readl(exynos_pcie->rc_dbi_base + pos);
  		id = val & CAP_ID_MASK;
@@ -2056,7 +2095,7 @@ index d46e6af8b574..8011c1fececf 100644
  		pos = (readl(exynos_pcie->rc_dbi_base + pos) & CAP_NEXT_OFFSET_MASK) >> 8;
  		dev_dbg(dev, "Next Cap pointer : 0x%x\n", pos);
  	}
-@@ -5074,7 +5304,8 @@ static int exynos_pcie_rc_make_reg_tb(struct device *dev, struct exynos_pcie *ex
+@@ -5074,7 +5341,8 @@ static int exynos_pcie_rc_make_reg_tb(struct device *dev, struct exynos_pcie *ex
  			break;
  		}
  		id = PCI_EXT_CAP_ID(val);
@@ -2066,7 +2105,7 @@ index d46e6af8b574..8011c1fececf 100644
  		pos = PCI_EXT_CAP_NEXT(val);
  		dev_dbg(dev, "Next ext Cap pointer : 0x%x\n", pos);
  	}
-@@ -5120,7 +5351,7 @@ static int setup_s2mpu_mem(struct device *dev, struct exynos_pcie *exynos_pcie)
+@@ -5120,7 +5388,7 @@ static int setup_s2mpu_mem(struct device *dev, struct exynos_pcie *exynos_pcie)
  	struct resource res;
  	struct phys_mem *pm;
  	phys_addr_t addr;
@@ -2075,7 +2114,7 @@ index d46e6af8b574..8011c1fececf 100644
  
  	/* Parse the memory nodes in the device tree to determine which areas
  	 * the s2mpu should protect.
-@@ -5211,10 +5442,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+@@ -5211,10 +5479,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
  
  	dev_info(&pdev->dev, "## PCIe RC PROBE start\n");
  
@@ -2088,7 +2127,7 @@ index d46e6af8b574..8011c1fececf 100644
  		dev_err(&pdev->dev, "Failed to parse the channel number\n");
  		return -EINVAL;
  	}
-@@ -5297,7 +5526,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+@@ -5297,7 +5563,8 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
  		of_node_put(s2mpu_dn);
  		if (!exynos_pcie->s2mpu) {
  			dev_err(&pdev->dev, "Failed to get S2MPU\n");
@@ -2098,7 +2137,7 @@ index d46e6af8b574..8011c1fececf 100644
  		}
  
  		ret = setup_s2mpu_mem(&pdev->dev, exynos_pcie);
-@@ -5327,6 +5557,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+@@ -5327,6 +5594,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
  	if (ret)
  		goto probe_fail;
  	pci->dbi_base = exynos_pcie->rc_dbi_base;
@@ -2106,7 +2145,7 @@ index d46e6af8b574..8011c1fececf 100644
  
  	/* NOTE: TDB */
  	/* Mapping PHY functions */
-@@ -5387,17 +5618,15 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+@@ -5387,17 +5655,15 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
  	if (exynos_pcie->idle_ip_index < 0)
  		dev_err(&pdev->dev, "Cant get idle_ip_dex!!!\n");
  	else
@@ -2127,7 +2166,7 @@ index d46e6af8b574..8011c1fececf 100644
  
  		goto probe_fail;
  	}
-@@ -5419,13 +5648,27 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+@@ -5419,13 +5685,27 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
  
  	platform_set_drvdata(pdev, exynos_pcie);
  
@@ -2156,7 +2195,7 @@ index d46e6af8b574..8011c1fececf 100644
  	} else {
  		dev_info(&pdev->dev, "## %s: PCIe probe success\n", __func__);
  		logbuffer_log(exynos_pcie->log, "PCIe %d: probe done", ch_num);
-@@ -5437,6 +5680,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
+@@ -5437,6 +5717,7 @@ static int exynos_pcie_rc_probe(struct platform_device *pdev)
  static void exynos_pcie_rc_remove(struct platform_device *pdev)
  {
  	dev_info(&pdev->dev, "%s\n", __func__);

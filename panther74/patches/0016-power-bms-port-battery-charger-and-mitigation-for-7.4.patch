@@ -1,4 +1,4 @@
-From 237d90d1b5faa9b7fab997f082988009fd133b29 Mon Sep 17 00:00:00 2001
+From 94affbb3dde2ae6fedd4d4052bc5809a0ff21ca5 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:39 +0700
 Subject: [PATCH] power: bms: port Google battery, charger, fuel gauge, and BCL
@@ -8,6 +8,8 @@ Adapt Google BMS, chargers, fuel gauges, wireless charging, BCL
 mitigation, OF-node refcounts, unbound periodic works, and removal
 synchronization to Linux 7.4.
 
+Initialize history state and validate thermal tables and firmware frames.
+
 Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  google-modules/bms/gbms_storage.c             |  87 ++++--
@@ -15,14 +17,14 @@ Signed-off-by: bhazheng <bhazheng@gmail.com>
  google-modules/bms/google_bms.c               |  80 ++++--
  google-modules/bms/google_ccd.c               |  69 +++--
  google-modules/bms/google_charger.c           | 125 +++++---
- google-modules/bms/google_cpm.c               |  86 ++++--
+ google-modules/bms/google_cpm.c               |  91 ++++--
  google-modules/bms/google_dc_pps.c            |   4 +-
  google-modules/bms/google_dock.c              |  74 +++--
  google-modules/bms/google_dual_batt_gauge.c   |  86 ++++--
  google-modules/bms/google_psy.h               |  21 +-
  google-modules/bms/hl7132_charger.c           |  75 +++--
  google-modules/bms/ln8411_driver.c            | 111 ++++++--
- google-modules/bms/max1720x_battery.c         | 133 ++++++---
+ google-modules/bms/max1720x_battery.c         | 139 +++++----
  google-modules/bms/max20339.c                 |  44 +--
  google-modules/bms/max77729_charger.c         |  54 +++-
  google-modules/bms/max77729_pmic.c            |  44 +--
@@ -32,7 +34,7 @@ Signed-off-by: bhazheng <bhazheng@gmail.com>
  google-modules/bms/max77779_charger.c         | 120 ++++++--
  google-modules/bms/max77779_fg.c              | 216 ++++++++++----
  google-modules/bms/max77779_fg_i2c.c          |  13 +-
- google-modules/bms/max77779_fwupdate.c        | 118 ++++++--
+ google-modules/bms/max77779_fwupdate.c        | 134 +++++++--
  google-modules/bms/max77779_i2cm.c            |  19 +-
  google-modules/bms/max77779_pmic.c            |  30 +-
  google-modules/bms/max77779_pmic_irq.c        |   2 +-
@@ -53,7 +55,7 @@ Signed-off-by: bhazheng <bhazheng@gmail.com>
  .../power/mitigation/google_bcl_qos.c         |  85 +++---
  .../power/mitigation/google_bcl_sysfs.c       |  67 +++--
  .../power/reset/pixel-gs201-reboot.c          |   2 +-
- 43 files changed, 2036 insertions(+), 985 deletions(-)
+ 43 files changed, 2053 insertions(+), 995 deletions(-)
 
 diff --git a/google-modules/bms/gbms_storage.c b/google-modules/bms/gbms_storage.c
 index ce44621d7153..8aabb319adb4 100644
@@ -1744,7 +1746,7 @@ index a84f7b29c785..ccbeacee92b5 100644
  
  #ifdef SUPPORT_PM_SLEEP
 diff --git a/google-modules/bms/google_cpm.c b/google-modules/bms/google_cpm.c
-index 36e26df494f6..31049e4bdfe7 100644
+index 36e26df494f6..3973f2450a8b 100644
 --- a/google-modules/bms/google_cpm.c
 +++ b/google-modules/bms/google_cpm.c
 @@ -1402,7 +1402,7 @@ static int gcpm_chg_select_logic(struct gcpm_drv *gcpm)
@@ -1837,7 +1839,17 @@ index 36e26df494f6..31049e4bdfe7 100644
  							tcd_name,
  							ctdev,
  							ops);
-@@ -3475,7 +3477,7 @@ static int gcpm_mdis_callback(struct gvotable_election *el, const char *reason,
+@@ -3395,7 +3397,8 @@ static u32* gcpm_init_limits(const char *name, int *len, struct device *dev)
+ 	if (!of_find_property(node, name, &byte_len))
+ 		return ERR_PTR(-ENOENT);
+ 
+-	if (*len && (byte_len / sizeof(u32)) > *len)
++	if (byte_len <= 0 || byte_len % sizeof(u32) ||
++	    (*len && byte_len / sizeof(u32) != *len))
+ 		return ERR_PTR(-EINVAL);
+ 
+ 	limits = devm_kzalloc(dev, byte_len, GFP_KERNEL);
+@@ -3475,7 +3478,7 @@ static int gcpm_mdis_callback(struct gvotable_election *el, const char *reason,
  			const int interval = 5; /* seconds */
  
  			/* let the setting go through but */
@@ -1846,7 +1858,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  					 msecs_to_jiffies(interval * 1000));
  		}
  	}
-@@ -3514,6 +3516,8 @@ static int gcpm_fcc_callback(struct gvotable_election *el, const char *reason,
+@@ -3514,6 +3517,8 @@ static int gcpm_fcc_callback(struct gvotable_election *el, const char *reason,
  	struct power_supply *cp_psy;
  	int cp_min, ret;
  
@@ -1855,7 +1867,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	/*
  	 * the current limit is changed, validate it against the min
  	 * NOTE: this is also used to trigger select_work when restarting
-@@ -3523,7 +3527,7 @@ static int gcpm_fcc_callback(struct gvotable_election *el, const char *reason,
+@@ -3523,7 +3528,7 @@ static int gcpm_fcc_callback(struct gvotable_election *el, const char *reason,
  	if (cp_min != -1 && limit <= cp_min) {
  		pr_debug("MSC_GCPM_FCC: limit=%d reason=%s cpmin=%d trigger select\n",
  			 limit, reason, cp_min);
@@ -1864,7 +1876,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  		return 0;
  	}
  
-@@ -3544,7 +3548,8 @@ static int gcpm_fcc_callback(struct gvotable_election *el, const char *reason,
+@@ -3544,7 +3549,8 @@ static int gcpm_fcc_callback(struct gvotable_election *el, const char *reason,
  	if (ret == -EAGAIN) {
  		gcpm->fcc_retries = GCPM_FCC_RETRIES;
  		gcpm->fcc_retry_limit = limit;
@@ -1874,7 +1886,16 @@ index 36e26df494f6..31049e4bdfe7 100644
  	}
  
  	pr_debug("MSC_GCPM_FCC: applied new cp_limit=%d cp_min=%d ret=%d\n",
-@@ -3677,8 +3682,8 @@ static void gcpm_cop_warn_work(struct work_struct *work)
+@@ -3581,7 +3587,7 @@ static int gcpm_init_mdis(struct gcpm_drv *gcpm)
+ 	/* one for each out, call with #mdis out */
+ 	count = mdis_out_init_sel_online(gcpm->mdis_out_sel, gcpm->chg_psy_count, gcpm);
+ 	if (count < 0) {
+-		dev_err(gcpm->device, "mdis sel online (%d)\n", ret);
++		dev_err(gcpm->device, "mdis sel online (%d)\n", count);
+ 		return -ERANGE;
+ 	}
+ 
+@@ -3677,8 +3683,8 @@ static void gcpm_cop_warn_work(struct work_struct *work)
  	} else {
  		gcpm->cop_current_offset -= COP_WARN_DEFAULT_OFFSET_MA;
  		dev_dbg(gcpm->device, "%s: scheduling cop_warn_work\n", __func__);
@@ -1885,7 +1906,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	}
  
  	dev_dbg(gcpm->device, "COP warn count:%d offset:%d\n", gcpm->cop_warn_count,
-@@ -3701,8 +3706,8 @@ static irqreturn_t google_cpm_cop_warn_irq_handler(int irq, void *ptr)
+@@ -3701,8 +3707,8 @@ static irqreturn_t google_cpm_cop_warn_irq_handler(int irq, void *ptr)
  	/* Schedule work on the first instance of COP Warn */
  	if (gcpm->cop_warn_count == 0) {
  		dev_dbg(gcpm->device, "%s: scheduling cop_warn_work\n", __func__);
@@ -1896,7 +1917,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	}
  	gcpm->cop_warn_count++;
  
-@@ -3738,8 +3743,11 @@ static void gcpm_init_work(struct work_struct *work)
+@@ -3738,8 +3744,11 @@ static void gcpm_init_work(struct work_struct *work)
  			/* PPS charging: needs an APDO */
  			ret = pps_init(&gcpm->tcpm_pps_data, gcpm->device,
  				       gcpm->tcpm_psy, "wired-pps");
@@ -1910,7 +1931,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  			if (ret < 0) {
  				pr_err("PPS init failure for %s (%d)\n",
  				       name, ret);
-@@ -3776,8 +3784,11 @@ static void gcpm_init_work(struct work_struct *work)
+@@ -3776,8 +3785,11 @@ static void gcpm_init_work(struct work_struct *work)
  			/* PPS charging: needs an APDO */
  			ret = pps_init(&gcpm->wlc_pps_data, gcpm->device,
  					gcpm->wlc_dc_psy, "wireless-pps");
@@ -1924,7 +1945,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  			if (ret < 0) {
  				pr_err("PPS init failure for %s (%d)\n",
  				       name, ret);
-@@ -3865,7 +3876,7 @@ static void gcpm_init_work(struct work_struct *work)
+@@ -3865,7 +3877,7 @@ static void gcpm_init_work(struct work_struct *work)
  	mutex_unlock(&gcpm->chg_psy_lock);
  
  	/* might run along set_property() */
@@ -1933,7 +1954,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  }
  
  static void gcpm_fcc_retry_work(struct work_struct *work)
-@@ -3892,7 +3903,8 @@ static void gcpm_fcc_retry_work(struct work_struct *work)
+@@ -3892,7 +3904,8 @@ static void gcpm_fcc_retry_work(struct work_struct *work)
  			gcpm->fcc_retry_limit, ret);
  
  		if (ret == -EAGAIN)
@@ -1943,7 +1964,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	}
  
  exit:
-@@ -3929,7 +3941,7 @@ static int gcpm_debug_set_active(void *data, u64 val)
+@@ -3929,7 +3942,7 @@ static int gcpm_debug_set_active(void *data, u64 val)
  
  	mutex_lock(&gcpm->chg_psy_lock);
  	gcpm->force_active = intval;
@@ -1952,7 +1973,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	mutex_unlock(&gcpm->chg_psy_lock);
  
  	return 0;
-@@ -3995,7 +4007,7 @@ static int gcpm_debug_pps_stage_set(void *data, u64 val)
+@@ -3995,7 +4008,7 @@ static int gcpm_debug_pps_stage_set(void *data, u64 val)
  	if (pps_data)
  		pps_data->stage = intval;
  	gcpm->force_pps = !pps_is_disabled(intval);
@@ -1961,7 +1982,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	mutex_unlock(&gcpm->chg_psy_lock);
  
  	return 0;
-@@ -4024,7 +4036,7 @@ static int gcpm_debug_dc_state_set(void *data, u64 val)
+@@ -4024,7 +4037,7 @@ static int gcpm_debug_dc_state_set(void *data, u64 val)
  
  	mutex_lock(&gcpm->chg_psy_lock);
  	gcpm->dc_state = intval;
@@ -1970,7 +1991,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	mutex_unlock(&gcpm->chg_psy_lock);
  
  	return 0;
-@@ -4054,7 +4066,7 @@ static int gcpm_debug_taper_ctl_set(void *data, u64 val)
+@@ -4054,7 +4067,7 @@ static int gcpm_debug_taper_ctl_set(void *data, u64 val)
  	/* ta_check set when taper control changes value */
  	ta_check = gcpm_taper_ctl(gcpm, val);
  	if (ta_check)
@@ -1979,7 +2000,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	mutex_unlock(&gcpm->chg_psy_lock);
  	return 0;
  }
-@@ -4681,7 +4693,7 @@ static int google_cpm_probe(struct platform_device *pdev)
+@@ -4681,7 +4694,7 @@ static int google_cpm_probe(struct platform_device *pdev)
  	platform_set_drvdata(pdev, gcpm);
  
  	psy_cfg.drv_data = gcpm;
@@ -1988,7 +2009,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	gcpm->psy = devm_power_supply_register(gcpm->device,
  					       &gcpm_psy_desc.psy_dsc,
  					       &psy_cfg);
-@@ -4703,7 +4715,7 @@ static int google_cpm_probe(struct platform_device *pdev)
+@@ -4703,7 +4716,7 @@ static int google_cpm_probe(struct platform_device *pdev)
  
  	/* gcpm_pps_psy_cfg.of_node is used to find out the snk_pdos */
  	gcpm_pps_psy_cfg.drv_data = gcpm;
@@ -1997,7 +2018,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  	gcpm->pps_psy = devm_power_supply_register(gcpm->device,
  						   &gcpm_pps_psy_desc,
  						   &gcpm_pps_psy_cfg);
-@@ -4759,9 +4771,22 @@ static void google_cpm_remove(struct platform_device *pdev)
+@@ -4759,9 +4772,22 @@ static void google_cpm_remove(struct platform_device *pdev)
  	if (!gcpm)
  		return;
  
@@ -2020,7 +2041,7 @@ index 36e26df494f6..31049e4bdfe7 100644
  
  	for (i = 0; i < gcpm->chg_psy_count; i++) {
  		if (!gcpm->chg_psy_avail[i])
-@@ -4789,7 +4814,12 @@ static void google_cpm_shutdown(struct platform_device *pdev)
+@@ -4789,7 +4815,12 @@ static void google_cpm_shutdown(struct platform_device *pdev)
  	if (!gcpm)
  		return;
  
@@ -3002,7 +3023,7 @@ index 0e736a17e936..7df22381ce0a 100644
  }
  
 diff --git a/google-modules/bms/max1720x_battery.c b/google-modules/bms/max1720x_battery.c
-index 97e8e0d751ab..a08559440f14 100644
+index 97e8e0d751ab..14774e15527d 100644
 --- a/google-modules/bms/max1720x_battery.c
 +++ b/google-modules/bms/max1720x_battery.c
 @@ -201,6 +201,8 @@ struct max1720x_chip {
@@ -3032,6 +3053,33 @@ index 97e8e0d751ab..a08559440f14 100644
  
  	return count;
  }
+@@ -1419,7 +1421,7 @@ static int max1720x_find_entry(int *first_empty, int *first_misplaced, int *last
+ {
+ 	struct maxfg_eeprom_history temp = { 0 };
+ 	int ret, index;
+-	int last_valid_entry;
++	int last_valid_entry = -1;
+ 
+ 	*first_empty = *first_misplaced = *last_migrated = *num_migrated = 0;
+ 	for (index = 0; index <= LAST_ENTRY; index++) {
+@@ -1468,7 +1470,7 @@ static int max1720x_find_entry(int *first_empty, int *first_misplaced, int *last
+ static int max1720x_erase_history(int dst_entry)
+ {
+ 	struct maxfg_eeprom_history hist_empty;
+-	int ret, retry;
++	int ret = 0, retry;
+ 
+ 	memset(&hist_empty, 0xff, sizeof(hist_empty));
+ 	for (retry = 3; retry && ret != sizeof(hist_empty); retry--)
+@@ -2223,7 +2225,7 @@ static int max1720x_get_age(struct max1720x_chip *chip)
+ static void max1720x_update_timer_base(struct max1720x_chip *chip)
+ {
+ 	struct maxfg_eeprom_history hist = { 0 };
+-	int ret, i, time_pre, time_now, hist_max_size;
++	int ret, i, time_pre = 0, time_now, hist_max_size;
+ 
+ 	hist_max_size = gbms_storage_read_data(GBMS_TAG_HIST, NULL, 0, 0);
+ 	if (hist_max_size <= 0) {
 @@ -2852,7 +2854,7 @@ static int max1720x_gbms_set_property(struct power_supply *psy,
  
  		/* check cycle count, save state, check drift if needed */
@@ -5091,7 +5139,7 @@ index 28a971ce0c23..61922da48f72 100644
  	}
  	i2c_set_clientdata(chip->secondary, chip);
 diff --git a/google-modules/bms/max77779_fwupdate.c b/google-modules/bms/max77779_fwupdate.c
-index 376d0b25a337..35675bf5bc4c 100644
+index 376d0b25a337..42c11897c638 100644
 --- a/google-modules/bms/max77779_fwupdate.c
 +++ b/google-modules/bms/max77779_fwupdate.c
 @@ -197,6 +197,7 @@ struct max77779_fwupdate {
@@ -5138,11 +5186,48 @@ index 376d0b25a337..35675bf5bc4c 100644
  
  	ret = max77779_external_pmic_reg_read(fwu->pmic, MAX77779_PMIC_RISCV_FW_REV, &major);
  	if (ret) {
-@@ -818,6 +825,11 @@ static int max77779_fwl_prepare(struct max77779_fwupdate *fwu,
+@@ -619,7 +626,10 @@ static int max77779_load_fw_binary(struct max77779_fwupdate *fwu,
+ 	u16 page;
+ 	int ret;
+ 	size_t cp_len;
+-	ssize_t remains = (ssize_t)data_len;
++	size_t remains = data_len;
++
++	if (!data_len || data_len > 3 * MAX77779_VIMON_PG_SIZE + MAX77779_VIMON_PG3_SIZE)
++		return -EINVAL;
+ 
+ 	/* copy firmware binary to vimon's memory */
+ 	for (page = 0; (page < 4) && remains > 0; page++) {
+@@ -635,8 +645,8 @@ static int max77779_load_fw_binary(struct max77779_fwupdate *fwu,
+ 			goto max77779_load_fw_binary_done;
+ 		}
+ 
+-		data += MAX77779_VIMON_PG_SIZE;
+-		remains -= MAX77779_VIMON_PG_SIZE;
++		data += cp_len;
++		remains -= cp_len;
+ 	}
+ 
+ max77779_load_fw_binary_done:
+@@ -704,8 +714,11 @@ static int max77779_transfer_binary_data(struct max77779_fwupdate *fwu,
+ 					 const char* name)
+ {
+ 	int ret;
+-	ssize_t frame_len;
+-	ssize_t remains = (ssize_t)data_size;
++	size_t frame_len;
++	size_t remains = data_size;
++
++	if (!data_size)
++		return -EINVAL;
+ 
+ 	dev_info(fwu->dev, "[%s] begins\n", name);
+ 
+@@ -818,6 +831,11 @@ static int max77779_fwl_prepare(struct max77779_fwupdate *fwu,
  
  	dev_info(fwu->dev, "prepare firmware update (image size: %d)\n", size);
  
-+	if (size < MAX77779_FW_IMG_SZ_HEADER + 3 * MAX77779_FW_IMG_SZ_PACKET) {
++	if (size <= MAX77779_FW_IMG_SZ_HEADER + 3 * MAX77779_FW_IMG_SZ_PACKET) {
 +		dev_err(fwu->dev, "image too small (size: %u)\n", size);
 +		return -EINVAL;
 +	}
@@ -5150,7 +5235,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  	data_frame_size = MAX77779_GET_DATA_FRAME_SIZE(size);
  	if (data_frame_size % MAX77779_FW_IMG_SZ_PACKET) {
  		dev_err(fwu->dev, "incorrect image size (data section size: %zu)\n",
-@@ -999,10 +1011,14 @@ static void max77779_fwl_cleanup(struct max77779_fwupdate *fwu)
+@@ -999,10 +1017,14 @@ static void max77779_fwl_cleanup(struct max77779_fwupdate *fwu)
  
  	dev_info(fwu->dev, "max77779_fwl_cleanup\n");
  
@@ -5167,7 +5252,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  
  	ret = max77779_fg_enable_firmware_update(fwu->fg, false);
  	if (ret)
-@@ -1076,7 +1092,8 @@ static inline int perform_firmware_update(struct max77779_fwupdate *fwu, const c
+@@ -1076,7 +1098,8 @@ static inline int perform_firmware_update(struct max77779_fwupdate *fwu, const c
  		goto perform_firmware_update_cleanup;
  	}
  
@@ -5177,7 +5262,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  		err_code = FWU_MAX77779_ERR_POST_STATUS_CHECK;
  
  perform_firmware_update_cleanup:
-@@ -1108,7 +1125,8 @@ static inline int perform_firmware_update(struct max77779_fwupdate *fwu, const c
+@@ -1108,7 +1131,8 @@ static inline int perform_firmware_update(struct max77779_fwupdate *fwu, const c
  			     "0x%04X %X %X %X %X %X %X %X %X %llX %X %X",
  			     MONITOR_TAG_FU, FWU_MSG_TYPE_UPDATE_END, FWU_MSG_CATEGORY_MAX77779,
  			     fwu->v_cur.major, fwu->v_cur.minor,
@@ -5187,11 +5272,11 @@ index 376d0b25a337..35675bf5bc4c 100644
  			     err_code, fwu->stats.count, ktime_get_real_seconds(),
  			     fwu->stats.success, fwu->stats.fail);
  
-@@ -1137,6 +1155,12 @@ static void firmware_update_work(struct work_struct* work)
+@@ -1137,6 +1161,12 @@ static void firmware_update_work(struct work_struct* work)
  		goto firmware_update_work_cleanup;
  	}
  
-+	if (fw_data->size < MAX77779_FW_IMG_SZ_HEADER + 3 * MAX77779_FW_IMG_SZ_PACKET) {
++	if (fw_data->size <= MAX77779_FW_IMG_SZ_HEADER + 3 * MAX77779_FW_IMG_SZ_PACKET) {
 +		dev_err(fwu->dev, "firmware image too small (%zu)\n", fw_data->size);
 +		ret = -EINVAL;
 +		goto firmware_update_work_cleanup;
@@ -5200,7 +5285,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  	target_version.major = fw_data->data[MAX77779_OFFSET_VER_MAJOR];
  	target_version.minor = fw_data->data[MAX77779_OFFSET_VER_MINOR];
  
-@@ -1164,6 +1188,9 @@ static inline bool max77779_can_charge(struct device* chg)
+@@ -1164,6 +1194,9 @@ static inline bool max77779_can_charge(struct device* chg)
  	int ret;
  	uint8_t chg_detail;
  
@@ -5210,7 +5295,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  	ret = max77779_external_chg_reg_read(chg, MAX77779_CHG_DETAILS_00, &chg_detail);
  	if (ret)
  		return false;
-@@ -1208,6 +1235,18 @@ static ssize_t trigger_update_firmware(struct device *dev,
+@@ -1208,6 +1241,18 @@ static ssize_t trigger_update_firmware(struct device *dev,
  		return -EINVAL;
  	}
  
@@ -5229,7 +5314,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  	if (!bypass_check) {
  		/* check chgin/wcin */
  		if (!max77779_can_charge(fwu->chg)) {
-@@ -1333,7 +1372,7 @@ static ssize_t chip_reset_store(struct device *dev, struct device_attribute *att
+@@ -1333,7 +1378,7 @@ static ssize_t chip_reset_store(struct device *dev, struct device_attribute *att
  	if (!fwu)
  		return -EAGAIN;
  
@@ -5238,7 +5323,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  		return -EINVAL;
  
  	mutex_lock(&fwu->status_lock);
-@@ -1413,26 +1452,28 @@ static int debug_update_firmware_loading(void *data, u64 val)
+@@ -1413,26 +1458,28 @@ static int debug_update_firmware_loading(void *data, u64 val)
  	if (!fwu)
  		return -EAGAIN;
  
@@ -5274,7 +5359,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  
  	return ret;
  }
-@@ -1451,11 +1492,16 @@ static ssize_t debug_update_firmware_data(struct file *filp, const char __user *
+@@ -1451,11 +1498,16 @@ static ssize_t debug_update_firmware_data(struct file *filp, const char __user *
  	if (!fwu)
  		return -EAGAIN;
  
@@ -5293,7 +5378,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  
  	ret = simple_write_to_buffer(fwu->debug_image.data, FW_UPDATE_MAXIMUM_PAGE_SIZE, ppos,
  				     user_buf, count);
-@@ -1464,6 +1510,7 @@ static ssize_t debug_update_firmware_data(struct file *filp, const char __user *
+@@ -1464,6 +1516,7 @@ static ssize_t debug_update_firmware_data(struct file *filp, const char __user *
  		fwu->debug_image.size += ret;
  	else
  		fwu->debug_image.size = -EINVAL;
@@ -5301,7 +5386,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  
  	return ret;
  }
-@@ -1537,11 +1584,11 @@ static int max77779_fwupdate_probe(struct platform_device *pdev)
+@@ -1537,11 +1590,11 @@ static int max77779_fwupdate_probe(struct platform_device *pdev)
  	}
  
  	de = debugfs_create_dir("max77779_fwupdate", 0);
@@ -5316,7 +5401,7 @@ index 376d0b25a337..35675bf5bc4c 100644
  
  	fwu->de = de;
  
-@@ -1562,21 +1609,40 @@ static void max77779_fwupdate_remove(struct platform_device *pdev)
+@@ -1562,21 +1615,40 @@ static void max77779_fwupdate_remove(struct platform_device *pdev)
  	if (!fwu)
  		return;
  

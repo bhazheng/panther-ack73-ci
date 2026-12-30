@@ -1,4 +1,4 @@
-From c2b39f8bf2c4a4953d9f19060c8e63ff7cb233f2 Mon Sep 17 00:00:00 2001
+From b16d7e9bcfb7a971d47255cbbf694f2a2f98c18c Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:37 +0700
 Subject: [PATCH] net: cpif: port modem transport, DIT, and s51xx PCIe to 7.4
@@ -6,36 +6,42 @@ Subject: [PATCH] net: cpif: port modem transport, DIT, and s51xx PCIe to 7.4
 Port Samsung CPIF modem transport, NAPI, page-fragment cache, IOMMU
 cleanup, bounds checks, and s51xx PCIe control interfaces to ACK 7.4.
 
+Handle PCIe probe, power and IRQ failures. Unwind partial registration
+and update the GRO timeout on active NAPI queues.
+
 Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
- .../soc/google/cpif/bootdump_io_device.c      |  2 +-
- .../soc/gs/drivers/soc/google/cpif/cp_btl.c   | 17 +++--
- .../drivers/soc/google/cpif/cpif_netrx_mng.c  |  2 +
- .../drivers/soc/google/cpif/cpif_tp_monitor.c | 68 +++++++++++------
- .../drivers/soc/google/cpif/cpif_tp_monitor.h |  2 +
- .../gs/drivers/soc/google/cpif/cpif_vmapper.c | 12 ++-
- .../gs/drivers/soc/google/cpif/direct_dm.c    |  3 +-
- .../soc/gs/drivers/soc/google/cpif/dit.c      | 74 ++++++++++++-------
- .../soc/gs/drivers/soc/google/cpif/dit/dit.c  | 24 +++---
- .../gs/drivers/soc/google/cpif/link_device.c  | 57 ++++++++------
- .../soc/google/cpif/link_device_memory.h      |  2 +-
- .../soc/google/cpif/link_device_pcie_iommu.c  | 48 ++++++------
- .../drivers/soc/google/cpif/link_rx_pktproc.c | 31 +++++++-
- .../drivers/soc/google/cpif/link_rx_pktproc.h |  2 +-
- .../soc/google/cpif/link_rx_zerocopy.c        |  4 +-
- .../drivers/soc/google/cpif/link_tx_pktproc.c | 29 ++++++--
- .../soc/gs/drivers/soc/google/cpif/mcu_ipc.c  |  2 +-
- .../gs/drivers/soc/google/cpif/modem_ctrl.c   |  1 +
- .../soc/google/cpif/modem_ctrl_s5000ap.c      |  4 +-
- .../soc/google/cpif/modem_ctrl_s5100.c        | 11 +--
- .../gs/drivers/soc/google/cpif/modem_dump.c   |  1 +
- .../drivers/soc/google/cpif/modem_io_device.c | 39 +++++++---
- .../gs/drivers/soc/google/cpif/modem_utils.c  |  2 +-
- .../drivers/soc/google/cpif/modem_variation.h |  6 +-
- .../gs/drivers/soc/google/cpif/s51xx_pcie.c   | 64 +++++++++++-----
- .../soc/gs/drivers/soc/google/cpif/shm_ipc.c  | 63 ++++++++++++++--
- .../soc/google/modemctl/modem_notifier.c      |  1 +
- 27 files changed, 387 insertions(+), 184 deletions(-)
+ .../soc/google/cpif/bootdump_io_device.c      |   2 +-
+ .../soc/gs/drivers/soc/google/cpif/cp_btl.c   |  42 ++-
+ .../drivers/soc/google/cpif/cpif_netrx_mng.c  |   2 +
+ .../drivers/soc/google/cpif/cpif_tp_monitor.c |  91 ++++--
+ .../drivers/soc/google/cpif/cpif_tp_monitor.h |   2 +
+ .../gs/drivers/soc/google/cpif/cpif_vmapper.c |  12 +-
+ .../gs/drivers/soc/google/cpif/direct_dm.c    |   3 +-
+ .../soc/gs/drivers/soc/google/cpif/dit.c      |  74 +++--
+ .../soc/gs/drivers/soc/google/cpif/dit/dit.c  |  24 +-
+ .../gs/drivers/soc/google/cpif/link_device.c  |  62 +++--
+ .../soc/google/cpif/link_device_memory.h      |   2 +-
+ .../soc/google/cpif/link_device_pcie_iommu.c  |  48 ++--
+ .../drivers/soc/google/cpif/link_rx_pktproc.c |  31 ++-
+ .../drivers/soc/google/cpif/link_rx_pktproc.h |   2 +-
+ .../soc/google/cpif/link_rx_zerocopy.c        |   4 +-
+ .../drivers/soc/google/cpif/link_tx_pktproc.c |  29 +-
+ .../soc/gs/drivers/soc/google/cpif/mcu_ipc.c  |   2 +-
+ .../gs/drivers/soc/google/cpif/modem_ctrl.c   |   1 +
+ .../gs/drivers/soc/google/cpif/modem_ctrl.h   |   2 +
+ .../soc/google/cpif/modem_ctrl_s5000ap.c      |   4 +-
+ .../soc/google/cpif/modem_ctrl_s5100.c        | 262 +++++++++++++++---
+ .../gs/drivers/soc/google/cpif/modem_dump.c   |   1 +
+ .../drivers/soc/google/cpif/modem_io_device.c |  39 ++-
+ .../gs/drivers/soc/google/cpif/modem_prj.h    |   1 +
+ .../gs/drivers/soc/google/cpif/modem_utils.c  |   2 +-
+ .../drivers/soc/google/cpif/modem_variation.h |   6 +-
+ .../gs/drivers/soc/google/cpif/s51xx_pcie.c   | 130 +++++++--
+ .../gs/drivers/soc/google/cpif/s51xx_pcie.h   |   6 +-
+ .../soc/gs/drivers/soc/google/cpif/shm_ipc.c  |  63 ++++-
+ .../soc/google/modemctl/modem_notifier.c      |   1 +
+ 30 files changed, 708 insertions(+), 242 deletions(-)
 
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/bootdump_io_device.c b/google-modules/soc/gs/drivers/soc/google/cpif/bootdump_io_device.c
 index c2a4ba7d1234..d3e296fbe336 100644
@@ -51,7 +57,7 @@ index c2a4ba7d1234..d3e296fbe336 100644
  		if (ret) {
  			mif_err("copy_to_user() error:%d\n", ret);
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c b/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c
-index da91ec6f1f31..eae9fd7e6087 100644
+index da91ec6f1f31..f5e2a3d51ec4 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c
 +++ b/google-modules/soc/gs/drivers/soc/google/cpif/cp_btl.c
 @@ -148,8 +148,8 @@ static ssize_t btl_read(struct file *filep, char __user *buf, size_t count, loff
@@ -76,7 +82,27 @@ index da91ec6f1f31..eae9fd7e6087 100644
  			btl->mem.v_base = NULL;
  		}
  		mutex_unlock(&mc->pcie_check_lock);
-@@ -355,11 +355,11 @@ int cp_btl_create(struct cp_btl *btl, struct device *dev)
+@@ -229,9 +229,9 @@ static bool _is_enabled[MAX_BTL_ID] = {false, false};
+ #if defined(MODULE)
+ static int btl_set_enable(const char *str, const struct kernel_param *kp)
+ {
+-	if (!strcmp(str, "ON") || !strcmp(str, "on"))
++	if (sysfs_streq(str, "ON") || sysfs_streq(str, "on"))
+ 		_is_enabled[BTL_ID_0] = true;
+-	if (!strcmp(str, "DUAL_ON") || !strcmp(str, "dual_on")) {
++	if (sysfs_streq(str, "DUAL_ON") || sysfs_streq(str, "dual_on")) {
+ 		_is_enabled[BTL_ID_0] = true;
+ 		_is_enabled[BTL_ID_1] = true;
+ 	}
+@@ -321,7 +321,6 @@ int cp_btl_create(struct cp_btl *btl, struct device *dev)
+ 		ret = 0;
+ 		goto create_exit;
+ 	}
+-	btl->enabled = true;
+ 	btl->link_type = pdata->link_type;
+ 
+ 	mif_info("name:%s id:%d link:%d\n", btl->name, btl->id, btl->link_type);
+@@ -355,11 +354,11 @@ int cp_btl_create(struct cp_btl *btl, struct device *dev)
  		exynos_smc(SMC_ID_CLK, SSS_CLK_ENABLE, 0, 0);
  
  		ret = (int)exynos_smc(SMC_ID, CP_BOOT_REQ_CP_RAM_LOGGING, 0, 0);
@@ -89,19 +115,53 @@ index da91ec6f1f31..eae9fd7e6087 100644
  		break;
  
  	case LINKDEV_PCIE:
-@@ -411,10 +411,13 @@ int cp_btl_destroy(struct cp_btl *btl)
+@@ -389,17 +388,25 @@ int cp_btl_create(struct cp_btl *btl, struct device *dev)
+ 
+ 	if (btl->mem.v_base)
+ 		memset(btl->mem.v_base, 0, btl->mem.size);
++	btl->enabled = true;
+ 	atomic_set(&btl->active, 1);
+ 
+ 	return 0;
+ 
+ create_exit:
+-	if (btl->mem.v_base)
++	if (btl->mem.v_base) {
+ 		vunmap(btl->mem.v_base);
++		btl->mem.v_base = NULL;
++	}
++	btl->mem.size = 0;
++	btl->enabled = false;
+ 
+-	cp_shmem_release_rmem(btl->id, SHMEM_BTL, 0);
+-	if (btl->extension_enabled)
+-		cp_shmem_release_rmem(btl->id, SHMEM_BTL_EXT, 0);
++	if (btl->id < MAX_BTL_ID) {
++		cp_shmem_release_rmem(btl->id, SHMEM_BTL, 0);
++		if (btl->extension_enabled)
++			cp_shmem_release_rmem(btl->id, SHMEM_BTL_EXT, 0);
++	}
++	btl->extension_enabled = false;
+ 
+ 	return ret;
+ }
+@@ -411,10 +418,17 @@ int cp_btl_destroy(struct cp_btl *btl)
  		return -ENODEV;
  	}
  
 -	if (btl->mem.v_base)
++	atomic_set(&btl->active, 0);
++
 +	if (btl->mem.v_base) {
  		vunmap(btl->mem.v_base);
 +		btl->mem.v_base = NULL;
 +	}
  
 -	misc_deregister(&btl->miscdev);
-+	if (btl->enabled)
++	if (btl->enabled) {
 +		misc_deregister(&btl->miscdev);
++		btl->enabled = false;
++	}
  
  	return 0;
  }
@@ -126,7 +186,7 @@ index 2657345090ac..577f9003ef71 100644
  		ret = NULL;
  		goto done;
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c
-index caa9ffc9d9df..2adaac156f37 100644
+index caa9ffc9d9df..534673f08b73 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c
 +++ b/google-modules/soc/gs/drivers/soc/google/cpif/cpif_tp_monitor.c
 @@ -472,7 +472,7 @@ static void tpmon_set_rps(struct tpmon_data *data)
@@ -138,35 +198,66 @@ index caa9ffc9d9df..2adaac156f37 100644
  			len = scnprintf(mask, MAX_RPS_STRING, "%x",
  					rxq_mask[i]);
  
-@@ -534,19 +534,22 @@ static void tpmon_set_gro(struct tpmon_data *data)
+@@ -512,12 +512,29 @@ static void tpmon_set_rps(struct tpmon_data *data)
+ }
+ #endif
+ 
+-/* GRO flush timeout */
++/* NAPI copies the device default at registration. Update active queues too. */
++static void tpmon_set_gro_timeout(struct net_device *dev, unsigned long timeout)
++{
++	struct napi_struct *napi;
++
++	if (!dev)
++		return;
++
++	WRITE_ONCE(dev->gro_flush_timeout, timeout);
++	rcu_read_lock();
++	list_for_each_entry_rcu(napi, &dev->napi_list, dev_list)
++		WRITE_ONCE(napi->gro_flush_timeout, timeout);
++	rcu_read_unlock();
++}
++
+ static void tpmon_set_gro(struct tpmon_data *data)
+ {
+ 	struct mem_link_device *mld = container_of(data->tpmon->ld,
+ 			struct mem_link_device, link_dev);
+ 	long timeout;
++#if IS_ENABLED(CONFIG_EXYNOS_DIT)
++	struct net_device *dit_dev;
++#endif
+ 
+ #if IS_ENABLED(CONFIG_CP_PKTPROC)
+ 	struct pktproc_adaptor *ppa = &mld->pktproc;
+@@ -534,19 +551,18 @@ static void tpmon_set_gro(struct tpmon_data *data)
  		for (i = 0; i < ppa->num_queue; i++) {
  			struct pktproc_queue *q = ppa->q[i];
  
 -			q->netdev.gro_flush_timeout = timeout;
-+			if (q && q->netdev)
-+				q->netdev->gro_flush_timeout = timeout;
++			if (q)
++				tpmon_set_gro_timeout(q->netdev, timeout);
  		}
 -	} else {
 -		mld->dummy_net.gro_flush_timeout = timeout;
-+	} else if (mld->dummy_net) {
-+		mld->dummy_net->gro_flush_timeout = timeout;
- 	}
- #else
+-	}
+-#else
 -	mld->dummy_net.gro_flush_timeout = timeout;
-+	if (mld->dummy_net)
-+		mld->dummy_net->gro_flush_timeout = timeout;
++	} else
  #endif
++		tpmon_set_gro_timeout(mld->dummy_net, timeout);
  
  #if IS_ENABLED(CONFIG_EXYNOS_DIT)
- 	if (dit_get_netdev()) {
- 		dit_get_netdev()->gro_flush_timeout = timeout;
+-	if (dit_get_netdev()) {
+-		dit_get_netdev()->gro_flush_timeout = timeout;
 -		mld->dummy_net.gro_flush_timeout = 0;
-+		if (mld->dummy_net)
-+			mld->dummy_net->gro_flush_timeout = 0;
++	dit_dev = dit_get_netdev();
++	if (dit_dev) {
++		tpmon_set_gro_timeout(dit_dev, timeout);
++		tpmon_set_gro_timeout(mld->dummy_net, 0);
  	}
  #endif
  
-@@ -576,7 +579,6 @@ static void tpmon_set_irq_affinity_mbox(struct tpmon_data *data)
+@@ -576,7 +592,6 @@ static void tpmon_set_irq_affinity_mbox(struct tpmon_data *data)
  	q_cpu = kzalloc(sizeof(u32) * num_queue, GFP_KERNEL);
  	if (!q_cpu)
  		return;
@@ -174,7 +265,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  
  	val = tpmon_get_curr_level(data);
  	tpmon_get_cpu_per_queue(val, q_cpu, num_queue, false);
-@@ -898,19 +900,26 @@ void tpmon_add_rx_bytes(struct sk_buff *skb)
+@@ -898,19 +913,26 @@ void tpmon_add_rx_bytes(struct sk_buff *skb)
  	u16 proto = 0;
  	unsigned long flags;
  
@@ -214,7 +305,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  	}
  
  	spin_lock_irqsave(&tpmon->lock, flags);
-@@ -1341,7 +1350,7 @@ static ssize_t set_user_level_store(struct device *dev,
+@@ -1341,7 +1363,7 @@ static ssize_t set_user_level_store(struct device *dev,
  	}
  
  	ret = sscanf(buf, "%19s %i", name, &level);
@@ -223,7 +314,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  		return -EINVAL;
  
  	mif_info("Change %s to %d(0x%x)\n", name, level, level);
-@@ -1440,6 +1449,7 @@ static int tpmon_set_cpufreq(struct tpmon_data *data)
+@@ -1440,6 +1462,7 @@ static int tpmon_set_cpufreq(struct tpmon_data *data)
  			data->extra_data, qos_type, PM_QOS_DEFAULT_VALUE);
  #endif
  	}
@@ -231,7 +322,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  #endif /* CONFIG_CPU_FREQ */
  
  	return 0;
-@@ -1626,6 +1636,9 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
+@@ -1626,6 +1649,9 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
  		for_each_child_of_node(child_np, boost_np) {
  			if (count >= MAX_TPMON_DATA) {
  				mif_err("count is full:%d\n", count);
@@ -241,7 +332,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  				return -EINVAL;
  			}
  
-@@ -1672,6 +1685,9 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
+@@ -1672,6 +1698,9 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
  				mif_err("%s measure error:%d %d\n",
  					data->name, count, data->measure);
  				spin_unlock_irqrestore(&tpmon->lock, flags);
@@ -251,7 +342,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  				return -EINVAL;
  			}
  			list_add_tail(&data->data_node, &tpmon->all_data_list);
-@@ -1685,6 +1701,7 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
+@@ -1685,6 +1714,7 @@ static int tpmon_parse_dt(struct device_node *np, struct cpif_tpmon *tpmon)
  		}
  	}
  
@@ -259,7 +350,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  	return 0;
  }
  
-@@ -1695,7 +1712,7 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
+@@ -1695,7 +1725,7 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
  	struct mem_link_device *mld = ld_to_mem_link_device(ld);
  	int ret = 0;
  #if IS_ENABLED(CONFIG_CPU_FREQ)
@@ -268,7 +359,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  #endif
  
  	if (!np) {
-@@ -1723,7 +1740,10 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
+@@ -1723,7 +1753,10 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
  	INIT_LIST_HEAD(&tpmon->net_node_list);
  
  #if IS_ENABLED(CONFIG_CPU_FREQ)
@@ -280,7 +371,7 @@ index caa9ffc9d9df..2adaac156f37 100644
  		mif_info("register cpufreq notifier\n");
  		tpmon->cpufreq_nb.notifier_call = tpmon_cpufreq_nb;
  		cpufreq_register_notifier(&tpmon->cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);
-@@ -1766,6 +1786,8 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
+@@ -1766,6 +1799,8 @@ int tpmon_create(struct platform_device *pdev, struct link_device *ld)
  					__WQ_LEGACY | WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
  	if (!tpmon->boost_wq) {
  		mif_err("create_workqueue() boost_wq error\n");
@@ -670,7 +761,7 @@ index 7af54a814796..8bb96d538ec2 100644
  		dc = NULL;
  	}
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c b/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c
-index 31e2b0051885..78a8a9644bfa 100644
+index 31e2b0051885..849361639ef4 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c
 +++ b/google-modules/soc/gs/drivers/soc/google/cpif/link_device.c
 @@ -28,6 +28,7 @@
@@ -759,7 +850,22 @@ index 31e2b0051885..78a8a9644bfa 100644
  
  	stop_net_ifaces(ld, 0);
  	purge_txq(mld);
-@@ -2787,7 +2791,8 @@ static int shmem_ioctl(struct link_device *ld, struct io_device *iod,
+@@ -2700,11 +2704,12 @@ static void pcie_send_ap2cp_irq(struct mem_link_device *mld, u16 mask)
+ 		goto exit;
+ 	}
+ 
+-	if (!mc->pcie_powered_on) {
++	if (!mc->pcie_powered_on || !mc->s51xx_pdev) {
+ 		mif_debug("Reserve doorbell interrupt: PCI not powered on\n");
+ 		set_ctrl_msg(&mld->ap2cp_msg, mask);
+ 		mc->reserve_doorbell_int = true;
+-		s5100_try_gpio_cp_wakeup(mc);
++		if (mc->s51xx_pdev)
++			s5100_try_gpio_cp_wakeup(mc);
+ 		goto exit;
+ 	}
+ 
+@@ -2787,7 +2792,8 @@ static int shmem_ioctl(struct link_device *ld, struct io_device *iod,
  			return -EINVAL;
  		}
  
@@ -769,7 +875,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  		mif_info("CP boot log[%d] : %s\n", size, str);
  		break;
  	}
-@@ -3152,7 +3157,7 @@ static int parse_ect(struct mem_link_device *mld, char *dvfs_domain_name)
+@@ -3152,7 +3158,7 @@ static int parse_ect(struct mem_link_device *mld, char *dvfs_domain_name)
  static int shmem_rx_setup(struct link_device *ld)
  {
  	ld->rx_wq = alloc_workqueue(
@@ -778,7 +884,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  	if (!ld->rx_wq) {
  		mif_err("%s: ERR! fail to create rx_wq\n", ld->name);
  		return -ENOMEM;
-@@ -3282,7 +3287,9 @@ static ssize_t rx_napi_list_show(struct device *dev,
+@@ -3282,7 +3288,9 @@ static ssize_t rx_napi_list_show(struct device *dev,
  	ssize_t count = 0;
  
  	modem = (struct modem_data *)dev->platform_data;
@@ -789,7 +895,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  
  	count += scnprintf(&buf[count], PAGE_SIZE - count, "[%s's napi_list]\n",
  		netdev_name(netdev));
-@@ -3341,8 +3348,11 @@ static ssize_t rx_poll_count_show(struct device *dev,
+@@ -3341,8 +3349,11 @@ static ssize_t rx_poll_count_show(struct device *dev,
  	modem = (struct modem_data *)dev->platform_data;
  	mld = modem->mld;
  
@@ -802,7 +908,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  }
  
  static ssize_t rx_poll_count_store(struct device *dev,
-@@ -3868,13 +3878,9 @@ static int init_shmem_maps(u32 link_type, struct modem_data *modem,
+@@ -3868,13 +3879,9 @@ static int init_shmem_maps(u32 link_type, struct modem_data *modem,
  	}
  
  	if (ld->sbd_ipc) {
@@ -818,7 +924,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  
  		err = create_sbd_link_device(ld,
  				&mld->sbd_link_dev, mld->base, mld->size);
-@@ -4165,8 +4171,10 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+@@ -4165,8 +4172,10 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
  	if (err)
  		goto error;
  
@@ -831,7 +937,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  	napi_enable(&mld->mld_napi);
  
  	INIT_LIST_HEAD(&ld->list);
-@@ -4200,8 +4208,7 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+@@ -4200,8 +4209,7 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
  	msb_queue_head_init(&mld->msb_rxq);
  	msb_queue_head_init(&mld->msb_log);
  
@@ -841,7 +947,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  
  	INIT_WORK(&mld->page_reclaim_work, bootdump_oom_handler_work);
  
-@@ -4327,8 +4334,7 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+@@ -4327,8 +4335,7 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
  		mif_err("pktproc_create_ul() error %d\n", err);
  		goto error;
  	}
@@ -851,7 +957,7 @@ index 31e2b0051885..78a8a9644bfa 100644
  #endif
  
  #if IS_ENABLED(CONFIG_CPIF_TP_MONITOR)
-@@ -4360,6 +4366,11 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
+@@ -4360,6 +4367,11 @@ struct link_device *create_link_device(struct platform_device *pdev, u32 link_ty
  	return ld;
  
  error:
@@ -1190,6 +1296,21 @@ index 819022fb9a7a..fd4f9212ae33 100644
  #include "modem_utils.h"
  
  void modem_ctrl_set_kerneltime(struct modem_ctl *mc)
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.h b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.h
+index 0132c1b1887d..319c82aff462 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.h
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl.h
+@@ -48,8 +48,10 @@ int modem_ctrl_check_offset_data(struct modem_ctl *mc);
+ void change_modem_state(struct modem_ctl *mc, enum modem_state state);
+ 
+ #if IS_ENABLED(CONFIG_SEC_MODEM_S5100)
++struct pci_dev;
+ int s5100_force_crash_exit_ext(enum crash_type type);
+ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on);
++void s5100_release_pcie_int(struct modem_ctl *mc, struct pci_dev *pdev);
+ int s5100_try_gpio_cp_wakeup(struct modem_ctl *mc);
+ void s5100_set_pcie_irq_affinity(struct modem_ctl *mc);
+ int s5100_set_outbound_atu(struct modem_ctl *mc, struct cp_btl *btl,
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5000ap.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5000ap.c
 index b7270d428e84..cc75c561e407 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5000ap.c
@@ -1213,7 +1334,7 @@ index b7270d428e84..cc75c561e407 100644
  
  	if (ld->sbd_ipc && hrtimer_active(&mld->sbd_print_timer))
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c
-index ea1a347c9c1f..83ba9f45dbb6 100644
+index ea1a347c9c1f..e50a7de127e0 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c
 +++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_ctrl_s5100.c
 @@ -33,6 +33,7 @@
@@ -1233,7 +1354,239 @@ index ea1a347c9c1f..83ba9f45dbb6 100644
  
  	mif_stop_logging();
  
-@@ -1199,7 +1200,7 @@ static int silent_reset_cp(struct modem_ctl *mc)
+@@ -738,6 +739,10 @@ static int request_pcie_int(struct link_device *ld, struct platform_device *pdev
+ 	struct modem_ctl *mc = ld->mc;
+ 	struct modem_data *modem = mc->mdm_data;
+ 	int irq_offset = 0;
++#if IS_ENABLED(CONFIG_CP_PKTPROC)
++	struct pktproc_adaptor *ppa = &mld->pktproc;
++	unsigned int i = 0;
++#endif
+ 
+ 	/* Doorbell */
+ 	mld->intval_ap2cp_msg = DOORBELL_INT_MASK(modem->mbx->int_ap2cp_msg);
+@@ -761,7 +766,8 @@ static int request_pcie_int(struct link_device *ld, struct platform_device *pdev
+ 			       IRQF_SHARED, "mif_cp2ap_msg", mld);
+ 	if (ret) {
+ 		mif_err("Can't request cp2ap_msg interrupt!!!\n");
+-		return -EIO;
++		ret = -EIO;
++		goto err_free_vectors;
+ 	}
+ 	irq_offset++;
+ 
+@@ -769,15 +775,13 @@ static int request_pcie_int(struct link_device *ld, struct platform_device *pdev
+ 			       IRQF_SHARED, "mif_cp2ap_status", mld);
+ 	if (ret) {
+ 		mif_err("Can't request cp2ap_status interrupt!!!\n");
+-		return -EIO;
++		ret = -EIO;
++		goto err_free_msg_irq;
+ 	}
+ 	irq_offset++;
+ 
+ #if IS_ENABLED(CONFIG_CP_PKTPROC)
+-	if (mld->pktproc.use_exclusive_irq) {
+-		struct pktproc_adaptor *ppa = &mld->pktproc;
+-		unsigned int i;
+-
++	if (ppa->use_exclusive_irq) {
+ 		for (i = 0; i < ppa->num_queue; i++) {
+ 			struct pktproc_queue *q = ppa->q[i];
+ 
+@@ -787,7 +791,9 @@ static int request_pcie_int(struct link_device *ld, struct platform_device *pdev
+ 				mif_err("register_separated_msi_vector for pktproc q[%u] err:%d\n",
+ 					i, ret);
+ 				q->irq = 0;
+-				return -EIO;
++				q->msi_irq_wake = false;
++				ret = -EIO;
++				goto err_free_sep_msi;
+ 			}
+ 		}
+ 	}
+@@ -795,22 +801,95 @@ static int request_pcie_int(struct link_device *ld, struct platform_device *pdev
+ 
+ 	mld->msi_irq_base = base_irq;
+ 	mld->msi_irq_enabled = true;
++	mld->msi_irq_base_wake = false;
+ 	set_pcie_msi_int(ld, true);
+ 
+ 	return base_irq;
++
++#if IS_ENABLED(CONFIG_CP_PKTPROC)
++err_free_sep_msi:
++	while (i > 0) {
++		struct pktproc_queue *q = ppa->q[--i];
++
++		if (q && q->irq) {
++			unregister_separated_msi_vector(mc->pcie_ch_num, q->irq, q);
++			q->irq = 0;
++			q->msi_irq_wake = false;
++		}
++	}
++	devm_free_irq(dev, base_irq + 1, mld);
++#endif
++err_free_msg_irq:
++	devm_free_irq(dev, base_irq, mld);
++err_free_vectors:
++	pci_free_irq_vectors(mc->s51xx_pdev);
++	mld->msi_irq_base = 0;
++	mld->msi_irq_enabled = false;
++	mld->msi_irq_base_wake = false;
++	return ret;
++}
++
++void s5100_release_pcie_int(struct modem_ctl *mc, struct pci_dev *pdev)
++{
++	struct link_device *ld;
++	struct mem_link_device *mld;
++#if IS_ENABLED(CONFIG_CP_PKTPROC)
++	struct pktproc_adaptor *ppa;
++	unsigned int i;
++#endif
++
++	if (!mc || !mc->iod)
++		return;
++
++	ld = get_current_link(mc->iod);
++	if (!ld)
++		return;
++
++	mld = to_mem_link_device(ld);
++#if IS_ENABLED(CONFIG_CP_PKTPROC)
++	ppa = &mld->pktproc;
++	if (ppa->use_exclusive_irq) {
++		for (i = 0; i < ppa->num_queue; i++) {
++			struct pktproc_queue *q = ppa->q[i];
++
++			if (q && q->irq) {
++				if (q->msi_irq_wake) {
++					disable_irq_wake(q->irq);
++					q->msi_irq_wake = false;
++				}
++				irq_set_affinity_hint(q->irq, NULL);
++				unregister_separated_msi_vector(mc->pcie_ch_num, q->irq, q);
++				q->irq = 0;
++			}
++		}
++	}
++#endif
++
++	if (mld->msi_irq_base) {
++		if (mld->msi_irq_base_wake) {
++			disable_irq_wake(mld->msi_irq_base);
++			mld->msi_irq_base_wake = false;
++		}
++		irq_set_affinity_hint(mld->msi_irq_base, NULL);
++		devm_free_irq(mc->dev, mld->msi_irq_base + 1, mld);
++		devm_free_irq(mc->dev, mld->msi_irq_base, mld);
++		mld->msi_irq_base = 0;
++		mld->msi_irq_enabled = false;
++		if (pdev)
++			pci_free_irq_vectors(pdev);
++	}
+ }
+ 
+ static int register_pcie(struct link_device *ld)
+ {
+ 	struct modem_ctl *mc = ld->mc;
+ 	struct platform_device *pdev = to_platform_device(mc->dev);
+-	static int is_registered;
++	int ret;
+ 	struct mem_link_device *mld = to_mem_link_device(ld);
+ 	u32 cp_num = ld->mdm_data->cp_num;
+ 
+ #if IS_ENABLED(CONFIG_GS_S2MPU)
+ 	u32 shmem_idx;
+-	int ret;
+ 	struct device_node *s2mpu_dn;
+ #endif
+ 	mif_info("CP EP driver initialization start.\n");
+@@ -866,34 +945,68 @@ static int register_pcie(struct link_device *ld)
+ 
+ 	msleep(200);
+ 
+-	s5100_poweron_pcie(mc, !!(mld->attrs & LINK_ATTR_XMIT_BTDLR_PCIE));
++	ret = s5100_poweron_pcie(mc, !!(mld->attrs & LINK_ATTR_XMIT_BTDLR_PCIE));
++	if (ret < 0) {
++		mif_err("s5100_poweron_pcie failed (%d)\n", ret);
++		return ret;
++	}
++	if (!mc->pcie_powered_on) {
++		mif_err("PCIe is not powered on\n");
++		return -EIO;
++	}
++
++	if (!mc->s51xx_pdev) {
++		if (mc->pcie_drv_registered) {
++			pci_unregister_driver(&mc->pci_driver);
++			mc->pcie_drv_registered = false;
++		}
+ 
+-	if (is_registered == 0) {
+ 		/* initialize the pci_dev for modem_ctl */
+ 		mif_info("s51xx_pcie_init start\n");
+-		s51xx_pcie_init(mc);
+-		if (!mc->s51xx_pdev) {
+-			mif_err("s51xx_pdev is NULL. Check if CP wake up is done.\n");
+-			return -EINVAL;
++		ret = s51xx_pcie_init(mc);
++		if (ret) {
++			s5100_poweroff_pcie(mc, true);
++			return ret;
+ 		}
++	}
+ 
++	mutex_lock(&mc->pcie_onoff_lock);
++	if (!mc->s51xx_pdev) {
++		mutex_unlock(&mc->pcie_onoff_lock);
++		if (mc->pcie_drv_registered) {
++			pci_unregister_driver(&mc->pci_driver);
++			mc->pcie_drv_registered = false;
++		}
++		s5100_poweroff_pcie(mc, true);
++		return -ENODEV;
++	}
++
++	if (!mld->msi_irq_base) {
+ 		/* debug: check MSI 32bit or 64bit - should be set as 32bit before this point*/
+ 		// debug: pci_read_config_dword(s51xx_pcie.s51xx_pdev, 0x50, &msi_val);
+ 		// debug: mif_err("MSI Control Reg : 0x%x\n", msi_val);
+ 
+-		request_pcie_int(ld, pdev);
+-		first_save_s51xx_status(mc->s51xx_pdev);
+-
+-		is_registered = 1;
+-	} else {
+-		if (mc->phone_state == STATE_CRASH_RESET) {
+-			print_msi_register(mc->s51xx_pdev);
+-			enable_irq(mld->msi_irq_base);
++		ret = request_pcie_int(ld, pdev);
++		if (ret < 0) {
++			mutex_unlock(&mc->pcie_onoff_lock);
++			mif_err("request_pcie_int failed (%d)\n", ret);
++			if (mc->pcie_drv_registered) {
++				pci_unregister_driver(&mc->pci_driver);
++				mc->pcie_drv_registered = false;
++			}
++			s5100_poweroff_pcie(mc, true);
++			return ret;
+ 		}
++		first_save_s51xx_status(mc->s51xx_pdev);
++	} else if (mc->phone_state == STATE_CRASH_RESET) {
++		print_msi_register(mc->s51xx_pdev);
++		if (!mld->msi_irq_enabled)
++			set_pcie_msi_int(ld, true);
+ 	}
+ 
+ 	print_msi_register(mc->s51xx_pdev);
+ 	mc->pcie_registered = true;
++	mutex_unlock(&mc->pcie_onoff_lock);
+ 
+ 	mif_info("CP EP driver initialization end.\n");
+ 
+@@ -1199,7 +1312,7 @@ static int silent_reset_cp(struct modem_ctl *mc)
  
  	/* 2cp dump WA */
  	if (timer_pending(&mld->crash_ack_timer))
@@ -1242,7 +1595,7 @@ index ea1a347c9c1f..83ba9f45dbb6 100644
  	atomic_set(&mld->forced_cp_crash, 0);
  
  	mif_info("Set link mode to LINK_MODE_BOOT.\n");
-@@ -1342,7 +1343,7 @@ static int start_normal_boot(struct modem_ctl *mc)
+@@ -1342,7 +1455,7 @@ static int start_normal_boot(struct modem_ctl *mc)
  
  	/* 2cp dump WA */
  	if (timer_pending(&mld->crash_ack_timer))
@@ -1251,7 +1604,63 @@ index ea1a347c9c1f..83ba9f45dbb6 100644
  	atomic_set(&mld->forced_cp_crash, 0);
  
  	mif_info("Set link mode to LINK_MODE_BOOT.\n");
-@@ -1560,7 +1561,7 @@ static int s5100_force_crash_exit_ext_reason(const char *buf)
+@@ -1366,13 +1479,20 @@ static int start_normal_boot(struct modem_ctl *mc)
+ 	ret = modem_ctrl_check_offset_data(mc);
+ 	if (ret) {
+ 		mif_err("modem_ctrl_check_offset_data() error:%d\n", ret);
++		if (cpif_wake_lock_active(mc->ws))
++			cpif_wake_unlock(mc->ws);
+ 		return ret;
+ 	}
+ 
+ 	if (mld->attrs & LINK_ATTR_XMIT_BTDLR_PCIE) {
+-		register_pcie(ld);
+-		if (mc->s51xx_pdev && mc->pcie_registered)
+-			set_cp_rom_boot_img(mld);
++		ret = register_pcie(ld);
++		if (ret < 0)
++			goto pcie_error;
++		if (mc->s51xx_pdev && mc->pcie_registered) {
++			ret = set_cp_rom_boot_img(mld);
++			if (ret < 0)
++				goto pcie_error;
++		}
+ 
+ 		ret = check_cp_status(mc, 200, true);
+ 		if (ret < 0)
+@@ -1384,13 +1504,29 @@ static int start_normal_boot(struct modem_ctl *mc)
+ 		if (ret < 0)
+ 			goto status_error;
+ 
+-		s5100_poweron_pcie(mc, false);
++		ret = s5100_poweron_pcie(mc, false);
++		if (ret < 0)
++			goto pcie_error;
++		if (!mc->pcie_powered_on) {
++			ret = -EIO;
++			goto pcie_error;
++		}
+ 	} else {
+ 		ret = check_cp_status(mc, 200, false);
+ 		if (ret < 0)
+ 			goto status_error;
+ 
+-		register_pcie(ld);
++		ret = register_pcie(ld);
++		if (ret < 0)
++			goto pcie_error;
++	}
++
++pcie_error:
++	if (ret < 0) {
++		mif_err("PCIe registration/poweron failed (%d)\n", ret);
++		if (cpif_wake_lock_active(mc->ws))
++			cpif_wake_unlock(mc->ws);
++		return ret;
+ 	}
+ 
+ status_error:
+@@ -1560,7 +1696,7 @@ static int s5100_force_crash_exit_ext_reason(const char *buf)
  	struct link_device *ld = get_current_link(g_mc->bootd);
  
  	if (strlen(buf) > 0)
@@ -1260,7 +1669,7 @@ index ea1a347c9c1f..83ba9f45dbb6 100644
  
  	return s5100_force_crash_exit_ext(CRASH_REASON_MIF_FORCED);
  }
-@@ -1573,7 +1574,7 @@ static int s5100_force_crash_notifier(struct notifier_block *nb,
+@@ -1573,7 +1709,7 @@ static int s5100_force_crash_notifier(struct notifier_block *nb,
  	return s5100_force_crash_exit_ext_reason(buf);
  }
  
@@ -1269,6 +1678,150 @@ index ea1a347c9c1f..83ba9f45dbb6 100644
  {
  	struct modem_data *modem;
  
+@@ -1605,17 +1741,25 @@ static int start_dump_boot(struct modem_ctl *mc)
+ 	}
+ 
+ 	err = ld->link_start_dump_boot(ld, mc->bootd);
+-	if (err)
++	if (err) {
++		if (cpif_wake_lock_active(mc->ws))
++			cpif_wake_unlock(mc->ws);
+ 		return err;
++	}
+ 
+ 	mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_AP_ACTIVE], 1, 0);
+ 	/* do not handle cp2ap_wakeup irq during dump process */
+ 	mif_disable_irq(&mc->cp_gpio_irq[CP_GPIO_IRQ_CP2AP_WAKEUP]);
+ 
+ 	if (mld->attrs & LINK_ATTR_XMIT_BTDLR_PCIE) {
+-		register_pcie(ld);
+-		if (mc->s51xx_pdev && mc->pcie_registered)
+-			set_cp_rom_boot_img(mld);
++		err = register_pcie(ld);
++		if (err < 0)
++			goto pcie_error;
++		if (mc->s51xx_pdev && mc->pcie_registered) {
++			err = set_cp_rom_boot_img(mld);
++			if (err < 0)
++				goto pcie_error;
++		}
+ 
+ 		err = check_cp_status(mc, 200, true);
+ 		if (err < 0)
+@@ -1627,13 +1771,29 @@ static int start_dump_boot(struct modem_ctl *mc)
+ 		if (err < 0)
+ 			goto status_error;
+ 
+-		s5100_poweron_pcie(mc, false);
++		err = s5100_poweron_pcie(mc, false);
++		if (err < 0)
++			goto pcie_error;
++		if (!mc->pcie_powered_on) {
++			err = -EIO;
++			goto pcie_error;
++		}
+ 	} else {
+ 		err = check_cp_status(mc, 200, false);
+ 		if (err < 0)
+ 			goto status_error;
+ 
+-		register_pcie(ld);
++		err = register_pcie(ld);
++		if (err < 0)
++			goto pcie_error;
++	}
++
++pcie_error:
++	if (err < 0) {
++		mif_err("PCIe registration/poweron failed (%d)\n", err);
++		if (cpif_wake_lock_active(mc->ws))
++			cpif_wake_unlock(mc->ws);
++		return err;
+ 	}
+ 
+ status_error:
+@@ -1641,6 +1801,8 @@ static int start_dump_boot(struct modem_ctl *mc)
+ 		mif_err("ERR! check_cp_status fail (err %d)\n", err);
+ 		if (mld->attrs & LINK_ATTR_XMIT_BTDLR_PCIE)
+ 			debug_cp_rom_boot_img(mld);
++		if (cpif_wake_lock_active(mc->ws))
++			cpif_wake_unlock(mc->ws);
+ 		return err;
+ 	}
+ 
+@@ -1713,7 +1875,9 @@ static int s5100_poweroff_pcie(struct modem_ctl *mc, bool force_off)
+ 		in_pcie_recovery = true;
+ 	}
+ 
++	spin_lock_irqsave(&mc->pcie_tx_lock, flags);
+ 	mc->pcie_powered_on = false;
++	spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
+ 
+ 	if (mc->s51xx_pdev != NULL && (mc->phone_state == STATE_ONLINE ||
+ 				mc->phone_state == STATE_BOOTING)) {
+@@ -1765,6 +1929,7 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
+ 	struct mem_link_device *mld;
+ 	bool force_crash = false;
+ 	unsigned long flags;
++	int ret = 0;
+ 
+ 	if (mc == NULL) {
+ 		mif_err("Skip pci power on: mc is NULL\n");
+@@ -1818,8 +1983,17 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
+ 		exynos_pcie_set_ready_cto_recovery(mc->pcie_ch_num);
+ 
+ 	exynos_pcie_set_msi_ctrl_addr(mc->pcie_ch_num, shm_get_msi_base());
+-	if (exynos_pcie_poweron(mc->pcie_ch_num, (boot_on ? 1 : 3), (boot_on ? 1 : 2)) != 0)
++	ret = exynos_pcie_poweron(mc->pcie_ch_num, (boot_on ? 1 : 3));
++	if (ret != 0) {
++		if (ret > 0)
++			ret = -EIO;
++		mif_err("exynos_pcie_poweron() failed (%d)\n", ret);
++		if (!boot_on)
++			mif_gpio_set_value(&mc->cp_gpio[CP_GPIO_AP2CP_WAKEUP], 0, 0);
++		if (cpif_wake_lock_active(mc->ws))
++			cpif_wake_unlock(mc->ws);
+ 		goto exit;
++	}
+ 
+ 	mc->pcie_powered_on = true;
+ 
+@@ -1874,7 +2048,7 @@ int s5100_poweron_pcie(struct modem_ctl *mc, bool boot_on)
+ 	if (unlikely(force_crash))
+ 		s5100_force_crash_exit_ext(CRASH_REASON_PCIE_DOORBELL_FAILURE_POWERON);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ void s5100_set_pcie_irq_affinity(struct modem_ctl *mc)
+@@ -2341,6 +2515,7 @@ int s5100_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
+ 	ret = device_create_file(&pdev->dev, &dev_attr_s5100_wrst_wake_lock);
+ 	if (ret) {
+ 		mif_err("%s: couldn't create s5100_wrst_wake_lock(%d)\n", __func__, ret);
++		device_remove_file(&pdev->dev, &dev_attr_s5100_wake_lock);
+ 		goto err_dev_create_file;
+ 	}
+ 
+@@ -2377,6 +2552,7 @@ void s5100_uninit_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata
+ {
+ 	struct device *dev = mc->dev;
+ 
++	device_remove_file(dev, &dev_attr_s5100_wrst_wake_lock);
+ 	device_remove_file(dev, &dev_attr_s5100_wake_lock);
+ 	sysfs_remove_group(&dev->kobj, &modem_group);
+ 	sysfs_remove_group(&dev->kobj, &sim_group);
+@@ -2387,6 +2563,10 @@ void s5100_uninit_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata
+ 	atomic_notifier_chain_unregister(&panic_notifier_list, &mc->send_panic_nb);
+ 	unregister_pm_notifier(&mc->pm_notifier);
+ 	unregister_reboot_notifier(&mc->reboot_nb);
++	if (mc->pcie_drv_registered) {
++		pci_unregister_driver(&mc->pci_driver);
++		mc->pcie_drv_registered = false;
++	}
+ 	destroy_workqueue(mc->crash_wq);
+ 	destroy_workqueue(mc->wakeup_wq);
+ 	mutex_destroy(&mc->pcie_check_lock);
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_dump.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_dump.c
 index f0ea5dfabd9a..655d5e9cb483 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_dump.c
@@ -1387,6 +1940,18 @@ index 59e00a2debee..7717f08210ef 100644
  		}
  
  		mif_debug("iod 0x%pK\n", iod);
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_prj.h b/google-modules/soc/gs/drivers/soc/google/cpif/modem_prj.h
+index e81c9f3fcdc9..28218df597ca 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_prj.h
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/modem_prj.h
+@@ -704,6 +704,7 @@ struct modem_ctl {
+ 	int pcie_cto_retry_cnt_all;
+ 
+ 	bool reserve_doorbell_int;
++	bool pcie_drv_registered;
+ 	bool pcie_registered;
+ 	bool pcie_powered_on;
+ 	bool pcie_pm_suspended;
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c b/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
 index c11a2b631f3f..76d479e844d1 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/modem_utils.c
@@ -1430,7 +1995,7 @@ index 523e7ebe0645..fb852dd9245f 100644
  				u32 link_type)				\
  	{ return NULL; }
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
-index 26c979e54ffd..01ac726eaa3e 100644
+index 26c979e54ffd..557534a481c8 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
 +++ b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.c
 @@ -38,7 +38,7 @@
@@ -1442,7 +2007,36 @@ index 26c979e54ffd..01ac726eaa3e 100644
  {
  	int i;
  	u32 val1, val2, val3, val4;
-@@ -68,6 +68,11 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
+@@ -56,18 +56,37 @@ void s51xx_pcie_chk_ep_conf(struct pci_dev *pdev)
+ 
+ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
+ {
+-	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
+-	struct pci_driver *driver = pdev->driver;
+-	struct modem_ctl *mc = container_of(driver, struct modem_ctl, pci_driver);
++	struct s51xx_pcie *s51xx_pcie;
++	struct pci_driver *driver;
++	struct modem_ctl *mc;
+ 	u32 reg, count = 0;
+ 	int cnt = 0;
+ 	u16 cmd;
+ 
++	if (!pdev || !pdev->driver) {
++		mif_err_limited("Can't send Interrupt(pdev is NULL)!!!\n");
++		return -ENODEV;
++	}
++
++	s51xx_pcie = pci_get_drvdata(pdev);
++	if (!s51xx_pcie) {
++		mif_err_limited("Can't send Interrupt(s51xx_pcie is NULL)!!!\n");
++		return -ENODEV;
++	}
++
++	driver = pdev->driver;
++	mc = container_of(driver, struct modem_ctl, pci_driver);
++
+ 	if (s51xx_pcie->link_status == 0) {
+ 		mif_err_limited("Can't send Interrupt(not enabled)!!!\n");
  		return -EAGAIN;
  	}
  
@@ -1454,7 +2048,7 @@ index 26c979e54ffd..01ac726eaa3e 100644
  	if (exynos_pcie_rc_get_cpl_timeout_state(s51xx_pcie->pcie_channel_num)) {
  		mif_err_limited("Can't send Interrupt(cto_retry_cnt: %d)!!!\n",
  				mc->pcie_cto_retry_cnt);
-@@ -127,7 +132,9 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
+@@ -127,7 +146,9 @@ inline int s51xx_pcie_send_doorbell_int(struct pci_dev *pdev, int int_num)
  	if (reg == 0xffffffff) {
  		count++;
  		if (count < 100) {
@@ -1465,7 +2059,7 @@ index 26c979e54ffd..01ac726eaa3e 100644
  				udelay(1000); /* 1ms */
  			else {
  				mif_err_limited("Can't send doorbell in interrupt mode (0x%08X)\n",
-@@ -253,14 +260,6 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
+@@ -253,14 +274,6 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
  	/* DBG: print out EP config values after restore_state */
  	s51xx_pcie_chk_ep_conf(pdev);
  
@@ -1480,7 +2074,7 @@ index 26c979e54ffd..01ac726eaa3e 100644
  	/* BAR0 value correction  */
  	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &val);
  	dev_dbg(&pdev->dev, "restored:PCI_BASE_ADDRESS_0 = %#x\n", val);
-@@ -272,8 +271,13 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
+@@ -272,8 +285,13 @@ void s51xx_pcie_restore_state(struct pci_dev *pdev, bool boot_on)
  		s51xx_pcie_chk_ep_conf(pdev);
  	}
  
@@ -1496,7 +2090,20 @@ index 26c979e54ffd..01ac726eaa3e 100644
  
  	s51xx_pcie->link_status = 1;
  	/* pci_pme_active(s51xx_pcie.s51xx_pdev, 1); */
-@@ -386,6 +390,9 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+@@ -317,6 +335,12 @@ int s51xx_pcie_request_msi_int(struct pci_dev *pdev, int int_num)
+ 		return -EFAULT;
+ 	}
+ 
++	if (pdev->irq <= 0) {
++		mif_err("Invalid MSI base IRQ (%d)!\n", pdev->irq);
++		pci_free_irq_vectors(pdev);
++		return -EFAULT;
++	}
++
+ 	return pdev->irq;
+ }
+ 
+@@ -386,13 +410,14 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
  			driver->name, __func__, mc->pcie_ch_num);
  
  	s51xx_pcie = devm_kzalloc(dev, sizeof(*s51xx_pcie), GFP_KERNEL);
@@ -1506,7 +2113,14 @@ index 26c979e54ffd..01ac726eaa3e 100644
  	s51xx_pcie->s51xx_pdev = pdev;
  	s51xx_pcie->irq_num_base = pdev->irq;
  	s51xx_pcie->link_status = 1;
-@@ -407,16 +414,20 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+ 	s51xx_pcie->pcie_channel_num = mc->pcie_ch_num;
+ 
+-	mc->s51xx_pdev = pdev;
+-
+ 	if (of_property_read_u32(mc_dev->of_node, "pci_db_addr", &db_addr)) {
+ 		dev_err(dev, "Failed to parse the EP DB base address\n");
+ 		return -EINVAL;
+@@ -407,16 +432,20 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
  			db_addr, val, (unsigned int)s51xx_pcie->dbaddr_offset);
  
  	mif_info("Disable BAR resources.\n");
@@ -1531,7 +2145,7 @@ index 26c979e54ffd..01ac726eaa3e 100644
  	if (pci_assign_resource(pdev, 0))
  		pr_warn("%s: failed to assign EP BAR0 pci resource\n", __func__);
  
-@@ -440,8 +451,12 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+@@ -440,8 +469,12 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
  		s51xx_pcie->doorbell_addr, (unsigned long)s51xx_pcie->dbaddr_base,
  					(unsigned long)s51xx_pcie->dbaddr_offset);
  
@@ -1545,7 +2159,7 @@ index 26c979e54ffd..01ac726eaa3e 100644
  
  	mif_info("Register PCIE notification LINKDOWN, CPL_TIMEOUT and LINKDOWN_RECOVERY_FAIL events...\n");
  	s51xx_pcie->pcie_event.events =
-@@ -455,12 +470,13 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
+@@ -455,11 +488,13 @@ static int s51xx_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *en
  	ret = pci_enable_device(pdev);
  	if (ret < 0) {
  		mif_err("pci_enable_device() failed, rc:%d\n", ret);
@@ -1555,32 +2169,104 @@ index 26c979e54ffd..01ac726eaa3e 100644
  	}
  
  	pci_set_master(pdev);
- 
--	pci_set_drvdata(pdev, s51xx_pcie);
 -
+-	pci_set_drvdata(pdev, s51xx_pcie);
++	mc->s51xx_pdev = pdev;
+ 
  	return 0;
  }
+@@ -500,14 +535,47 @@ void print_msi_register(struct pci_dev *pdev)
  
-@@ -504,10 +520,18 @@ static void s51xx_pcie_remove(struct pci_dev *pdev)
+ static void s51xx_pcie_remove(struct pci_dev *pdev)
+ {
++	struct modem_ctl *mc = container_of(pdev->driver, struct modem_ctl, pci_driver);
+ 	struct s51xx_pcie *s51xx_pcie = pci_get_drvdata(pdev);
++	unsigned long flags;
++	bool is_mc_pdev;
  
  	mif_err("s51xx PCIe Remove!!!\n");
  
-+	if (!s51xx_pcie)
-+		return;
+-	if (s51xx_pcie->pci_saved_configs)
++	mutex_lock(&mc->pcie_onoff_lock);
++	mutex_lock(&mc->pcie_check_lock);
 +
-+	exynos_pcie_deregister_event(&s51xx_pcie->pcie_event);
++	spin_lock_irqsave(&mc->pcie_tx_lock, flags);
++	is_mc_pdev = (mc->s51xx_pdev == pdev);
++	if (is_mc_pdev) {
++		mc->s51xx_pdev = NULL;
++		mc->pcie_registered = false;
++		mc->pcie_powered_on = false;
++		mc->reserve_doorbell_int = false;
++	}
++	if (s51xx_pcie) {
++		s51xx_pcie->link_status = 0;
++		s51xx_pcie->doorbell_addr = NULL;
++	}
++	spin_unlock_irqrestore(&mc->pcie_tx_lock, flags);
 +
- 	if (s51xx_pcie->pci_saved_configs)
++	if (is_mc_pdev)
++		s5100_release_pcie_int(mc, pdev);
++
++	if (s51xx_pcie) {
++		exynos_pcie_deregister_event(&s51xx_pcie->pcie_event);
++
  		kfree(s51xx_pcie->pci_saved_configs);
- 
--	pci_release_regions(pdev);
++		s51xx_pcie->pci_saved_configs = NULL;
++	}
++
 +	if (pci_is_enabled(pdev))
 +		pci_disable_device(pdev);
 +
 +	pci_set_drvdata(pdev, NULL);
+ 
+-	pci_release_regions(pdev);
++	mutex_unlock(&mc->pcie_check_lock);
++	mutex_unlock(&mc->pcie_onoff_lock);
  }
  
  /* For Test */
+@@ -540,7 +608,17 @@ int s51xx_pcie_init(struct modem_ctl *mc)
+ 	ret = pci_register_driver(&mc->pci_driver);
+ 	if (ret < 0) {
+ 		mif_err("pci_register_driver() failed, rc:%d\n", ret);
++		return ret;
+ 	}
+ 
++	/* Registration can succeed even if the endpoint probe failed. */
++	if (!mc->s51xx_pdev) {
++		pci_unregister_driver(&mc->pci_driver);
++		mc->pcie_drv_registered = false;
++		return -ENODEV;
++	}
++
++	mc->pcie_drv_registered = true;
++
+ 	return 0;
+ }
+diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.h b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.h
+index d8b3b92c2e8e..c77a313db250 100644
+--- a/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.h
++++ b/google-modules/soc/gs/drivers/soc/google/cpif/s51xx_pcie.h
+@@ -50,8 +50,8 @@ struct s51xx_pcie {
+ extern int exynos_pcie_rc_chk_link_status(int ch_num);
+ extern int exynos_pcie_rc_l1ss_ctrl(int enable, int id, int ch_num);
+ 
+-extern int exynos_pcie_poweron(int ch_num, int spd, int width);
+-extern int exynos_pcie_poweroff(int ch_num);
++extern int exynos_pcie_poweron(int ch_num, int spd);
++extern void exynos_pcie_poweroff(int ch_num);
+ extern void exynos_pcie_set_perst_gpio(int ch_num, bool on);
+ extern void exynos_pcie_set_ready_cto_recovery(int ch_num);
+ /* not used: extern int exynos_pcie_gpio_onoff(int ch_num, int val); */
+@@ -59,6 +59,8 @@ extern void exynos_pcie_set_ready_cto_recovery(int ch_num);
+ extern int register_separated_msi_vector(int ch_num,
+ 					 irq_handler_t handler, void *context,
+ 					 int *irq_num);
++extern void unregister_separated_msi_vector(int ch_num, int irq_num,
++					    void *context);
+ extern int exynos_pcie_set_msi_ctrl_addr(int num, u64 msi_ctrl_addr);
+ 
+ #define AUTOSUSPEND_TIMEOUT	200
 diff --git a/google-modules/soc/gs/drivers/soc/google/cpif/shm_ipc.c b/google-modules/soc/gs/drivers/soc/google/cpif/shm_ipc.c
 index a3738300044c..9c9534263319 100644
 --- a/google-modules/soc/gs/drivers/soc/google/cpif/shm_ipc.c

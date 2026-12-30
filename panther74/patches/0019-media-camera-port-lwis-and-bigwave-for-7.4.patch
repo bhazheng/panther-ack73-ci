@@ -1,4 +1,4 @@
-From c6479331e296d3ecd5c17312f3eddb9a3a371547 Mon Sep 17 00:00:00 2001
+From 1b301085e34cccf414c9feaf6e7f4cf5d085754d Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:40 +0700
 Subject: [PATCH] media: camera: port LWIS and BigWave drivers to 7.4
@@ -6,6 +6,8 @@ Subject: [PATCH] media: camera: port LWIS and BigWave drivers to 7.4
 Adapt LWIS DMA fences, shared camera I2C clients, shared GPIOs,
 worker formatting, lock/IRQ safety, and BigWave video codec driver
 to Linux 7.4.
+
+Fail on missing video registers and keep optional SSMT setup separate.
 
 Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
@@ -24,9 +26,10 @@ Signed-off-by: bhazheng <bhazheng@gmail.com>
  google-modules/lwis/lwis_util.c          |   2 +-
  google-modules/video/gchips/bigo.c       |  67 +++---
  google-modules/video/gchips/bigo_iommu.c |   2 +-
+ google-modules/video/gchips/bigo_of.c    |  24 +--
  google-modules/video/gchips/bigo_pm.c    |  17 +-
  google-modules/video/gchips/bigo_prioq.c |   2 +
- 17 files changed, 413 insertions(+), 245 deletions(-)
+ 18 files changed, 422 insertions(+), 260 deletions(-)
 
 diff --git a/google-modules/lwis/lwis_buffer.c b/google-modules/lwis/lwis_buffer.c
 index 2b4cc929f5bc..7391755ec4a4 100644
@@ -1519,6 +1522,48 @@ index 1f4bf255a8f1..58637f0d42c2 100644
  	if (IS_ERR(binfo->sgt)) {
  		rc = PTR_ERR(binfo->sgt);
  		pr_err("failed to dma_buf_map_attachment: %d\n", rc);
+diff --git a/google-modules/video/gchips/bigo_of.c b/google-modules/video/gchips/bigo_of.c
+index 63f272549cea..d29396c24fae 100644
+--- a/google-modules/video/gchips/bigo_of.c
++++ b/google-modules/video/gchips/bigo_of.c
+@@ -25,11 +25,8 @@ static int bigo_of_get_resource(struct bigo_core *core)
+ 	int rc = 0;
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "regs");
+-	if (IS_ERR_OR_NULL(res)) {
+-		rc = PTR_ERR(res);
+-		pr_err("Failed to find bw register base: %d\n", rc);
+-		goto err;
+-	}
++	if (!res)
++		return -ENODEV;
+ 	core->base = devm_ioremap_resource(&pdev->dev, res);
+ 	if (IS_ERR_OR_NULL(core->base)) {
+ 		rc = PTR_ERR(core->base);
+@@ -44,16 +41,13 @@ static int bigo_of_get_resource(struct bigo_core *core)
+ 
+ #if IS_ENABLED(CONFIG_ENABLE_SLC)
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ssmt_pid");
+-	if (IS_ERR_OR_NULL(res)) {
+-		rc = PTR_ERR(res);
+-		pr_err("Failed to find ssmt register base: %d\n", rc);
+-		goto err;
+-	}
+-	core->slc.ssmt_pid_base = devm_ioremap_resource(&pdev->dev, res);
+-	if (IS_ERR_OR_NULL(core->slc.ssmt_pid_base)) {
+-		pr_warn("Failed to map ssmt register base: %ld\n",
+-			PTR_ERR(core->slc.ssmt_pid_base));
+-		core->slc.ssmt_pid_base = NULL;
++	if (res) {
++		core->slc.ssmt_pid_base = devm_ioremap_resource(&pdev->dev, res);
++		if (IS_ERR(core->slc.ssmt_pid_base)) {
++			pr_warn("Failed to map ssmt register base: %ld\n",
++				PTR_ERR(core->slc.ssmt_pid_base));
++			core->slc.ssmt_pid_base = NULL;
++		}
+ 	}
+ #endif
+ 	core->irq = platform_get_irq(pdev, 0);
 diff --git a/google-modules/video/gchips/bigo_pm.c b/google-modules/video/gchips/bigo_pm.c
 index 3757d8756a13..8289832339b6 100644
 --- a/google-modules/video/gchips/bigo_pm.c

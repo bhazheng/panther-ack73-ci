@@ -1,4 +1,4 @@
-From cbd6a2622b640e7ba006f1c6c27060fe77ae7bb5 Mon Sep 17 00:00:00 2001
+From a43dea72c816a36e2b04ebb795973aba7d460488 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:41 +0700
 Subject: [PATCH] mm, rcu, net: tune watermark boost, compaction, vmstat, RCU,
@@ -57,7 +57,7 @@ index a1e044409e1b..4f7423a44705 100644
  int defrag_mode;
  
 diff --git a/mm/vmstat.c b/mm/vmstat.c
-index c6beac6be2bc..61fa9f9b6173 100644
+index c6beac6be2bc..bb14c6786fc1 100644
 --- a/mm/vmstat.c
 +++ b/mm/vmstat.c
 @@ -1989,7 +1989,7 @@ static const struct seq_operations vmstat_op = {
@@ -65,7 +65,7 @@ index c6beac6be2bc..61fa9f9b6173 100644
  #ifdef CONFIG_SMP
  static DEFINE_PER_CPU(struct delayed_work, vmstat_work);
 -static int sysctl_stat_interval __read_mostly = HZ;
-+static int sysctl_stat_interval __read_mostly = 10 * HZ;
++static int sysctl_stat_interval __read_mostly = 5 * HZ;
  static int vmstat_late_init_done;
  
  #ifdef CONFIG_PROC_FS

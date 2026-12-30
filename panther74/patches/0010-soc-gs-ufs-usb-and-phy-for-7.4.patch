@@ -1,4 +1,4 @@
-From e12e933b9256070ae0f63f36f6bac97441d87a6d Mon Sep 17 00:00:00 2001
+From ec79b9808f271984333c4eb8f764424e4e123e91 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:38 +0700
 Subject: [PATCH] soc: gs: port UFS, USB host/gadget, Type-C, and PHY drivers
@@ -7,10 +7,13 @@ Subject: [PATCH] soc: gs: port UFS, USB host/gadget, Type-C, and PHY drivers
 Adapt Exynos GS UFS variant ops, xHCI Exynos, DWC3, USB/MIPI PHYs, and
 Google Type-C / TCPCI / USB offload drivers to Linux 7.4.
 
+Serialize UFS command log updates and handle ring wrap.
+
 Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
  .../drivers/phy/samsung/phy-exynos-usbdrd.c   | 160 ++++++++-----
  .../drivers/phy/samsung/phy-exynos-usbdrd.h   |   2 +
+ .../soc/gs/drivers/scsi/ufs/ufs-exynos-dbg.c  |  61 ++---
  .../soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h   |   4 +
  .../soc/gs/drivers/scsi/ufs/ufs-exynos.c      |  99 ++++++--
  .../gs/drivers/scsi/ufs/ufs-pixel-crypto.c    |  46 ++--
@@ -26,7 +29,7 @@ Signed-off-by: bhazheng <bhazheng@gmail.com>
  .../usb/typec/tcpm/google/tcpci_max77759.c    |  80 +++++--
  .../drivers/usb/typec/tcpm/google/usb_psy.c   |  15 +-
  .../usb/typec/tcpm/google/usbc_cooling_dev.c  |  11 +-
- 17 files changed, 558 insertions(+), 348 deletions(-)
+ 18 files changed, 591 insertions(+), 376 deletions(-)
 
 diff --git a/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.c b/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-usbdrd.c
 index a043ae80e7c3..1e39babc6a7a 100644
@@ -422,6 +425,136 @@ index 6e5bdc7b754d..a8cc1fe1e6dd 100644
  	struct usb_eom_result_s *eom_result;
  	int pass_cnt;
  	int fail_cnt;
+diff --git a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-dbg.c b/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-dbg.c
+index 1abda98ab87f..1bb1b5c144fc 100644
+--- a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-dbg.c
++++ b/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-dbg.c
+@@ -154,7 +154,6 @@ struct ufs_dbg_mgr {
+ 
+ 	/* cmd log */
+ 	struct ufs_cmd_info cmd_info;
+-	struct cmd_data cmd_log;		/* temp buffer to put */
+ 	spinlock_t cmd_lock;
+ };
+ 
+@@ -808,7 +807,8 @@ static void __ufs_print_cport(struct ufs_dbg_mgr *mgr, struct device *dev)
+ static void __ufs_print_cmd_log(struct ufs_dbg_mgr *mgr, struct device *dev)
+ {
+ 	struct ufs_cmd_info *cmd_info = &mgr->cmd_info;
+-	struct cmd_data *data = cmd_info->data;
++	struct cmd_data entry;
++	struct cmd_data *data = &entry;
+ 	u32 i;
+ 	u32 last;
+ 	u32 max = MAX_CMD_LOGS;
+@@ -823,11 +823,14 @@ static void __ufs_print_cmd_log(struct ufs_dbg_mgr *mgr, struct device *dev)
+ 	spin_unlock_irqrestore(&mgr->cmd_lock, flags);
+ 
+ 	dev_err(dev, ":---------------------------------------------------\n");
+-	dev_err(dev, ":\t\tSCSI CMD(%u)\n", total - 1);
++	dev_err(dev, ":\t\tSCSI CMD(%u)\n", total);
+ 	dev_err(dev, ":---------------------------------------------------\n");
+ 	dev_err(dev, ":OP, TAG, LBA, SCT, RETRIES, STIME, ETIME, REQS\n\n");
+ 
+-	for (i = 0 ; i < max ; i++, data++) {
++	for (i = 0; i < max; i++) {
++		spin_lock_irqsave(&mgr->cmd_lock, flags);
++		entry = cmd_info->data[i];
++		spin_unlock_irqrestore(&mgr->cmd_lock, flags);
+ 		dev_err(dev, ":0x%02x, %02d, 0x%08lx, 0x%04x, %d, %llu, %llu, 0x%llx %s",
+ 			data->op,
+ 			data->tag,
+@@ -850,21 +853,18 @@ static void __ufs_put_cmd_log(struct ufs_dbg_mgr *mgr,
+ 	unsigned long flags;
+ 	struct cmd_data *pdata;
+ 
++	if (cmd_data->tag >= ARRAY_SIZE(cmd_info->pdata))
++		return;
++
+ 	spin_lock_irqsave(&mgr->cmd_lock, flags);
+ 	pdata = &cmd_info->data[cmd_info->last];
++	if (cmd_info->pdata[pdata->tag] == pdata)
++		cmd_info->pdata[pdata->tag] = NULL;
++	*pdata = *cmd_data;
++	cmd_info->pdata[cmd_data->tag] = pdata;
+ 	++cmd_info->total;
+-	cmd_info->last = (++cmd_info->last) % MAX_CMD_LOGS;
++	cmd_info->last = (cmd_info->last + 1) % MAX_CMD_LOGS;
+ 	spin_unlock_irqrestore(&mgr->cmd_lock, flags);
+-
+-	pdata->op = cmd_data->op;
+-	pdata->tag = cmd_data->tag;
+-	pdata->lba = cmd_data->lba;
+-	pdata->sct = cmd_data->sct;
+-	pdata->retries = cmd_data->retries;
+-	pdata->start_time = cmd_data->start_time;
+-	pdata->end_time = 0;
+-	pdata->outstanding_reqs = cmd_data->outstanding_reqs;
+-	cmd_info->pdata[cmd_data->tag] = pdata;
+ }
+ 
+ /*
+@@ -902,8 +902,8 @@ void exynos_ufs_cmd_log_start(struct ufs_vs_handle *handle,
+ {
+ 	struct ufs_dbg_mgr *mgr = (struct ufs_dbg_mgr *)handle->private;
+ 	int cpu = raw_smp_processor_id();
+-	struct cmd_data *cmd_log = &mgr->cmd_log;	/* temp buffer to put */
+-	unsigned long lba = (cmd->cmnd[2] << 24) |
++	struct cmd_data cmd_log = { 0 };
++	unsigned long lba = ((unsigned long)cmd->cmnd[2] << 24) |
+ 					(cmd->cmnd[3] << 16) |
+ 					(cmd->cmnd[4] << 8) |
+ 					(cmd->cmnd[5] << 0);
+@@ -913,20 +913,20 @@ void exynos_ufs_cmd_log_start(struct ufs_vs_handle *handle,
+ 	if (mgr->active == 0)
+ 		return;
+ 
+-	cmd_log->start_time = cpu_clock(cpu);
+-	cmd_log->op = cmd->cmnd[0];
+-	cmd_log->tag = scsi_cmd_to_rq(cmd)->tag;
++	cmd_log.start_time = cpu_clock(cpu);
++	cmd_log.op = cmd->cmnd[0];
++	cmd_log.tag = scsi_cmd_to_rq(cmd)->tag;
+ 	/* This function runtime is protected by spinlock from outside */
+-	cmd_log->outstanding_reqs = hba->outstanding_reqs;
++	cmd_log.outstanding_reqs = hba->outstanding_reqs;
+ 
+ 	/* unmap */
+ 	if (cmd->cmnd[0] != UNMAP)
+-		cmd_log->lba = lba;
++		cmd_log.lba = lba;
+ 
+-	cmd_log->sct = sct;
+-	cmd_log->retries = cmd->allowed;
++	cmd_log.sct = sct;
++	cmd_log.retries = cmd->allowed;
+ 
+-	__ufs_put_cmd_log(mgr, cmd_log);
++	__ufs_put_cmd_log(mgr, &cmd_log);
+ }
+ 
+ void exynos_ufs_cmd_log_end(struct ufs_vs_handle *handle,
+@@ -934,12 +934,17 @@ void exynos_ufs_cmd_log_end(struct ufs_vs_handle *handle,
+ {
+ 	struct ufs_dbg_mgr *mgr = (struct ufs_dbg_mgr *)handle->private;
+ 	struct ufs_cmd_info *cmd_info = &mgr->cmd_info;
+-	int cpu = raw_smp_processor_id();
++	unsigned long flags;
+ 
+-	if (mgr->active == 0)
++	if (!mgr->active || tag < 0 || tag >= ARRAY_SIZE(cmd_info->pdata))
+ 		return;
+ 
+-	cmd_info->pdata[tag]->end_time = cpu_clock(cpu);
++	spin_lock_irqsave(&mgr->cmd_lock, flags);
++	if (cmd_info->pdata[tag]) {
++		cmd_info->pdata[tag]->end_time = cpu_clock(raw_smp_processor_id());
++		cmd_info->pdata[tag] = NULL;
++	}
++	spin_unlock_irqrestore(&mgr->cmd_lock, flags);
+ }
+ 
+ int exynos_ufs_dbg_set_lanes(struct ufs_vs_handle *handle,
 diff --git a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h b/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h
 index bd72780aca2e..d562d13fcddc 100644
 --- a/google-modules/soc/gs/drivers/scsi/ufs/ufs-exynos-gs.h

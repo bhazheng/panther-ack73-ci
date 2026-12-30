@@ -1,4 +1,4 @@
-From fae5a66add2333caa64a2dde60fb41330c934541 Mon Sep 17 00:00:00 2001
+From d8fcc363767cfa1dc3cb6dee4b2b3e63903f031d Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:41 +0700
 Subject: [PATCH] sched: vh_sched: enable tapered DVFS headroom and uclamp
@@ -9,12 +9,15 @@ uclamp_max_filter_enable to true in vh_sched so upper MID/BIG OPPs
 avoid unnecessary DVFS over-boosting and brief tasks do not spike or
 uncap CPU frequency. All three remain tunable via /proc/vendor_sched.
 
+Limit low-load headroom and reject invalid filter settings.
+
 Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
- .../soc/gs/drivers/soc/google/vh/kernel/sched/core.c        | 6 +++---
- .../soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c | 2 +-
- .../soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h  | 6 +++---
- 3 files changed, 7 insertions(+), 7 deletions(-)
+ .../gs/drivers/soc/google/vh/kernel/sched/core.c  |  6 +++---
+ .../soc/google/vh/kernel/sched/cpufreq_gov.c      | 15 +++++----------
+ .../soc/google/vh/kernel/sched/procfs_node.c      |  8 ++++----
+ .../soc/google/vh/kernel/sched/sched_priv.h       |  6 +++---
+ 4 files changed, 15 insertions(+), 20 deletions(-)
 
 diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/core.c
 index 0691d6bfda47..43bf50040a69 100644
@@ -35,10 +38,10 @@ index 0691d6bfda47..43bf50040a69 100644
  DEFINE_STATIC_KEY_FALSE(auto_migration_margins_enable);
  
 diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
-index 49874f0ba457..672401a77e32 100644
+index 49874f0ba457..19196475c2b4 100644
 --- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
 +++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/cpufreq_gov.c
-@@ -283,7 +283,7 @@ apply_dvfs_headroom(unsigned long util, int cpu, bool tapered)
+@@ -283,22 +283,17 @@ apply_dvfs_headroom(unsigned long util, int cpu, bool tapered)
  		return approximate_util_avg(util, limit);
  	}
  
@@ -47,6 +50,65 @@ index 49874f0ba457..672401a77e32 100644
  		unsigned long capacity = capacity_orig_of(cpu);
  		unsigned long headroom;
  
+ 		if (util >= capacity)
+ 			return util;
+ 
+-		/*
+-		 * Taper the boosting at e top end as these are expensive and
+-		 * we don't need that much of a big headroom as we approach max
+-		 * capacity
+-		 *
+-		 */
+-		headroom = (capacity - util);
+-		/* formula: headroom * (1.X - 1) == headroom * 0.X */
+-		headroom = headroom * (sched_dvfs_headroom[cpu] - SCHED_CAPACITY_SCALE) >> SCHED_CAPACITY_SHIFT;
++		/* Keep linear headroom at light load and taper above half capacity. */
++		headroom = min(util, capacity - util);
++		headroom = headroom * (READ_ONCE(sched_dvfs_headroom[cpu]) -
++				       SCHED_CAPACITY_SCALE) >> SCHED_CAPACITY_SHIFT;
+ 		return util + headroom;
+ 	}
+ 
+diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
+index c730e5bf7bd8..06bd1df1f395 100644
+--- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
++++ b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/procfs_node.c
+@@ -2205,7 +2205,7 @@ static ssize_t uclamp_min_filter_us_store(struct file *filp,
+ 
+ 	buf[count] = '\0';
+ 
+-	if (kstrtoint(buf, 10, &val))
++	if (kstrtoint(buf, 10, &val) || val < 0)
+ 		return -EINVAL;
+ 
+ 	sysctl_sched_uclamp_min_filter_us = val;
+@@ -2233,7 +2233,7 @@ static ssize_t uclamp_min_filter_rt_store(struct file *filp,
+ 
+ 	buf[count] = '\0';
+ 
+-	if (kstrtoint(buf, 10, &val))
++	if (kstrtoint(buf, 10, &val) || val < 0 || val > SCHED_CAPACITY_SCALE)
+ 		return -EINVAL;
+ 
+ 	sysctl_sched_uclamp_min_filter_rt = val;
+@@ -2293,7 +2293,7 @@ static ssize_t uclamp_max_filter_divider_store(struct file *filp,
+ 
+ 	buf[count] = '\0';
+ 
+-	if (kstrtoint(buf, 10, &val))
++	if (kstrtoint(buf, 10, &val) || val <= 0)
+ 		return -EINVAL;
+ 
+ 	sysctl_sched_uclamp_max_filter_divider = val;
+@@ -2321,7 +2321,7 @@ static ssize_t uclamp_max_filter_rt_store(struct file *filp,
+ 
+ 	buf[count] = '\0';
+ 
+-	if (kstrtoint(buf, 10, &val))
++	if (kstrtoint(buf, 10, &val) || val < 0 || val > SCHED_CAPACITY_SCALE)
+ 		return -EINVAL;
+ 
+ 	sysctl_sched_uclamp_max_filter_rt = val;
 diff --git a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h b/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h
 index 658187a2aabe..b044b289b094 100644
 --- a/google-modules/soc/gs/drivers/soc/google/vh/kernel/sched/sched_priv.h

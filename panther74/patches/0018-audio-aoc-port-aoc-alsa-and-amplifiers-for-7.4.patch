@@ -1,4 +1,4 @@
-From 8453a4e918dedcc84428963deff5ed332de94fff Mon Sep 17 00:00:00 2001
+From 1b42ab04b54a29bec6c1de0c2912eebe2fb798da Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Mon, 28 Dec 2026 14:31:40 +0700
 Subject: [PATCH] audio: aoc: port AoC IPC, ALSA PCM, and amplifier/haptic
@@ -7,6 +7,8 @@ Subject: [PATCH] audio: aoc: port AoC IPC, ALSA PCM, and amplifier/haptic
 Adapt AoC core/channels/ALSA/USB/IPC, CS35L41, CS40L26, and DRV2624
 drivers, DAPM/IRQ handlers, ION mmap validation, and resource teardown
 to Linux 7.4.
+
+Correct TAS256x ABOX message handling and payload length units.
 
 Signed-off-by: bhazheng <bhazheng@gmail.com>
 ---
@@ -19,6 +21,8 @@ Signed-off-by: bhazheng <bhazheng@gmail.com>
  google-modules/amplifiers/cs40l26/cs40l26.h   |   4 +
  google-modules/amplifiers/drv2624/drv2624.c   |  76 ++++++---
  .../amplifiers/snd_soc_wm_adsp/wm_adsp.c      |  51 +++---
+ .../algo/platform/exynos/abox_adaptation.c    |  64 ++++---
+ .../exynos/tas25xx-algo-exynos-dsp-intf.c     |   3 +
  .../tas256x/os_layer/src/tas256x-regmap.c     |   2 +-
  .../amplifiers/tas25xx/src/tas25xx-codec.c    |   2 +-
  google-modules/aoc/alsa/aoc_alsa_card.c       |  17 +-
@@ -48,7 +52,7 @@ Signed-off-by: bhazheng <bhazheng@gmail.com>
  google-modules/aoc/usb/aoc_usb_dev.c          | 148 ++++++++--------
  google-modules/aoc/usb/xhci_hooks_impl_whi.c  |  12 +-
  google-modules/aoc_ipc/aoc_ipc_core.c         |  45 +++--
- 38 files changed, 1006 insertions(+), 562 deletions(-)
+ 40 files changed, 1046 insertions(+), 589 deletions(-)
 
 diff --git a/google-modules/amplifiers/audiometrics/audiometrics.c b/google-modules/amplifiers/audiometrics/audiometrics.c
 index 87cf1cf679b0..181b5dc3c399 100644
@@ -2244,6 +2248,149 @@ index 38d4eaa70663..d335b13bef49 100644
  
 +MODULE_DESCRIPTION("Wolfson ADSP firmware and audio DSP support");
  MODULE_LICENSE("GPL v2");
+diff --git a/google-modules/amplifiers/tas256x/algo/platform/exynos/abox_adaptation.c b/google-modules/amplifiers/tas256x/algo/platform/exynos/abox_adaptation.c
+index ec5b47f3d00e..4109c34acbf8 100644
+--- a/google-modules/amplifiers/tas256x/algo/platform/exynos/abox_adaptation.c
++++ b/google-modules/amplifiers/tas256x/algo/platform/exynos/abox_adaptation.c
+@@ -52,23 +52,28 @@ tisa_data_t wr_data_tmp;
+ #ifdef CONFIG_TAS25XX_ALGO
+ int ti_smartpa_read(void *prm_data, int offset, int size)
+ {
+-	ABOX_IPC_MSG msg;
++	ABOX_IPC_MSG msg = { 0 };
+ 	int ret = 0;
+-	struct IPC_ERAP_MSG *msg = &msg.msg.erap;
++	struct IPC_ERAP_MSG *erap_msg = &msg.msg.erap;
++
++	if (!prm_data || size <= 0 || size > sizeof(rd_data_tmp.payload) ||
++	    size > sizeof(erap_msg->param.raw.params) - 4 * sizeof(uint32_t))
++		return -EINVAL;
+ 
+ 	rd_data = (tisa_data_t *)prm_data;
+ 
+ 	msg.ipcid = IPC_ERAP;
+-	msg->msgtype = REALTIME_EXTRA;
+-	msg->param.raw.params[0] = TI_SMARTPA_VENDOR_ID;
+-	msg->param.raw.params[1] = RD_DATA;
+-	msg->param.raw.params[2] = offset;
+-	msg->param.raw.params[3] = size;
++	erap_msg->msgtype = REALTIME_EXTRA;
++	erap_msg->param.raw.params[0] = TI_SMARTPA_VENDOR_ID;
++	erap_msg->param.raw.params[1] = RD_DATA;
++	erap_msg->param.raw.params[2] = offset;
++	erap_msg->param.raw.params[3] = size;
+ 
+ 	dbg_abox_adaptation("");
+ 	rd_avail = false;
+ 
+ 	if (!data) {
++		ret = -ENODEV;
+ 		pr_err("[TI-SmartPA:%s] data is NULL", __func__);
+ 		goto error;
+ 	}
+@@ -104,25 +109,30 @@ EXPORT_SYMBOL_GPL(ti_smartpa_read);
+ 
+ int ti_smartpa_write(void *prm_data, int offset, int size)
+ {
+-	ABOX_IPC_MSG msg;
++	ABOX_IPC_MSG msg = { 0 };
+ 	int ret = 0;
+-	struct IPC_ERAP_MSG *msg = &msg.msg.erap;
++	struct IPC_ERAP_MSG *erap_msg = &msg.msg.erap;
++
++	if (!prm_data || size <= 0 || size > sizeof(rd_data_tmp.payload) ||
++	    size > sizeof(erap_msg->param.raw.params) - 4 * sizeof(uint32_t))
++		return -EINVAL;
+ 
+ 	wr_data = (tisa_data_t *)prm_data;
+ 	msg.ipcid = IPC_ERAP;
+-	msg->msgtype = REALTIME_EXTRA;
+-	msg->param.raw.params[0] = TI_SMARTPA_VENDOR_ID;
+-	msg->param.raw.params[1] = WR_DATA;
+-	msg->param.raw.params[2] = offset;
+-	msg->param.raw.params[3] = size;
++	erap_msg->msgtype = REALTIME_EXTRA;
++	erap_msg->param.raw.params[0] = TI_SMARTPA_VENDOR_ID;
++	erap_msg->param.raw.params[1] = WR_DATA;
++	erap_msg->param.raw.params[2] = offset;
++	erap_msg->param.raw.params[3] = size;
+ 
+-	memcpy(&msg->param.raw.params[4], prm_data,
+-		min((sizeof(uint32_t) * size), sizeof(msg->param.raw)));
++	memcpy(&erap_msg->param.raw.params[4], prm_data,
++		size);
+ 
+ 	dbg_abox_adaptation("");
+ 	wr_avail = false;
+ 
+ 	if (!data) {
++		ret = -ENODEV;
+ 		pr_err("[TI-SmartPA:%s] data is NULL", __func__);
+ 		goto error;
+ 	}
+@@ -163,29 +173,29 @@ EXPORT_SYMBOL_GPL(ti_smartpa_write);
+ static irqreturn_t abox_adaptation_irq_handler(int irq,
+ 					void *dev_id, ABOX_IPC_MSG *msg)
+ {
+-	struct IPC_ERAP_MSG *msg = &msg->msg.erap;
++	struct IPC_ERAP_MSG *erap_msg = &msg->msg.erap;
+ 
+ 	dbg_abox_adaptation("irq=%d, param[0]=%d avail(%d,%d)",
+-				irq, msg->param.raw.params[0],
++				irq, erap_msg->param.raw.params[0],
+ 				rd_avail, wr_avail);
+ 
+ 	switch (irq) {
+ 	case IPC_ERAP:
+-		switch (msg->msgtype) {
++		switch (erap_msg->msgtype) {
+ 		case REALTIME_EXTRA:
+ #ifdef CONFIG_TAS25XX_ALGO
+-			if (msg->param.raw.params[0] == TI_SMARTPA_VENDOR_ID) {
+-				if (msg->param.raw.params[1] == RD_DATA) {
+-					memcpy(&rd_data_tmp.payload[0], &msg->param.raw.params[4],
+-						min(sizeof(tisa_data_t), sizeof(msg->param.raw)));
++			if (erap_msg->param.raw.params[0] == TI_SMARTPA_VENDOR_ID) {
++				if (erap_msg->param.raw.params[1] == RD_DATA) {
++					memcpy(&rd_data_tmp.payload[0], &erap_msg->param.raw.params[4],
++						min(sizeof(rd_data_tmp.payload), sizeof(erap_msg->param.raw.params) - 4 * sizeof(uint32_t)));
+ 					rd_avail = true;
+ 					dbg_abox_adaptation("read_avail after parital read[%d]",
+ 						rd_avail);
+ 					if (rd_avail && waitqueue_active(&wq_read))
+ 						wake_up_interruptible(&wq_read);
+-				} else if (msg->param.raw.params[1] == WR_DATA) {
+-					memcpy(&wr_data_tmp.payload[0], &msg->param.raw.params[4],
+-						min(sizeof(tisa_data_t), sizeof(msg->param.raw)));
++				} else if (erap_msg->param.raw.params[1] == WR_DATA) {
++					memcpy(&wr_data_tmp.payload[0], &erap_msg->param.raw.params[4],
++						min(sizeof(rd_data_tmp.payload), sizeof(erap_msg->param.raw.params) - 4 * sizeof(uint32_t)));
+ 					wr_avail = true;
+ 					dbg_abox_adaptation("write_avail after parital read[%d]",
+ 						wr_avail);
+@@ -193,7 +203,7 @@ static irqreturn_t abox_adaptation_irq_handler(int irq,
+ 						wake_up_interruptible(&wq_write);
+ 				} else {
+ 					pr_err("[TI-SmartPA] %s: Invalid callback, %d", __func__,
+-						msg->param.raw.params[1]);
++						erap_msg->param.raw.params[1]);
+ 				}
+ 			}
+ #endif /* CONFIG_TAS25XX_ALGO */
+diff --git a/google-modules/amplifiers/tas256x/algo/platform/exynos/tas25xx-algo-exynos-dsp-intf.c b/google-modules/amplifiers/tas256x/algo/platform/exynos/tas25xx-algo-exynos-dsp-intf.c
+index 7017594a8f62..880a38d000af 100644
+--- a/google-modules/amplifiers/tas256x/algo/platform/exynos/tas25xx-algo-exynos-dsp-intf.c
++++ b/google-modules/amplifiers/tas256x/algo/platform/exynos/tas25xx-algo-exynos-dsp-intf.c
+@@ -30,6 +30,9 @@ int tas25xx_smartamp_get_set(u8 *user_data, uint32_t param_id,
+ 	struct ti_smartpa_data resp_data;
+ 	(void)module_id;
+ 
++	if (!user_data || !length || length > sizeof(resp_data.payload))
++		return -EINVAL;
++
+ 	switch (get_set) {
+ 	case TAS_SET_PARAM:
+ 		memcpy(resp_data.payload, user_data, length);
 diff --git a/google-modules/amplifiers/tas256x/os_layer/src/tas256x-regmap.c b/google-modules/amplifiers/tas256x/os_layer/src/tas256x-regmap.c
 index 469b386d17f0..711a9079bdbb 100644
 --- a/google-modules/amplifiers/tas256x/os_layer/src/tas256x-regmap.c
