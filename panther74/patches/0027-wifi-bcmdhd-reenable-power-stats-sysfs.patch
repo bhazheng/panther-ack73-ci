@@ -1,4 +1,4 @@
-From a1d7c85cfab687b95cc7f79fa784bfb88c48a714 Mon Sep 17 00:00:00 2001
+From 27c62267115c8122027585be9127f4c6da451291 Mon Sep 17 00:00:00 2001
 From: bhazheng <bhazheng@gmail.com>
 Date: Tue, 29 Dec 2026 09:39:34 +0700
 Subject: [PATCH] wifi: bcmdhd: re-enable /sys/wifi/power_stats sysfs interface
@@ -9,15 +9,18 @@ counters from /sys/wifi/power_stats without logcat errors.
 
 Serialize reads, track firmware generations and handle PCIe rollover.
 Use boottime for suspend accounting and validate actual reply lengths.
+Propagate PCIe event registration errors.
 ---
  google-modules/wlan/bcm4389/Kbuild            |   5 +-
  google-modules/wlan/bcm4389/dhd.h             |   3 +
+ .../wlan/bcm4389/dhd_custom_google.c          |   6 +-
  google-modules/wlan/bcm4389/dhd_linux.c       |   3 +-
  .../wlan/bcm4389/dhd_linux_exportfs.c         | 361 ++++++++++++------
  google-modules/wlan/bcm4389/dhd_msgbuf.c      |  35 +-
  google-modules/wlan/bcm4389/dhd_pcie.c        |  70 +++-
  google-modules/wlan/bcm4389/dhd_pcie.h        |   6 +
- 7 files changed, 342 insertions(+), 141 deletions(-)
+ google-modules/wlan/bcm4389/dhd_pcie_linux.c  |   6 +-
+ 9 files changed, 350 insertions(+), 145 deletions(-)
 
 diff --git a/google-modules/wlan/bcm4389/Kbuild b/google-modules/wlan/bcm4389/Kbuild
 index 678080e0c038..f1d7c0d765e3 100644
@@ -49,6 +52,33 @@ index f10846e16a9a..36a8461de553 100644
  	enum dhd_bus_state busstate;
  	uint dhd_bus_busy_state;	/* Bus busy state */
  	uint hdrlen;		/* Total DHD header length (proto + bus) */
+diff --git a/google-modules/wlan/bcm4389/dhd_custom_google.c b/google-modules/wlan/bcm4389/dhd_custom_google.c
+index 6d676cc05634..2f7de19b2507 100644
+--- a/google-modules/wlan/bcm4389/dhd_custom_google.c
++++ b/google-modules/wlan/bcm4389/dhd_custom_google.c
+@@ -654,9 +654,11 @@ dhd_wlan_set_carddetect(int val)
+ 	}
+ 
+ 	if (of_property_read_u32(root_node, "ch-num", &pcie_ch_num)) {
++		of_node_put(root_node);
+ 		DHD_INFO(("%s: Failed to parse the channel number\n", __FUNCTION__));
+ 		return -EINVAL;
+ 	}
++	of_node_put(root_node);
+ 	/* ========== WLAN_PCIE_NUM ============ */
+ 	DHD_INFO(("%s: pcie_ch_num : %d\n", __FUNCTION__, pcie_ch_num));
+ #endif /* EXYNOS_PCIE_RC_ONOFF */
+@@ -727,9 +729,7 @@ int dhd_plat_pcie_register_event(void *plat_info, struct pci_dev *pdev, dhd_pcie
+ 		p->pcie_event.user = pdev;
+ 		p->pcie_event.mode = EXYNOS_PCIE_TRIGGER_CALLBACK;
+ 		p->pcie_event.callback = plat_pcie_notify_cb;
+-		exynos_pcie_register_event(&p->pcie_event);
+-		pr_err("%s(): Registered Event PCIe event pdev %p \r\n", __func__, pdev);
+-		return 0;
++		return exynos_pcie_register_event(&p->pcie_event);
+ }
+ 
+ void dhd_plat_pcie_deregister_event(void *plat_info)
 diff --git a/google-modules/wlan/bcm4389/dhd_linux.c b/google-modules/wlan/bcm4389/dhd_linux.c
 index 590598b2c93a..1830750e666a 100644
 --- a/google-modules/wlan/bcm4389/dhd_linux.c
@@ -853,3 +883,21 @@ index afbb1f10baca..48787709539d 100644
  
  #ifdef PCIE_INB_DW
  extern void dhdpcie_set_dongle_deepsleep(dhd_bus_t *bus, bool val);
+diff --git a/google-modules/wlan/bcm4389/dhd_pcie_linux.c b/google-modules/wlan/bcm4389/dhd_pcie_linux.c
+index 89da1d9bfb17..a9b47182ce83 100644
+--- a/google-modules/wlan/bcm4389/dhd_pcie_linux.c
++++ b/google-modules/wlan/bcm4389/dhd_pcie_linux.c
+@@ -2268,8 +2268,12 @@ int dhdpcie_init(struct pci_dev *pdev)
+ 		/* set private data for pci_dev before registering callbacks/IRQ */
+ 		pci_set_drvdata(pdev, dhdpcie_info);
+ #ifdef SUPPORT_LINKDOWN_RECOVERY
+-		dhd_plat_pcie_register_event(bus->dhd->plat_info, pdev,
++		ret = dhd_plat_pcie_register_event(bus->dhd->plat_info, pdev,
+ 			dhdpcie_linkdown_cb);
++		if (ret) {
++			DHD_ERROR(("%s: PCIe event registration failed (%d)\n", __FUNCTION__, ret));
++			break;
++		}
+ 		plat_event_reg = TRUE;
+ #ifdef CONFIG_ARCH_MSM
+ 		bus->no_cfg_restore = FALSE;
